@@ -1,0 +1,274 @@
+"""SQLAlchemy async database engine, SQLite PRAGMAs/safe migrations, and Postgres-ready ORM schema."""
+
+from __future__ import annotations
+
+import json as _json
+from datetime import datetime
+from pathlib import Path as _Path
+from typing import AsyncGenerator
+
+from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String, Text, event, select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from backend.config import get_settings
+from backend.models.base import DEV_USER_EMAIL, DEV_USER_ID, SIGNUP_BONUS_CREDITS, Base, utcnow
+
+_utcnow = utcnow
+
+
+class JobRecord(Base):
+    __tablename__ = "jobs"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        default=DEV_USER_ID,
+        nullable=False,
+    )
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)  # upload | url
+    source_value: Mapped[str] = mapped_column(Text, nullable=False)
+    original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="queued", nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    progress: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    message: Mapped[str] = mapped_column(Text, default="Queued for processing", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    target_clips: Mapped[int] = mapped_column(Integer, default=6, nullable=False)
+    max_duration_sec: Mapped[float] = mapped_column(Float, default=180.0, nullable=False)
+    pacing_mode: Mapped[str] = mapped_column(String(32), default="auto_complete", nullable=False)
+    stt_mode: Mapped[str] = mapped_column(String(32), default="auto_cheap", nullable=False)
+    caption_preset: Mapped[str] = mapped_column(String(32), default="hormozi_yellow", nullable=False)
+    caption_script: Mapped[str] = mapped_column(String(16), default="original", nullable=False)
+    show_hook_banner: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enable_hook_reordering: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enable_silence_trimming: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    openrouter_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    source_metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credits_reserved: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    credits_refunded: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_watermarked: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    source_duration_sec: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    assets_expired: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    clips: Mapped[list["ClipRecord"]] = relationship(
+        back_populates="job",
+        cascade="all, delete-orphan",
+        order_by="ClipRecord.clip_id",
+    )
+
+
+class ClipRecord(Base):
+    __tablename__ = "clips"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    job_id: Mapped[str] = mapped_column(String(64), ForeignKey("jobs.id", ondelete="CASCADE"), index=True)
+    clip_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    virality_score: Mapped[int] = mapped_column(Integer, default=80, nullable=False)
+    yt_shorts_score: Mapped[int] = mapped_column(Integer, default=80, nullable=False)
+    ig_reels_score: Mapped[int] = mapped_column(Integer, default=80, nullable=False)
+    best_platform: Mapped[str] = mapped_column(String(32), default="both", nullable=False)
+    arc_type: Mapped[str] = mapped_column(String(24), default="insight", nullable=False)
+    setup_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    payoff_summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    duration_sec: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    virality_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    hook_title: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    social_caption: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    manifest_path: Mapped[str] = mapped_column(Text, nullable=False)
+    source_clip_path: Mapped[str] = mapped_column(Text, nullable=False)
+    rendered_path: Mapped[str] = mapped_column(Text, nullable=False)
+    video_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    thumb_text_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    thumb_clean_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    render_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_utcnow, onupdate=_utcnow
+    )
+
+    job: Mapped[JobRecord] = relationship(back_populates="clips")
+
+
+_engine = None
+_session_factory: async_sessionmaker[AsyncSession] | None = None
+
+
+async def reset_db_globals() -> None:
+    global _engine, _session_factory
+    if _engine is not None:
+        await _engine.dispose()
+    _engine = None
+    _session_factory = None
+
+
+def get_engine():
+    global _engine
+    if _engine is None:
+        settings = get_settings()
+        settings.ensure_dirs()
+        _engine = create_async_engine(settings.database_url, echo=False, future=True)
+        if _engine.dialect.name == "sqlite":
+
+            @event.listens_for(_engine.sync_engine, "connect")
+            def _set_sqlite_pragmas(dbapi_connection, _connection_record):
+                cursor = dbapi_connection.cursor()
+                cursor.execute("PRAGMA foreign_keys=ON")
+                cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.close()
+
+    return _engine
+
+
+def get_session_factory() -> async_sessionmaker[AsyncSession]:
+    global _session_factory
+    if _session_factory is None:
+        _session_factory = async_sessionmaker(get_engine(), expire_on_commit=False)
+    return _session_factory
+
+
+async def ensure_dev_user_seeded() -> None:
+    """Idempotently seed the local dev user with its 30-credit signup bonus."""
+    from backend.models.saas import CreditTransactionRecord, UserRecord
+
+    factory = get_session_factory()
+    async with factory() as session:
+        existing = await session.get(UserRecord, DEV_USER_ID)
+        if existing is not None:
+            return
+        try:
+            session.add(
+                UserRecord(
+                    id=DEV_USER_ID,
+                    email=DEV_USER_EMAIL,
+                    full_name="Clipu Local Dev",
+                    plan_tier="free",
+                    credit_balance=SIGNUP_BONUS_CREDITS,
+                )
+            )
+            await session.flush()
+            session.add(
+                CreditTransactionRecord(
+                    user_id=DEV_USER_ID,
+                    delta=SIGNUP_BONUS_CREDITS,
+                    reason="signup_bonus",
+                    external_payment_id=f"signup_bonus:{DEV_USER_ID}",
+                    metadata_json={"source": "local_dev_seed"},
+                )
+            )
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+
+
+async def _migrate_sqlite_schema(conn) -> None:
+    """Idempotently add missing columns to legacy clipforge.db & backfill user_id safely."""
+    job_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(jobs)"))).fetchall()}
+    job_migrations = {
+        "user_id": f"VARCHAR(64) NOT NULL DEFAULT '{DEV_USER_ID}'",
+        "max_duration_sec": "FLOAT NOT NULL DEFAULT 180.0",
+        "pacing_mode": "VARCHAR(32) NOT NULL DEFAULT 'auto_complete'",
+        "stt_mode": "VARCHAR(32) NOT NULL DEFAULT 'auto_cheap'",
+        "caption_preset": "VARCHAR(32) NOT NULL DEFAULT 'hormozi_yellow'",
+        "caption_script": "VARCHAR(16) NOT NULL DEFAULT 'original'",
+        "show_hook_banner": "BOOLEAN NOT NULL DEFAULT 1",
+        "enable_hook_reordering": "BOOLEAN NOT NULL DEFAULT 0",
+        "enable_silence_trimming": "BOOLEAN NOT NULL DEFAULT 0",
+        "openrouter_cost_usd": "FLOAT NOT NULL DEFAULT 0.0",
+        "source_metadata_json": "TEXT",
+        "credits_reserved": "INTEGER NOT NULL DEFAULT 0",
+        "credits_refunded": "BOOLEAN NOT NULL DEFAULT 0",
+        "is_watermarked": "BOOLEAN NOT NULL DEFAULT 1",
+        "source_duration_sec": "FLOAT NOT NULL DEFAULT 0.0",
+        "expires_at": "DATETIME",
+        "assets_expired": "BOOLEAN NOT NULL DEFAULT 0",
+    }
+    for col_name, col_def in job_migrations.items():
+        if col_name not in job_cols:
+            await conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_def}"))
+
+    await conn.execute(
+        text(
+            f"UPDATE jobs SET user_id = '{DEV_USER_ID}' "
+            "WHERE user_id IS NULL OR user_id = '' OR user_id NOT IN (SELECT id FROM users)"
+        )
+    )
+    await conn.execute(text("CREATE INDEX IF NOT EXISTS ix_jobs_user_id ON jobs (user_id)"))
+
+    clip_cols = {row[1] for row in (await conn.execute(text("PRAGMA table_info(clips)"))).fetchall()}
+    clip_migrations = {
+        "yt_shorts_score": "INTEGER NOT NULL DEFAULT 80",
+        "ig_reels_score": "INTEGER NOT NULL DEFAULT 80",
+        "best_platform": "VARCHAR(32) NOT NULL DEFAULT 'both'",
+        "arc_type": "VARCHAR(24) NOT NULL DEFAULT 'insight'",
+        "setup_summary": "TEXT NOT NULL DEFAULT ''",
+        "payoff_summary": "TEXT NOT NULL DEFAULT ''",
+        "duration_sec": "FLOAT NOT NULL DEFAULT 0.0",
+        "video_object_key": "TEXT NOT NULL DEFAULT ''",
+        "thumb_text_object_key": "TEXT NOT NULL DEFAULT ''",
+        "thumb_clean_object_key": "TEXT NOT NULL DEFAULT ''",
+        "updated_at": "DATETIME",
+    }
+    for col_name, col_def in clip_migrations.items():
+        if col_name not in clip_cols:
+            await conn.execute(text(f"ALTER TABLE clips ADD COLUMN {col_name} {col_def}"))
+
+
+async def init_db() -> None:
+    """Create all tables, seed dev user BEFORE FK backfills, migrate legacy columns safely."""
+    from backend.models.discovery import (
+        AutopilotConfigRecord,
+        DiscoveredVideoRecord,
+        WatchedChannelRecord,
+    )
+    from backend.models.saas import CreditTransactionRecord, PaymentOrderRecord, UserRecord
+
+    _ = (DiscoveredVideoRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord)
+    engine = get_engine()
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    # Seed dev user first so legacy jobs backfill always points to a valid user FK row
+    await ensure_dev_user_seeded()
+
+    if engine.dialect.name == "sqlite":
+        async with engine.begin() as conn:
+            await _migrate_sqlite_schema(conn)
+
+    # Seed autopilot config & watched_channels if empty
+    factory = get_session_factory()
+    async with factory() as session:
+        cfg = await session.get(AutopilotConfigRecord, 1)
+        if cfg is None:
+            session.add(AutopilotConfigRecord(id=1))
+        existing_ch = (await session.execute(select(WatchedChannelRecord.id).limit(1))).first()
+        if existing_ch is None:
+            seed_path = _Path(__file__).resolve().parent / "discovery" / "seed_channels.json"
+            if seed_path.exists():
+                for item in _json.loads(seed_path.read_text(encoding="utf-8")):
+                    session.add(
+                        WatchedChannelRecord(
+                            channel_id=item["channel_id"],
+                            name=item["name"],
+                            category=item.get("category", "comedy"),
+                            region=item.get("region", "IN"),
+                            language_mode=item.get("language_mode", "auto_cheap"),
+                            median_views=int(item.get("median_views", 50000)),
+                            enabled=bool(item.get("enabled", True)),
+                        )
+                    )
+        await session.commit()
+
+
+async def get_db_session() -> AsyncGenerator[AsyncSession, None]:
+    factory = get_session_factory()
+    async with factory() as session:
+        yield session

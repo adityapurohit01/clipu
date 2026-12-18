@@ -1,0 +1,1 @@
+"""ClipForge FastAPI backend package."""

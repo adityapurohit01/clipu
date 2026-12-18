@@ -1,0 +1,155 @@
+[
+  {
+    "channel_id": "UCAov2BBv1ZJav0c_yHEciAw",
+    "name": "Samay Raina",
+    "category": "comedy",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 1800000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCkS7Vxu4PjM99w0Is6idjcg",
+    "name": "Zakir Khan",
+    "category": "comedy",
+    "region": "IN",
+    "language_mode": "hindi_clean",
+    "median_views": 1200000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCj22tfcQrWG7EMEKS0qLeEg",
+    "name": "CarryMinati",
+    "category": "comedy",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 3500000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCSvbZ2LJWhJjOViuRTf2qOg",
+    "name": "Tanmay Bhat Reacts",
+    "category": "comedy",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 450000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCLZc32yrTEMxH1ZO-6fKOzA",
+    "name": "The Andrew Schulz",
+    "category": "comedy",
+    "region": "US",
+    "language_mode": "auto_cheap",
+    "median_views": 500000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCwzCMiicL-hBUzyjWiJaseg",
+    "name": "Kill Tony",
+    "category": "comedy",
+    "region": "US",
+    "language_mode": "auto_cheap",
+    "median_views": 1200000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCNSdjX4ry9fICqeObdZPAZQ",
+    "name": "Flying Beast",
+    "category": "vlog",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 400000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCfLuT3JwLx8rvHjHfTymekw",
+    "name": "Triggered Insaan",
+    "category": "vlog",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 2500000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCtinbF-Q-fVthA0qrFQTgXQ",
+    "name": "CaseyNeistat",
+    "category": "vlog",
+    "region": "US",
+    "language_mode": "auto_cheap",
+    "median_views": 800000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCX8pnu3DYUnx8qy8V_c6oHg",
+    "name": "Techno Gamerz",
+    "category": "gaming_stream",
+    "region": "IN",
+    "language_mode": "hindi_clean",
+    "median_views": 2500000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCFwKgzKe-EdTz83r6wzhmOw",
+    "name": "Live Insaan",
+    "category": "gaming_stream",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 800000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UC-lHJZR3Gqxm24_Vd_AJ5Yw",
+    "name": "PewDiePie",
+    "category": "gaming_stream",
+    "region": "GLOBAL",
+    "language_mode": "auto_cheap",
+    "median_views": 1800000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCPxMZIFE856tbTfdkdjzTSQ",
+    "name": "BeerBiceps",
+    "category": "podcast",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 450000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCzwCEE_PchiBULMnAJqhGVg",
+    "name": "Raj Shamani",
+    "category": "podcast",
+    "region": "IN",
+    "language_mode": "hinglish_pro",
+    "median_views": 500000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCzQUP1qoWDoEbmsQxvdjxgQ",
+    "name": "PowerfulJRE",
+    "category": "podcast",
+    "region": "US",
+    "language_mode": "auto_cheap",
+    "median_views": 1200000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UC5AQEUAwCh1sGDvkQtkDWUQ",
+    "name": "Theo Von",
+    "category": "podcast",
+    "region": "US",
+    "language_mode": "auto_cheap",
+    "median_views": 700000,
+    "enabled": true
+  },
+  {
+    "channel_id": "UCSHZKyawb77ixDdsGog4iWA",
+    "name": "Lex Fridman",
+    "category": "podcast",
+    "region": "GLOBAL",
+    "language_mode": "auto_cheap",
+    "median_views": 600000,
+    "enabled": true
+  }
+]

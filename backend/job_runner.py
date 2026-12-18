@@ -1,0 +1,455 @@
+"""Background job runner with sequential local queue (16 GB RAM safe) & Modal/Redis adapter interface."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any, cast
+
+from sqlalchemy import select
+
+from backend.billing.credits import refund_job_credits
+from backend.config import CaptionScript, PacingMode, STTMode, get_settings
+from backend.database import ClipRecord, JobRecord, get_session_factory
+from backend.storage.manager import get_storage_backend
+from worker.compute_adapter import get_compute_profile
+from worker.hardware import log_hardware_profile_once
+from worker.manifest import CaptionPreset
+from worker.pipeline import rerender_clip, run_full_pipeline
+
+logger = logging.getLogger(__name__)
+
+
+class JobQueueAdapter(ABC):
+    """Queue interface allowing local sequential worker or future Redis/Modal dispatch."""
+
+    @abstractmethod
+    async def start(self) -> None: ...
+
+    @abstractmethod
+    async def stop(self) -> None: ...
+
+    @abstractmethod
+    async def enqueue(self, job_id: str) -> None: ...
+
+    @abstractmethod
+    def subscribe(self, job_id: str) -> asyncio.Queue[dict[str, Any]]: ...
+
+    @abstractmethod
+    def unsubscribe(self, job_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None: ...
+
+
+class LocalSequentialJobRunner(JobQueueAdapter):
+    """Sequential in-process async queue enforcing concurrency=1 in local_amd mode."""
+
+    def __init__(self) -> None:
+        self._queue: asyncio.Queue[str] = asyncio.Queue()
+        self._worker_tasks: list[asyncio.Task[None]] = []
+        self._subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
+        self._running = False
+
+    async def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        settings = get_settings()
+        log_hardware_profile_once(settings)
+        profile = get_compute_profile(settings.compute_mode)
+        if settings.compute_mode == "local_amd":
+            concurrency = max(1, min(settings.max_concurrent_renders, profile.max_clip_concurrency))
+        else:
+            concurrency = max(1, settings.max_concurrent_renders)
+        for idx in range(concurrency):
+            task = asyncio.create_task(self._worker_loop(idx), name=f"clipforge-worker-{idx}")
+            self._worker_tasks.append(task)
+        logger.info("Started LocalSequentialJobRunner (concurrency=%d)", concurrency)
+
+    async def stop(self) -> None:
+        self._running = False
+        for task in self._worker_tasks:
+            task.cancel()
+        if self._worker_tasks:
+            await asyncio.gather(*self._worker_tasks, return_exceptions=True)
+        self._worker_tasks.clear()
+
+    async def enqueue(self, job_id: str) -> None:
+        await self._queue.put(job_id)
+        await self._broadcast(
+            job_id,
+            {
+                "status": "queued",
+                "stage": "queued",
+                "progress": 0,
+                "message": "Queued for processing",
+                "openrouter_cost_usd": 0.0,
+            },
+        )
+
+    def subscribe(self, job_id: str) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=32)
+        self._subscribers.setdefault(job_id, []).append(q)
+        return q
+
+    def unsubscribe(self, job_id: str, queue: asyncio.Queue[dict[str, Any]]) -> None:
+        subs = self._subscribers.get(job_id, [])
+        if queue in subs:
+            subs.remove(queue)
+
+    async def _broadcast(self, job_id: str, event: dict[str, Any]) -> None:
+        for q in list(self._subscribers.get(job_id, [])):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            await q.put(event)
+
+    async def _update_job_status(
+        self,
+        job_id: str,
+        status: str,
+        stage: str,
+        progress: int,
+        message: str,
+        cost_usd: float | None = None,
+        error: str | None = None,
+    ) -> None:
+        factory = get_session_factory()
+        current_cost = 0.0
+        async with factory() as session:
+            job = await session.get(JobRecord, job_id)
+            if job:
+                job.status = status
+                job.stage = stage
+                job.progress = progress
+                job.message = message
+                if cost_usd is not None:
+                    job.openrouter_cost_usd = cost_usd
+                current_cost = job.openrouter_cost_usd
+                if error is not None:
+                    job.error = error
+
+                # Sync linked Autopilot discovered_videos status & channel rolling median
+                from datetime import datetime, timezone
+                from statistics import median
+                from backend.models.discovery import DiscoveredVideoRecord, WatchedChannelRecord
+
+                disc_vid = (
+                    await session.execute(
+                        select(DiscoveredVideoRecord).where(
+                            DiscoveredVideoRecord.clipforge_job_id == job_id
+                        )
+                    )
+                ).scalar_one_or_none()
+                if disc_vid is not None:
+                    if status == "processing":
+                        disc_vid.status = "PROCESSING"
+                    elif status == "completed":
+                        disc_vid.status = "COMPLETED"
+                        disc_vid.processed_at = datetime.now(timezone.utc)
+                    elif status == "failed":
+                        disc_vid.status = "FAILED"
+                        disc_vid.processed_at = datetime.now(timezone.utc)
+
+                    if status in ("completed", "failed"):
+                        recent_views = (
+                            await session.execute(
+                                select(DiscoveredVideoRecord.view_count)
+                                .where(DiscoveredVideoRecord.channel_id == disc_vid.channel_id)
+                                .order_by(DiscoveredVideoRecord.discovered_at.desc())
+                                .limit(10)
+                            )
+                        ).scalars().all()
+                        ch_row = (
+                            await session.execute(
+                                select(WatchedChannelRecord).where(
+                                    WatchedChannelRecord.channel_id == disc_vid.channel_id
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if ch_row and recent_views:
+                            ch_row.median_views = max(1000, int(median(recent_views)))
+
+                await session.commit()
+        await self._broadcast(
+            job_id,
+            {
+                "status": status,
+                "stage": stage,
+                "progress": progress,
+                "message": message,
+                "openrouter_cost_usd": current_cost,
+                "error": error,
+            },
+        )
+
+    async def _worker_loop(self, worker_idx: int) -> None:
+        while self._running:
+            try:
+                job_id = await self._queue.get()
+            except asyncio.CancelledError:
+                break
+
+            try:
+                await self._execute_job(job_id)
+            except Exception as exc:
+                logger.exception("Job %s failed on worker %d: %s", job_id, worker_idx, exc)
+                await self._update_job_status(
+                    job_id,
+                    status="failed",
+                    stage="failed",
+                    progress=100,
+                    message="Processing failed",
+                    error=str(exc),
+                )
+                await refund_job_credits(job_id, note=f"Pipeline failed: {str(exc)[:180]}")
+                await self._cleanup_uploaded_source(job_id)
+            finally:
+                self._queue.task_done()
+
+    async def _cleanup_uploaded_source(self, job_id: str) -> None:
+        settings = get_settings()
+        factory = get_session_factory()
+        async with factory() as session:
+            job = await session.get(JobRecord, job_id)
+            if not job:
+                return
+            source_type = job.source_type
+            source_value = job.source_value
+        if source_type == "upload":
+            src_path = Path(source_value)
+            try:
+                if src_path.exists() and src_path.parent.resolve() == settings.uploads_dir.resolve():
+                    src_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        elif source_type == "r2" and source_value:
+            try:
+                storage = get_storage_backend(settings)
+                await asyncio.to_thread(storage.delete_object, source_value)
+            except Exception:
+                pass
+
+    async def _execute_job(self, job_id: str) -> None:
+        settings = get_settings()
+        factory = get_session_factory()
+        async with factory() as session:
+            job = await session.get(JobRecord, job_id)
+            if not job:
+                return
+            user_id = job.user_id
+            source_type = job.source_type
+            source_value = job.source_value
+            target_clips = job.target_clips
+            max_duration_sec = getattr(job, "max_duration_sec", 180.0)
+            pacing_mode = cast(PacingMode, job.pacing_mode)
+            stt_mode = cast(STTMode, job.stt_mode)
+            caption_preset = cast(CaptionPreset, job.caption_preset)
+            caption_script = cast(CaptionScript, job.caption_script)
+            show_hook_banner = getattr(job, "show_hook_banner", True)
+            watermark = getattr(job, "is_watermarked", True)
+            enable_hook_reordering = job.enable_hook_reordering
+            enable_silence_trimming = job.enable_silence_trimming
+
+        async def _progress_cb(stage: str, progress: int, message: str, cost_usd: float = 0.0) -> None:
+            status = "completed" if stage == "completed" else "processing"
+            await self._update_job_status(job_id, status, stage, progress, message, cost_usd=cost_usd)
+
+        await self._update_job_status(job_id, "processing", "ingesting", 5, "Starting pipeline", cost_usd=0.0)
+
+        meta, _transcript, outputs, total_cost = await run_full_pipeline(
+            job_id=job_id,
+            source_type=source_type,
+            source_value=source_value,
+            target_clips=target_clips,
+            max_duration_sec=max_duration_sec,
+            pacing_mode=pacing_mode,
+            stt_mode=stt_mode,
+            caption_preset=caption_preset,
+            caption_script=caption_script,
+            show_hook_banner=show_hook_banner,
+            watermark=watermark,
+            enable_hook_reordering=enable_hook_reordering,
+            enable_silence_trimming=enable_silence_trimming,
+            settings=settings,
+            progress_cb=_progress_cb,
+            user_id=user_id,
+        )
+
+        if not outputs:
+            await self._update_job_status(
+                job_id,
+                status="failed",
+                stage="failed",
+                progress=100,
+                message="No usable clips produced",
+                cost_usd=total_cost,
+                error="No usable clips could be generated from this video.",
+            )
+            await refund_job_credits(job_id, note="No usable clips produced")
+            await self._cleanup_uploaded_source(job_id)
+            return
+
+        storage = get_storage_backend(settings)
+        uploaded_keys_by_clip: dict[str, dict[str, str]] = {}
+        for out in outputs:
+            if out.uploaded_keys:
+                uploaded_keys_by_clip[out.clip_id] = dict(out.uploaded_keys)
+                continue
+            clip_dir = out.rendered_path.parent
+            t_text = clip_dir / "thumbnail_text.jpg"
+            t_clean = clip_dir / "thumbnail_clean.jpg"
+            keys = await asyncio.to_thread(
+                storage.upload_clip_assets,
+                user_id,
+                job_id,
+                out.clip_id,
+                out.rendered_path,
+                t_text if t_text.exists() else None,
+                t_clean if t_clean.exists() else None,
+            )
+            uploaded_keys_by_clip[out.clip_id] = keys
+
+        async with factory() as session:
+            job = await session.get(JobRecord, job_id)
+            if not job:
+                return
+            job.openrouter_cost_usd = total_cost
+            job.source_duration_sec = float(meta.duration or job.source_duration_sec or 0.0)
+            job.source_metadata_json = json.dumps(
+                {
+                    "width": meta.width,
+                    "height": meta.height,
+                    "fps": meta.fps,
+                    "duration": meta.duration,
+                    "has_audio": meta.has_audio,
+                    "video_codec": meta.video_codec,
+                    "heatmap_peaks": meta.heatmap_peaks,
+                    "source_title": meta.source_title,
+                    "source_channel_name": meta.source_channel_name,
+                    "source_category": meta.source_category,
+                    "scraped_description_hashtags": meta.scraped_description_hashtags,
+                    "scraped_video_tags": meta.scraped_video_tags,
+                }
+            )
+            existing = (
+                await session.execute(select(ClipRecord).where(ClipRecord.job_id == job_id))
+            ).scalars().all()
+            for row in existing:
+                await session.delete(row)
+
+            for out in outputs:
+                dur_sec = round(max((s.end for s in out.manifest.shots), default=0.0), 2)
+                keys = uploaded_keys_by_clip.get(out.clip_id, {})
+                session.add(
+                    ClipRecord(
+                        job_id=job_id,
+                        clip_id=out.clip_id,
+                        virality_score=out.manifest.virality_score,
+                        yt_shorts_score=out.manifest.yt_shorts_score,
+                        ig_reels_score=out.manifest.ig_reels_score,
+                        best_platform=out.manifest.best_platform,
+                        arc_type=out.manifest.arc_type,
+                        setup_summary=out.manifest.setup_summary,
+                        payoff_summary=out.manifest.payoff_summary,
+                        duration_sec=dur_sec,
+                        virality_reason=out.manifest.virality_reason,
+                        hook_title=out.manifest.hook_title,
+                        social_caption=out.manifest.social_caption,
+                        manifest_path=str(out.manifest_path),
+                        source_clip_path=str(out.source_clip_path),
+                        rendered_path=str(out.rendered_path),
+                        video_object_key=keys.get("video_object_key", ""),
+                        thumb_text_object_key=keys.get("thumb_text_object_key", ""),
+                        thumb_clean_object_key=keys.get("thumb_clean_object_key", ""),
+                        render_version=1,
+                    )
+                )
+            job.status = "completed"
+            job.stage = "completed"
+            job.progress = 100
+            job.message = f"Completed {len(outputs)} clips"
+            await session.commit()
+
+        await self._cleanup_uploaded_source(job_id)
+
+        if settings.auto_cleanup_raw_media and settings.raw_media_ttl_hours == 0:
+            from worker.cleanup import cleanup_job_raw_media
+
+            await asyncio.to_thread(cleanup_job_raw_media, settings.jobs_dir / job_id, "COMPLETED")
+
+        await self._broadcast(
+            job_id,
+            {
+                "status": "completed",
+                "stage": "completed",
+                "progress": 100,
+                "message": f"Completed {len(outputs)} clips",
+                "openrouter_cost_usd": total_cost,
+            },
+        )
+
+
+_runner_instance: LocalSequentialJobRunner | None = None
+
+
+def get_job_runner() -> LocalSequentialJobRunner:
+    global _runner_instance
+    if _runner_instance is None:
+        _runner_instance = LocalSequentialJobRunner()
+    return _runner_instance
+
+
+async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
+    """Re-render a single clip from updated manifest.json, preserve tier watermark, re-upload & bump version."""
+    settings = get_settings()
+    factory = get_session_factory()
+    user_id = ""
+    async with factory() as session:
+        job = await session.get(JobRecord, job_id)
+        if job:
+            user_id = job.user_id
+            manifest.watermark = bool(job.is_watermarked)
+
+    rendered_path = await asyncio.to_thread(rerender_clip, job_id, clip_id, manifest, settings)
+    clip_dir = rendered_path.parent
+    storage = get_storage_backend(settings)
+    t_text = clip_dir / "thumbnail_text.jpg"
+    t_clean = clip_dir / "thumbnail_clean.jpg"
+    keys = await asyncio.to_thread(
+        storage.upload_clip_assets,
+        user_id or "default",
+        job_id,
+        clip_id,
+        rendered_path,
+        t_text if t_text.exists() else None,
+        t_clean if t_clean.exists() else None,
+    )
+
+    async with factory() as session:
+        clip = (
+            await session.execute(
+                select(ClipRecord).where(
+                    ClipRecord.job_id == job_id,
+                    ClipRecord.clip_id == clip_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if clip:
+            clip.virality_score = manifest.virality_score
+            clip.virality_reason = manifest.virality_reason
+            clip.hook_title = manifest.hook_title
+            clip.social_caption = manifest.social_caption
+            if keys.get("video_object_key"):
+                clip.video_object_key = keys["video_object_key"]
+            if keys.get("thumb_text_object_key"):
+                clip.thumb_text_object_key = keys["thumb_text_object_key"]
+            if keys.get("thumb_clean_object_key"):
+                clip.thumb_clean_object_key = keys["thumb_clean_object_key"]
+            clip.render_version += 1
+            await session.commit()
+            return clip.render_version
+    return 1

@@ -1,0 +1,165 @@
+"""Compute environment adapter for local AMD (DirectML/CPU) vs Modal CUDA."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+from dataclasses import dataclass
+from functools import lru_cache
+from typing import Literal
+
+logger = logging.getLogger(__name__)
+
+ComputeMode = Literal["local_amd", "modal_cuda"]
+
+
+@dataclass(frozen=True)
+class EncoderSelection:
+    codec: str
+    args: list[str]
+
+
+@dataclass(frozen=True)
+class ComputeProfile:
+    mode: ComputeMode
+    max_clip_concurrency: int
+    face_detect_fps: float
+    onnx_providers: list[str]
+    torch_device: str
+    encoder: EncoderSelection
+
+
+def _probe_ffmpeg_encoder(encoder_name: str) -> bool:
+    """Verify at runtime whether FFmpeg can actually initialize a hardware encoder."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=128x128:r=10:d=0.2",
+                "-c:v",
+                encoder_name,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def probe_ffmpeg_capabilities() -> dict[str, bool]:
+    """Check whether ffmpeg binary, libass (ass filter), and h264_amf are available."""
+    ffmpeg_ok = False
+    libass_ok = False
+    try:
+        v_proc = subprocess.run(["ffmpeg", "-version"], capture_output=True, text=True, timeout=8)
+        ffmpeg_ok = v_proc.returncode == 0
+    except Exception:
+        ffmpeg_ok = False
+
+    if ffmpeg_ok:
+        try:
+            f_proc = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=8)
+            libass_ok = f_proc.returncode == 0 and (" ass " in f_proc.stdout or "\n" in f_proc.stdout and " ass " in f_proc.stdout.replace("\t", " "))
+        except Exception:
+            libass_ok = False
+
+    amf_ok = _probe_ffmpeg_encoder("h264_amf") if ffmpeg_ok else False
+    return {
+        "ffmpeg_ok": ffmpeg_ok,
+        "libass": libass_ok,
+        "h264_amf": amf_ok,
+    }
+
+
+def _select_onnx_providers(mode: ComputeMode) -> list[str]:
+    try:
+        import onnxruntime as ort
+
+        available = ort.get_available_providers()
+    except Exception:
+        return ["CPUExecutionProvider"]
+
+    if mode == "modal_cuda":
+        if "CUDAExecutionProvider" in available:
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        return ["CPUExecutionProvider"]
+
+    # local_amd: prefer DirectML if available, always fall back to CPUExecutionProvider
+    if "DmlExecutionProvider" in available:
+        return ["DmlExecutionProvider", "CPUExecutionProvider"]
+    return ["CPUExecutionProvider"]
+
+
+@lru_cache(maxsize=4)
+def get_compute_profile(mode_override: str | None = None) -> ComputeProfile:
+    raw_mode = (mode_override or os.environ.get("COMPUTE_MODE", "local_amd")).strip().lower()
+    mode: ComputeMode = "modal_cuda" if raw_mode == "modal_cuda" else "local_amd"
+
+    from worker.hardware import detect_hardware_profile
+
+    hw = detect_hardware_profile()
+    onnx_providers = _select_onnx_providers(mode)
+
+    if mode == "modal_cuda" or (mode_override is None and hw.cuda_available and hw.video_encoder == "h264_nvenc"):
+        if hw.video_encoder == "h264_nvenc" or _probe_ffmpeg_encoder("h264_nvenc"):
+            encoder = EncoderSelection(
+                codec="h264_nvenc",
+                args=["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p"],
+            )
+            workers = max(2, hw.clip_render_workers) if hw.clip_render_workers > 1 else 4
+            return ComputeProfile(
+                mode="modal_cuda" if mode == "modal_cuda" else mode,
+                max_clip_concurrency=workers,
+                face_detect_fps=30.0,
+                onnx_providers=onnx_providers,
+                torch_device="cuda",
+                encoder=encoder,
+            )
+        if mode == "modal_cuda":
+            logger.warning("modal_cuda requested but h264_nvenc unavailable; falling back to libx264")
+            encoder = EncoderSelection(
+                codec="libx264",
+                args=["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"],
+            )
+            return ComputeProfile(
+                mode="modal_cuda",
+                max_clip_concurrency=max(1, hw.clip_render_workers),
+                face_detect_fps=30.0,
+                onnx_providers=onnx_providers,
+                torch_device="cuda" if hw.cuda_available else "cpu",
+                encoder=encoder,
+            )
+
+    # local_amd mode: strictly 1 clip at a time on iGPU/CPU, 12 FPS face sampling, h264_amf -> libx264 fallback
+    if _probe_ffmpeg_encoder("h264_amf"):
+        encoder = EncoderSelection(
+            codec="h264_amf",
+            args=["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20", "-pix_fmt", "yuv420p"],
+        )
+    else:
+        logger.info("h264_amf unavailable or failed runtime probe; falling back to libx264")
+        encoder = EncoderSelection(
+            codec="libx264",
+            args=["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"],
+        )
+
+    return ComputeProfile(
+        mode="local_amd",
+        max_clip_concurrency=1,
+        face_detect_fps=12.0,
+        onnx_providers=onnx_providers,
+        torch_device="cpu",
+        encoder=encoder,
+    )

@@ -1,0 +1,331 @@
+"""Stage 6c: Cinematic 5-Rule Camera Path Solver & ShotSpec builder."""
+
+from __future__ import annotations
+
+from typing import Iterable
+
+from worker.layout_router import ShotLayoutDecision, box_2d_to_pixels
+from worker.manifest import LayoutType, PaneKeyframe, PaneSpec, ShotSpec
+from worker.shots import ShotBoundary
+from worker.tracker import TrackedFace
+
+
+def _clamp_crop_box(
+    cx: float,
+    cy: float,
+    crop_w: int,
+    crop_h: int,
+    src_w: int,
+    src_h: int,
+) -> list[int]:
+    cw = max(2, min(src_w, crop_w))
+    ch = max(2, min(src_h, crop_h))
+    # Ensure even dimensions for YUV420p compatibility
+    cw -= cw % 2
+    ch -= ch % 2
+    x1 = int(round(max(0.0, min(float(src_w - cw), cx - cw / 2.0))))
+    y1 = int(round(max(0.0, min(float(src_h - ch), cy - ch / 2.0))))
+    return [x1, y1, x1 + cw, y1 + ch]
+
+
+def _target_crop_size_for_aspect(
+    src_w: int,
+    src_h: int,
+    target_aspect: float,
+) -> tuple[int, int]:
+    """Compute largest even [crop_w, crop_h] inside src_w x src_h matching target_aspect."""
+    src_aspect = src_w / max(1.0, float(src_h))
+    if src_aspect >= target_aspect:
+        ch = src_h
+        cw = int(round(ch * target_aspect))
+    else:
+        cw = src_w
+        ch = int(round(cw / target_aspect))
+    cw = max(2, min(src_w, cw - (cw % 2)))
+    ch = max(2, min(src_h, ch - (ch % 2)))
+    return cw, ch
+
+
+def _solve_single_pane_trajectory(
+    shot: ShotBoundary,
+    tracks: list[TrackedFace],
+    src_w: int,
+    src_h: int,
+    fps: float,
+    target_aspect: float,
+    peak_seconds: Iterable[int],
+) -> PaneSpec:
+    """Apply all 5 cinematic camera rules per shot to compute a stationary or panning PaneSpec."""
+    crop_w, crop_h = _target_crop_size_for_aspect(src_w, src_h, target_aspect)
+    sf, ef = max(0, shot.start_frame), max(shot.start_frame + 1, shot.end_frame)
+
+    if not tracks:
+        box = _clamp_crop_box(src_w / 2.0, src_h / 2.0, crop_w, crop_h, src_w, src_h)
+        return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=[])
+
+    # Rule 4 (Cut Snap): hard-reset active track selection at frame 0 of this shot
+    active_track = tracks[0]
+    sustained_challenger_id: int | None = None
+    challenger_streak = 0
+    hysteresis_frames = max(3, int(0.4 * fps))  # sustained window for 50% hysteresis
+
+    raw_centers_x: list[float] = []
+    raw_centers_y: list[float] = []
+
+    for f_idx in range(sf, ef):
+        inc_score = active_track.asd_scores_by_frame.get(f_idx, active_track.mean_score)
+        best_cand = active_track
+        best_score = inc_score
+
+        for cand in tracks:
+            if cand.track_id == active_track.track_id or f_idx not in cand.boxes_by_frame:
+                continue
+            cs = cand.asd_scores_by_frame.get(f_idx, cand.mean_score)
+            # Rule 2 (50% Sticky Speaker Hysteresis): challenger must exceed incumbent by >=50%
+            if cs >= inc_score * 1.50 and cs > best_score:
+                best_cand = cand
+                best_score = cs
+
+        if best_cand.track_id != active_track.track_id:
+            if sustained_challenger_id == best_cand.track_id:
+                challenger_streak += 1
+            else:
+                sustained_challenger_id = best_cand.track_id
+                challenger_streak = 1
+            if challenger_streak >= hysteresis_frames:
+                active_track = best_cand
+                sustained_challenger_id = None
+                challenger_streak = 0
+        else:
+            sustained_challenger_id = None
+            challenger_streak = 0
+
+        # Use active track's box at f_idx, or nearest available frame in active track
+        if f_idx in active_track.boxes_by_frame:
+            bx1, by1, bx2, by2 = active_track.boxes_by_frame[f_idx]
+        else:
+            nearest_f = min(active_track.boxes_by_frame.keys(), key=lambda k: abs(k - f_idx))
+            bx1, by1, bx2, by2 = active_track.boxes_by_frame[nearest_f]
+
+        cx = (bx1 + bx2) / 2.0
+        # Headroom offset: shift slightly down so head isn't clipped at top
+        cy = (by1 + by2) / 2.0 + (by2 - by1) * 0.12
+        raw_centers_x.append(cx)
+        raw_centers_y.append(cy)
+
+    # Rule 1 (3% Horizontal Dead Zone): classify low-movement shots as STATIONARY
+    x_span = max(raw_centers_x) - min(raw_centers_x)
+    dead_zone_px = 0.03 * src_w
+
+    # Check if shot overlaps any acoustic peak for subtle 1.05x punch-in
+    peak_set = set(peak_seconds)
+    has_peak = any(int(shot.start) <= p <= int(shot.end) for p in peak_set)
+
+    if x_span <= dead_zone_px and not has_peak:
+        med_cx = float(sorted(raw_centers_x)[len(raw_centers_x) // 2])
+        med_cy = float(sorted(raw_centers_y)[len(raw_centers_y) // 2])
+        box = _clamp_crop_box(med_cx, med_cy, crop_w, crop_h, src_w, src_h)
+        return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=[])
+
+    # Rule 3 (Velocity Cap): max pan speed <= 1.0 crop_width per second (FPS-independent)
+    max_step_px = float(crop_w) / max(1.0, fps)
+    smooth_x = [raw_centers_x[0]]
+    smooth_y = [raw_centers_y[0]]
+    for idx in range(1, len(raw_centers_x)):
+        dx = raw_centers_x[idx] - smooth_x[-1]
+        dy = raw_centers_y[idx] - smooth_y[-1]
+        dx = max(-max_step_px, min(max_step_px, dx))
+        dy = max(-max_step_px * 0.5, min(max_step_px * 0.5, dy))
+        smooth_x.append(smooth_x[-1] + dx * 0.25)
+        smooth_y.append(smooth_y[-1] + dy * 0.25)
+
+    # Rule 5 (Sub-pixel panning + optional 1.05x smart punch-in on acoustic peak)
+    base_box = _clamp_crop_box(smooth_x[0], smooth_y[0], crop_w, crop_h, src_w, src_h)
+    keyframes: list[PaneKeyframe] = []
+    sample_interval = max(1, int(round(fps * 0.5)))  # keyframe every 0.5s
+
+    for offset in range(0, len(smooth_x), sample_interval):
+        t_rel = round(offset / max(1.0, fps), 3)
+        abs_sec = int(shot.start + t_rel)
+        zoom = 1.05 if abs_sec in peak_set else 1.0
+        eff_w = int(round(crop_w / zoom))
+        eff_h = int(round(crop_h / zoom))
+        kf_box = _clamp_crop_box(smooth_x[offset], smooth_y[offset], eff_w, eff_h, src_w, src_h)
+        keyframes.append(PaneKeyframe(t=t_rel, crop_box=kf_box, zoom=zoom))
+
+    if keyframes and keyframes[-1].t < round((len(smooth_x) - 1) / max(1.0, fps), 3):
+        t_end = round((len(smooth_x) - 1) / max(1.0, fps), 3)
+        kf_end = _clamp_crop_box(smooth_x[-1], smooth_y[-1], crop_w, crop_h, src_w, src_h)
+        keyframes.append(PaneKeyframe(t=t_end, crop_box=kf_end, zoom=1.0))
+
+    return PaneSpec(mode="DYNAMIC_PAN", crop_box=base_box, keyframes=keyframes)
+
+
+def _solve_split_panes(
+    shot: ShotBoundary,
+    tracks: list[TrackedFace],
+    src_w: int,
+    src_h: int,
+) -> tuple[LayoutType, dict[str, PaneSpec]]:
+    """Build 50/50 vertical stack (1080x960 top + 1080x960 bottom) or downgrade if <2 faces."""
+    if len(tracks) < 2:
+        return "TRACK", {}
+
+    # Identify left and right speaker tracks by median x position
+    track_centers: list[tuple[float, TrackedFace]] = []
+    for t in tracks[:4]:
+        boxes = list(t.boxes_by_frame.values())
+        if not boxes:
+            continue
+        med_x = float(sorted((b[0] + b[2]) / 2.0 for b in boxes)[len(boxes) // 2])
+        med_y = float(sorted((b[1] + b[3]) / 2.0 for b in boxes)[len(boxes) // 2])
+        track_centers.append((med_x, t))
+    if len(track_centers) < 2:
+        return "TRACK", {}
+
+    track_centers.sort(key=lambda item: item[0])
+    left_track = track_centers[0][1]
+    right_track = track_centers[-1][1]
+
+    # Guard: if both speakers fit inside a single 9:16 crop, TRACK is better
+    crop_w_full, _ = _target_crop_size_for_aspect(src_w, src_h, 9.0 / 16.0)
+    if abs(track_centers[-1][0] - track_centers[0][0]) < crop_w_full * 0.65:
+        return "TRACK", {}
+
+    pane_aspect = 1080.0 / 960.0  # 1.125
+    pw, ph = _target_crop_size_for_aspect(src_w, src_h, pane_aspect)
+
+    def _center_of(tr: TrackedFace) -> tuple[float, float]:
+        vals = list(tr.boxes_by_frame.values())
+        cx = sum((b[0] + b[2]) / 2.0 for b in vals) / len(vals)
+        cy = sum((b[1] + b[3]) / 2.0 for b in vals) / len(vals)
+        return cx, cy
+
+    lx, ly = _center_of(left_track)
+    rx, ry = _center_of(right_track)
+    return "SPLIT", {
+        "top": PaneSpec(mode="STATIONARY", crop_box=_clamp_crop_box(lx, ly, pw, ph, src_w, src_h)),
+        "bottom": PaneSpec(mode="STATIONARY", crop_box=_clamp_crop_box(rx, ry, pw, ph, src_w, src_h)),
+    }
+
+
+def solve_camera_shots(
+    shots: list[ShotBoundary],
+    layout_decisions: dict[str, ShotLayoutDecision],
+    tracks_by_shot: dict[str, list[TrackedFace]],
+    src_w: int,
+    src_h: int,
+    fps: float,
+    peak_seconds: Iterable[int] = (),
+) -> list[ShotSpec]:
+    """Combine Stage 4 shots, Stage 5 VLM layouts, and Stage 6 tracks into ShotSpecs."""
+    peak_list = list(peak_seconds)
+    out_specs: list[ShotSpec] = []
+
+    for shot in shots:
+        decision = layout_decisions.get(shot.shot_id)
+        layout: LayoutType = decision.layout if decision else "TRACK"
+        tracks = tracks_by_shot.get(shot.shot_id, [])
+
+        if layout == "SPLIT":
+            resolved_layout, split_panes = _solve_split_panes(shot, tracks, src_w, src_h)
+            if resolved_layout == "SPLIT":
+                out_specs.append(
+                    ShotSpec(
+                        shot_id=shot.shot_id,
+                        start=shot.start,
+                        end=shot.end,
+                        layout="SPLIT",
+                        panes=split_panes,
+                        caption_y=960,
+                    )
+                )
+                continue
+            layout = "TRACK"
+
+        if layout == "SCREENCAST":
+            # Top pane: slide/chart box_2d (or center-left wide crop); Bottom pane: presenter face
+            if decision and decision.box_2d:
+                top_box = box_2d_to_pixels(decision.box_2d, src_w, src_h)
+            else:
+                pw, ph = _target_crop_size_for_aspect(src_w, src_h, 1080.0 / 960.0)
+                top_box = _clamp_crop_box(src_w * 0.45, src_h * 0.5, pw, ph, src_w, src_h)
+            bottom_pane = _solve_single_pane_trajectory(
+                shot, tracks, src_w, src_h, fps, target_aspect=1080.0 / 960.0, peak_seconds=peak_list
+            )
+            out_specs.append(
+                ShotSpec(
+                    shot_id=shot.shot_id,
+                    start=shot.start,
+                    end=shot.end,
+                    layout="SCREENCAST",
+                    panes={
+                        "top": PaneSpec(mode="STATIONARY", crop_box=top_box),
+                        "bottom": bottom_pane,
+                    },
+                    caption_y=1150,
+                )
+            )
+            continue
+
+        if layout == "GAMING":
+            # Top pane: webcam facecam box_2d (or tracked face); Bottom pane: full gameplay center crop
+            if decision and decision.box_2d:
+                cam_box = box_2d_to_pixels(decision.box_2d, src_w, src_h)
+                top_pane = PaneSpec(mode="STATIONARY", crop_box=cam_box)
+            else:
+                top_pane = _solve_single_pane_trajectory(
+                    shot, tracks, src_w, src_h, fps, target_aspect=1080.0 / 960.0, peak_seconds=peak_list
+                )
+            gw, gh = _target_crop_size_for_aspect(src_w, src_h, 1080.0 / 960.0)
+            gameplay_box = _clamp_crop_box(src_w / 2.0, src_h / 2.0, gw, gh, src_w, src_h)
+            out_specs.append(
+                ShotSpec(
+                    shot_id=shot.shot_id,
+                    start=shot.start,
+                    end=shot.end,
+                    layout="GAMING",
+                    panes={
+                        "top": top_pane,
+                        "bottom": PaneSpec(mode="STATIONARY", crop_box=gameplay_box),
+                    },
+                    caption_y=1150,
+                )
+            )
+            continue
+
+        if layout == "WIDE_BLUR":
+            # Full-width (or 1.25x centered) foreground over blurred background
+            fg_box = (
+                box_2d_to_pixels(decision.box_2d, src_w, src_h)
+                if (decision and decision.box_2d)
+                else [0, 0, src_w - (src_w % 2), src_h - (src_h % 2)]
+            )
+            out_specs.append(
+                ShotSpec(
+                    shot_id=shot.shot_id,
+                    start=shot.start,
+                    end=shot.end,
+                    layout="WIDE_BLUR",
+                    panes={"main": PaneSpec(mode="STATIONARY", crop_box=fg_box)},
+                    caption_y=1150,
+                )
+            )
+            continue
+
+        # Default: TRACK (full-height 9:16 active speaker crop)
+        main_pane = _solve_single_pane_trajectory(
+            shot, tracks, src_w, src_h, fps, target_aspect=9.0 / 16.0, peak_seconds=peak_list
+        )
+        out_specs.append(
+            ShotSpec(
+                shot_id=shot.shot_id,
+                start=shot.start,
+                end=shot.end,
+                layout="TRACK",
+                panes={"main": main_pane},
+                caption_y=1150,
+            )
+        )
+
+    return out_specs
