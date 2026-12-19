@@ -28,6 +28,7 @@ from worker.matte_stabilizer import stabilize_matte_sequence
 from worker.matting import MattingBackend, get_matting_backend, run_selective_matting, select_matting_backend
 
 _ORIG_SELECT_MATTING_BACKEND = select_matting_backend
+from worker.nle_timeline import write_nle_timeline_files
 from worker.renderer import (
     _read_video_frames_bgr,
     _resolve_effective_depth_beats,
@@ -50,6 +51,9 @@ class NleKitArtifacts:
     depth_hero_ass: Path
     guide_txt: Path
     matting_backend: str
+    otio_path: Path | None = None
+    premiere_xml_path: Path | None = None
+    fcpxml_path: Path | None = None
 
 
 def strip_ass_tags_and_drawings(text: str) -> str:
@@ -97,7 +101,10 @@ def build_nle_guide_txt(slug: str, fps: float) -> str:
         f"- {slug}_luma_matte.mp4  : Full-range 8-bit grayscale matte (exact frame match)\n"
         f"- {slug}_captions.srt    : Clean UTF-8 subtitles (import directly on V4+)\n"
         f"- {slug}_captions.ass    : Styled ASS subtitle script\n"
-        f"- {slug}_depth_hero.ass  : Hero depth word timing & scale script\n\n"
+        f"- {slug}_depth_hero.ass  : Hero depth word timing & scale script\n"
+        f"- {slug}.otio            : OpenTimelineIO native JSON timeline\n"
+        f"- {slug}_premiere.xml    : Adobe Premiere Pro / FCP7 XML sequence\n"
+        f"- {slug}.fcpxml          : Apple Final Cut Pro / DaVinci Resolve FCPXML\n\n"
         "1. Adobe Premiere Pro (Track Matte Key)\n"
         "   Step 1: Place clean.mp4 on V1, your Text/Graphic on V2, clean.mp4 copy on V3, luma_matte.mp4 on V4.\n"
         "   Step 2: Apply Video Effects -> Keying -> Track Matte Key to V3 (clean.mp4 top copy).\n"
@@ -291,6 +298,15 @@ def generate_nle_kit_for_clip(
     beats = _resolve_effective_depth_beats(manifest, total_dur)
     generate_depth_hero_ass(manifest, depth_hero_ass, beats=beats)
     guide_txt.write_text(build_nle_guide_txt(slug, out_fps), encoding="utf-8")
+    otio_path, premiere_xml_path, fcpxml_path = write_nle_timeline_files(
+        manifest=manifest,
+        clip_dir=clip_dir,
+        slug=slug,
+        duration_sec=total_dur,
+        fps=out_fps,
+        clean_mp4_name=clean_mp4.name,
+        luma_matte_mp4_name=luma_matte_mp4.name,
+    )
 
     return NleKitArtifacts(
         clean_mp4=clean_mp4,
@@ -300,4 +316,7 @@ def generate_nle_kit_for_clip(
         depth_hero_ass=depth_hero_ass,
         guide_txt=guide_txt,
         matting_backend=backend.backend_name,
+        otio_path=otio_path,
+        premiere_xml_path=premiere_xml_path,
+        fcpxml_path=fcpxml_path,
     )

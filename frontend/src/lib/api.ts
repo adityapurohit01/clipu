@@ -13,12 +13,14 @@ import {
   ClipSummary,
   CreditPack,
   CreditTransaction,
+  CustomFontItem,
   DepthMode,
   DepthPreviewFrameResponse,
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
   MockCompleteResponse,
+  MusicBedType,
   NleKitResponse,
   PacingMode,
   PresignedUploadResponse,
@@ -152,6 +154,15 @@ export interface CreateJobOptions {
   show_hook_banner: boolean;
   enable_hook_reordering: boolean;
   enable_silence_trimming: boolean;
+  enable_audio_polish?: boolean;
+  enable_dereverb?: boolean;
+  enable_jumpcuts?: boolean;
+  enable_dynamic_zooms?: boolean;
+  enable_sfx?: boolean;
+  music_bed?: MusicBedType;
+  enable_broll?: boolean;
+  custom_prompt?: string;
+  generate_episode_pack?: boolean;
   r2_object_key?: string;
   original_filename?: string;
 }
@@ -412,6 +423,33 @@ export async function uploadVideoJob(
   form.append("show_hook_banner", String(opts.show_hook_banner));
   form.append("enable_hook_reordering", String(opts.enable_hook_reordering));
   form.append("enable_silence_trimming", String(opts.enable_silence_trimming));
+  if (opts.enable_audio_polish !== undefined) {
+    form.append("enable_audio_polish", String(opts.enable_audio_polish));
+  }
+  if (opts.enable_dereverb !== undefined) {
+    form.append("enable_dereverb", String(opts.enable_dereverb));
+  }
+  if (opts.enable_jumpcuts !== undefined) {
+    form.append("enable_jumpcuts", String(opts.enable_jumpcuts));
+  }
+  if (opts.enable_dynamic_zooms !== undefined) {
+    form.append("enable_dynamic_zooms", String(opts.enable_dynamic_zooms));
+  }
+  if (opts.enable_sfx !== undefined) {
+    form.append("enable_sfx", String(opts.enable_sfx));
+  }
+  if (opts.music_bed !== undefined) {
+    form.append("music_bed", opts.music_bed);
+  }
+  if (opts.enable_broll !== undefined) {
+    form.append("enable_broll", String(opts.enable_broll));
+  }
+  if (opts.custom_prompt && opts.custom_prompt.trim()) {
+    form.append("custom_prompt", opts.custom_prompt.trim());
+  }
+  if (opts.generate_episode_pack !== undefined) {
+    form.append("generate_episode_pack", String(opts.generate_episode_pack));
+  }
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -865,4 +903,41 @@ export async function forceQueueDiscoveredVideo(
   return apiFetch<DiscoveredVideo>(`/api/autopilot/history/${id}/queue`, {
     method: "POST",
   });
+}
+
+// --- Pro Custom Fonts & Noto Emojis ---
+
+export async function listCustomFonts(): Promise<CustomFontItem[]> {
+  return apiFetch<CustomFontItem[]>("/api/fonts", { cache: "no-store" });
+}
+
+export async function uploadCustomFont(
+  file: File,
+  fontName?: string
+): Promise<CustomFontItem> {
+  const form = new FormData();
+  form.append("file", file);
+  if (fontName && fontName.trim()) {
+    form.append("font_name", fontName.trim());
+  }
+  return apiFetch<CustomFontItem>("/api/fonts", {
+    method: "POST",
+    body: form,
+  });
+}
+
+export async function deleteCustomFont(fontId: string): Promise<void> {
+  await apiFetch(`/api/fonts/${encodeURIComponent(fontId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function listNotoEmojis(): Promise<{ shortcode: string; url: string }[]> {
+  return apiFetch<{ shortcode: string; url: string }[]>("/api/emojis", {
+    cache: "force-cache",
+  });
+}
+
+export function emojiPngUrl(shortcode: string): string {
+  return `${API_BASE}/api/emojis/${encodeURIComponent(shortcode)}.png`;
 }

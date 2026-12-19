@@ -6,3 +6,6 @@ onnxruntime-gpu>=1.19.0
 faster-whisper>=1.0.3
 huggingface-hub>=0.25.0
 timm>=1.0.9
+clearvoice>=0.1.0
+resemble-enhance>=0.0.1
+silero-vad[onnx-gpu]>=5.1

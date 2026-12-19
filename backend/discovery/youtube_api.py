@@ -309,19 +309,22 @@ def _enrich_via_ytdlp(candidates: list[RawVideoCandidate]) -> list[RawVideoCandi
     )
     ydl_opts["sleep_interval_requests"] = 0
 
-    if len(candidates) <= 1:
-        if not candidates:
-            return []
-        cand, bot_err = _enrich_one_via_ytdlp(candidates[0], ydl_opts)
-        if bot_err:
-            logger.warning("Aborting yt-dlp discovery enrich immediately on bot/runtime guard: %s", bot_err)
-        return [cand]
+    if not candidates:
+        return []
+
+    first_cand, bot_err = _enrich_one_via_ytdlp(candidates[0], ydl_opts)
+    if bot_err:
+        logger.warning("Aborting yt-dlp discovery enrich immediately on bot/runtime guard: %s", bot_err)
+        return candidates
+    if len(candidates) == 1:
+        return [first_cand]
 
     ordered: list[RawVideoCandidate | None] = [None] * len(candidates)
+    ordered[0] = first_cand
     with ThreadPoolExecutor(max_workers=5) as pool:
         future_map = {
             pool.submit(_enrich_one_via_ytdlp, cand, ydl_opts): idx
-            for idx, cand in enumerate(candidates)
+            for idx, cand in enumerate(candidates[1:], start=1)
         }
         bot_aborted = False
         for fut in as_completed(future_map):

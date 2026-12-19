@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any, Sequence
@@ -25,6 +26,14 @@ from worker.ingest import probe_media
 from worker.manifest import CaptionWord, ClipManifest, DepthHeroBeat, PaneSpec, ShotSpec
 from worker.matte_stabilizer import stabilize_matte_sequence
 from worker.matting import MattingBackend, get_matting_backend, run_selective_matting
+from worker.polish_fx import (
+    build_audio_fx_filtergraph,
+    build_broll_overlay_filters,
+    build_punch_zoom_filter_lines,
+    build_punch_zoom_intervals,
+    collect_sfx_cues,
+    resolve_music_bed_path,
+)
 from worker.spatial_layout import sync_manifest_from_text_layout
 from worker.templates import get_template
 from worker.thumbnail import generate_thumbnails_from_raw
@@ -37,6 +46,248 @@ def _escape_ffmpeg_filter_path(path: Path) -> str:
     resolved = path.resolve().as_posix()
     escaped = resolved.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
     return f"'{escaped}'"
+
+
+def _prepare_effective_fonts_dir(manifest: ClipManifest, clip_dir: Path, settings: Settings) -> Path:
+    """Materialize user's custom .ttf/.otf alongside bundled assets/fonts/ when custom_font_object_key is set."""
+    ov = manifest.captions.template_overrides or {}
+    obj_key = str(ov.get("custom_font_object_key") or "").strip()
+    if not obj_key:
+        return settings.assets_fonts_dir
+
+    custom_dir = clip_dir / "_fonts"
+    custom_dir.mkdir(parents=True, exist_ok=True)
+    if settings.assets_fonts_dir.exists():
+        for fpath in settings.assets_fonts_dir.glob("*"):
+            if fpath.is_file() and fpath.suffix.lower() in (".ttf", ".otf"):
+                dst = custom_dir / fpath.name
+                if not dst.exists():
+                    shutil.copy2(fpath, dst)
+    try:
+        from backend.storage.manager import get_storage_backend
+
+        storage = get_storage_backend(settings)
+        font_dst = custom_dir / Path(obj_key).name
+        if not font_dst.exists():
+            storage.download_to_path(obj_key, font_dst)
+    except Exception as exc:
+        logger.warning("Could not materialize custom font %s (%s); using bundled fonts", obj_key, exc)
+        return settings.assets_fonts_dir
+    return custom_dir
+
+
+def _resolve_valid_emoji_overlays(
+    manifest: ClipManifest,
+    settings: Settings,
+) -> list[tuple[Any, Path]]:
+    tl = getattr(manifest, "text_layout", None)
+    if tl is None or not getattr(tl, "emoji_overlays", None):
+        return []
+    emojis_dir = settings.assets_emojis_dir
+    if not emojis_dir.exists():
+        return []
+    out: list[tuple[Any, Path]] = []
+    for ov in tl.emoji_overlays:
+        clean_sc = re.sub(r"[^a-z0-9_]", "", (ov.shortcode or "").lower())
+        png = emojis_dir / f"{clean_sc}.png"
+        if clean_sc and png.exists() and ov.end_sec > ov.start_sec:
+            out.append((ov, png))
+    return out
+
+
+def _apply_emoji_overlays_fg(
+    fg_lines: list[str],
+    in_label: str,
+    out_label: str,
+    emoji_items: Sequence[tuple[Any, Path]],
+    first_input_idx: int,
+    out_w: int = 1080,
+    out_h: int = 1920,
+) -> list[str]:
+    if not emoji_items:
+        fg_lines.append(f"[{in_label}]format=yuv420p[{out_label}]")
+        return []
+    extra_inputs: list[str] = []
+    cur = in_label
+    for k, (ov, png_path) in enumerate(emoji_items):
+        inp_idx = first_input_idx + k
+        extra_inputs.extend(["-i", str(png_path)])
+        sz = max(36, min(180, int(ov.size_px)))
+        x_pos = max(0, min(out_w - sz, int(ov.x_px) - sz // 2))
+        y_pos = max(0, min(out_h - sz, int(ov.y_px) - sz // 2))
+        is_last = k == len(emoji_items) - 1
+        nxt = f"v_em_{k}"
+        fg_lines.append(f"[{inp_idx}:v]scale={sz}:{sz}:flags=lanczos,format=rgba[em_s_{k}]")
+        tail_fmt = ",format=yuv420p" if is_last else ""
+        target_lbl = out_label if is_last else nxt
+        fg_lines.append(
+            f"[{cur}][em_s_{k}]overlay=x={x_pos}:y={y_pos}:eof_action=repeat:"
+            f"enable='between(t,{ov.start_sec:.3f},{ov.end_sec:.3f})':format=auto{tail_fmt}[{target_lbl}]"
+        )
+        cur = nxt
+    return extra_inputs
+
+
+def _resolve_active_broll_items(
+    manifest: ClipManifest,
+    clip_dir: Path,
+    settings: Settings,
+    active_depth_beats: Sequence[Any] = (),
+) -> list[tuple[Any, Path]]:
+    """Resolve locally downloaded B-roll MP4s, strictly excluding intervals overlapping depth_beats."""
+    tl = getattr(manifest, "text_layout", None)
+    if tl is None or not getattr(tl, "broll_beats", None):
+        return []
+    fx = getattr(tl, "fx", None)
+    if fx is not None and getattr(fx, "enable_broll", True) is False:
+        return []
+
+    depth_spans = [
+        (float(getattr(b, "start_sec", 0.0)), float(getattr(b, "end_sec", 0.0)))
+        for b in active_depth_beats
+        if not getattr(b, "promote_to_front", False)
+    ]
+    out: list[tuple[Any, Path]] = []
+    for beat in tl.broll_beats:
+        if not getattr(beat, "enabled", True):
+            continue
+        bs = float(getattr(beat, "start_sec", 0.0))
+        be = float(getattr(beat, "end_sec", 0.0))
+        if be <= bs + 0.2:
+            continue
+        # Never allow B-roll to overlap behind-speaker depth hero intervals
+        if any(not (be <= ds - 0.15 or bs >= de + 0.15) for ds, de in depth_spans):
+            continue
+
+        local_cand = Path(str(getattr(beat, "local_path", "") or "")) if getattr(beat, "local_path", "") else None
+        if local_cand and local_cand.exists() and local_cand.stat().st_size > 0:
+            out.append((beat, local_cand))
+            continue
+
+        fallback_local = clip_dir / "broll" / f"{beat.id}.mp4"
+        if fallback_local.exists() and fallback_local.stat().st_size > 0:
+            out.append((beat, fallback_local))
+            continue
+
+        obj_key = str(getattr(beat, "object_key", "") or "").strip()
+        if obj_key and not obj_key.startswith("http"):
+            try:
+                from backend.storage.manager import get_storage_backend
+
+                storage = get_storage_backend(settings)
+                downloaded = storage.download_to_path(obj_key, fallback_local)
+                if downloaded.exists() and downloaded.stat().st_size > 0:
+                    out.append((beat, downloaded))
+            except Exception as exc:
+                logger.debug("B-roll asset download skipped for %s (%s)", beat.id, exc)
+    return out
+
+
+def _append_wave3_fx_filters(
+    *,
+    lines: list[str],
+    v_in_label: str,
+    v_out_label: str,
+    a_in_label: str | None,
+    a_out_label: str,
+    manifest: ClipManifest,
+    clip_dir: Path,
+    settings: Settings,
+    first_input_idx: int,
+    clip_dur: float,
+    out_fps: float,
+    out_w: int,
+    out_h: int,
+    has_audio: bool,
+    active_depth_beats: Sequence[Any] = (),
+) -> tuple[list[str], int, bool]:
+    """Append B-roll overlays (under captions), 1.07x dynamic zooms, cue SFX, and auto-ducked music."""
+    tl = getattr(manifest, "text_layout", None)
+    fx = getattr(tl, "fx", None) if tl is not None else None
+    enable_zooms = bool(getattr(fx, "enable_dynamic_zooms", False)) if fx is not None else False
+    enable_sfx = bool(getattr(fx, "enable_sfx", False)) if fx is not None else False
+    music_bed = str(getattr(fx, "music_bed", "none") or "none") if fx is not None else "none"
+
+    broll_items = _resolve_active_broll_items(manifest, clip_dir, settings, active_depth_beats)
+    zoom_ivs = (
+        build_punch_zoom_intervals(
+            clip_duration_sec=clip_dur,
+            depth_beats=active_depth_beats or manifest.depth_hero_beats,
+            jump_cut_times=[s.start for s in (manifest.shots or [])[1:]],
+            broll_beats=[b for b, _ in broll_items],
+        )
+        if enable_zooms
+        else []
+    )
+
+    cur_idx = first_input_idx
+    extra_inputs: list[str] = []
+
+    if broll_items:
+        b_lines, b_inputs, cur_idx = build_broll_overlay_filters(
+            in_label=v_in_label,
+            out_label="v_w3_prezoom" if zoom_ivs else v_out_label,
+            broll_items=broll_items,
+            first_input_idx=cur_idx,
+            out_fps=out_fps,
+            out_w=out_w,
+            out_h=out_h,
+        )
+        lines.extend(b_lines)
+        extra_inputs.extend(b_inputs)
+        if zoom_ivs:
+            lines.extend(
+                build_punch_zoom_filter_lines(
+                    "v_w3_prezoom",
+                    v_out_label,
+                    zoom_ivs,
+                    out_w=out_w,
+                    out_h=out_h,
+                )
+            )
+    elif zoom_ivs:
+        lines.extend(
+            build_punch_zoom_filter_lines(
+                v_in_label,
+                v_out_label,
+                zoom_ivs,
+                out_w=out_w,
+                out_h=out_h,
+            )
+        )
+    else:
+        lines.append(f"[{v_in_label}]null[{v_out_label}]")
+
+    has_audio_fx = False
+    if has_audio and a_in_label and (enable_sfx or music_bed != "none"):
+        sfx_cues = collect_sfx_cues(
+            clip_duration_sec=clip_dur,
+            enable_sfx=enable_sfx,
+            depth_beats=active_depth_beats or manifest.depth_hero_beats,
+            broll_beats=[b for b, _ in broll_items],
+            zoom_intervals=zoom_ivs,
+            audio_dir=settings.assets_audio_dir,
+        )
+        bed_path = resolve_music_bed_path(
+            music_bed,
+            arc_type=manifest.arc_type,
+            audio_dir=settings.assets_audio_dir,
+        )
+        if sfx_cues or bed_path is not None:
+            afx = build_audio_fx_filtergraph(
+                voice_in_label=a_in_label,
+                out_label=a_out_label,
+                clip_duration_sec=clip_dur,
+                first_input_idx=cur_idx,
+                sfx_cues=sfx_cues,
+                music_bed_path=bed_path,
+            )
+            lines.extend(afx.filter_lines)
+            extra_inputs.extend(afx.input_args)
+            cur_idx = afx.next_input_idx
+            has_audio_fx = True
+
+    return extra_inputs, cur_idx, has_audio_fx
 
 
 def _detect_nonsilent_intervals(
@@ -117,8 +368,149 @@ def _remap_words_for_silence_trim(
         ne = _remap_time_through_intervals(w.end, intervals)
         if ne <= ns:
             ne = round(ns + 0.06, 3)
-        out.append(CaptionWord(id=w.id, word=w.word, start=ns, end=ne, emphasis=w.emphasis))
+        out.append(
+            CaptionWord(
+                id=w.id,
+                word=w.word,
+                start=ns,
+                end=ne,
+                emphasis=w.emphasis,
+                confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
+            )
+        )
     return out
+
+
+def _intersect_interval_lists(
+    a: Sequence[tuple[float, float]],
+    b: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for a0, a1 in a:
+        for b0, b1 in b:
+            lo = max(a0, b0)
+            hi = min(a1, b1)
+            if hi > lo + 0.05:
+                out.append((round(lo, 4), round(hi, 4)))
+    return out
+
+
+def _compute_trim_by_text_intervals(
+    total_dur: float,
+    trim_start_sec: float = 0.0,
+    trim_end_sec: float | None = None,
+    cut_intervals: Sequence[Sequence[float]] = (),
+) -> list[tuple[float, float]]:
+    t0 = max(0.0, min(total_dur - 0.1, float(trim_start_sec or 0.0)))
+    t1 = total_dur if trim_end_sec is None else max(t0 + 0.1, min(total_dur, float(trim_end_sec)))
+    kept: list[tuple[float, float]] = [(round(t0, 4), round(t1, 4))]
+    cuts = sorted(
+        [(float(iv[0]), float(iv[1])) for iv in (cut_intervals or []) if len(iv) >= 2 and float(iv[1]) > float(iv[0]) + 0.02]
+    )
+    for cs, ce in cuts:
+        nxt: list[tuple[float, float]] = []
+        for bs, be in kept:
+            if ce <= bs or cs >= be:
+                nxt.append((bs, be))
+                continue
+            if cs > bs + 0.05:
+                nxt.append((bs, round(cs, 4)))
+            if be > ce + 0.05:
+                nxt.append((round(ce, 4), be))
+        kept = nxt
+    return kept or [(0.0, round(total_dur, 4))]
+
+
+def _filter_and_remap_words_for_trim(
+    words: list[CaptionWord],
+    keep_intervals: Sequence[tuple[float, float]],
+    cut_intervals: Sequence[Sequence[float]] = (),
+    trim_start_sec: float = 0.0,
+    trim_end_sec: float | None = None,
+) -> list[CaptionWord]:
+    cuts = [(float(iv[0]), float(iv[1])) for iv in (cut_intervals or []) if len(iv) >= 2]
+    filtered: list[CaptionWord] = []
+    for w in words:
+        w_mid = (w.start + w.end) / 2.0
+        if w_mid < trim_start_sec - 0.02:
+            continue
+        if trim_end_sec is not None and w_mid > trim_end_sec + 0.02:
+            continue
+        if any(cs <= w_mid <= ce for cs, ce in cuts):
+            continue
+        filtered.append(w)
+    return _remap_words_for_silence_trim(filtered, keep_intervals)
+
+
+def _remap_text_layout_for_trim(
+    manifest: ClipManifest,
+    keep_intervals: Sequence[tuple[float, float]],
+    cut_intervals: Sequence[Sequence[float]] = (),
+    trim_start_sec: float = 0.0,
+    trim_end_sec: float | None = None,
+) -> ClipManifest:
+    """Return a shallow-safe render copy of manifest with text_layout & depth_hero_beats mapped to keep_intervals."""
+    if not manifest.text_layout and not manifest.depth_hero_beats:
+        return manifest
+    cuts = [(float(iv[0]), float(iv[1])) for iv in (cut_intervals or []) if len(iv) >= 2]
+
+    def _is_dropped(mid: float) -> bool:
+        if mid < trim_start_sec - 0.02:
+            return True
+        if trim_end_sec is not None and mid > trim_end_sec + 0.02:
+            return True
+        return any(cs <= mid <= ce for cs, ce in cuts)
+
+    copy_m = manifest.model_copy(deep=True)
+    if copy_m.text_layout is not None:
+        new_cues = []
+        for cue in copy_m.text_layout.foreground_cues:
+            kept_words = []
+            for w in cue.words:
+                wm = (w.start_sec + w.end_sec) / 2.0
+                if _is_dropped(wm):
+                    continue
+                ws = _remap_time_through_intervals(w.start_sec, keep_intervals)
+                we = _remap_time_through_intervals(w.end_sec, keep_intervals)
+                if we <= ws:
+                    we = round(ws + 0.06, 3)
+                kept_words.append(w.model_copy(update={"start_sec": ws, "end_sec": we}))
+            if cue.words and not kept_words:
+                continue
+            if kept_words:
+                cs = kept_words[0].start_sec
+                ce = max(cs + 0.15, kept_words[-1].end_sec)
+            else:
+                if _is_dropped((cue.start_sec + cue.end_sec) / 2.0):
+                    continue
+                cs = _remap_time_through_intervals(cue.start_sec, keep_intervals)
+                ce = max(cs + 0.15, _remap_time_through_intervals(cue.end_sec, keep_intervals))
+            new_cues.append(
+                cue.model_copy(update={"start_sec": cs, "end_sec": ce, "words": kept_words})
+            )
+        copy_m.text_layout.foreground_cues = new_cues
+
+        new_tl_beats = []
+        for b in copy_m.text_layout.depth_beats:
+            if _is_dropped((b.start_sec + b.end_sec) / 2.0):
+                continue
+            bs = _remap_time_through_intervals(b.start_sec, keep_intervals)
+            be = _remap_time_through_intervals(b.end_sec, keep_intervals)
+            if be - bs >= 0.2:
+                new_tl_beats.append(b.model_copy(update={"start_sec": bs, "end_sec": be}))
+        copy_m.text_layout.depth_beats = new_tl_beats
+
+    if copy_m.depth_hero_beats:
+        new_beats = []
+        for b in copy_m.depth_hero_beats:
+            if _is_dropped((b.start_sec + b.end_sec) / 2.0):
+                continue
+            bs = _remap_time_through_intervals(b.start_sec, keep_intervals)
+            be = _remap_time_through_intervals(b.end_sec, keep_intervals)
+            if be - bs >= 0.2:
+                new_beats.append(b.model_copy(update={"start_sec": bs, "end_sec": be}))
+        copy_m.depth_hero_beats = new_beats
+    return copy_m
 
 
 def _simplify_piecewise_points(
@@ -809,6 +1201,8 @@ def _try_depth_composited_render(
             else _merge_intervals([[b.start_sec, b.end_sec] for b in active_depth_beats])
         )
 
+        eff_fonts_dir = _prepare_effective_fonts_dir(manifest, clip_dir, settings)
+        emoji_items = _resolve_valid_emoji_overlays(manifest, settings)
         depth_ass_path = clip_dir / "depth_hero.ass"
         fg_ass_path = clip_dir / "foreground_captions.ass"
         generate_depth_hero_ass(manifest, depth_ass_path, beats=active_depth_beats)
@@ -817,16 +1211,17 @@ def _try_depth_composited_render(
             fg_ass_path,
             remapped_words=remapped_words,
             watermark=is_wm,
-            fonts_dir=settings.assets_fonts_dir,
+            fonts_dir=eff_fonts_dir,
             include_depth_hero=False,
             promoted_beats=stab.adjusted_beats,
         )
 
         esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
         esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
-        esc_fonts = _escape_ffmpeg_filter_path(settings.assets_fonts_dir)
+        esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
         enable_expr = _build_overlay_enable_expr(active_depth_beats)
 
+        clean_probe_fx = probe_media(clean_reframed_path)
         comp_lines: list[str] = [
             "[0:v]split=3[v_thumb][v_bg][v_fg_src]",
             "[v_thumb]fps=1,format=yuvj420p[v_thumb_out]" if generate_thumbnails else "[v_thumb]nullsink",
@@ -835,8 +1230,30 @@ def _try_depth_composited_render(
             f"[1:v]scale={out_w}:{out_h},format=gray[v_matte]",
             "[v_fg_fmt][v_matte]alphamerge[v_fg_cutout]",
             f"[v_bg_text][v_fg_cutout]overlay=format=auto:enable='{enable_expr}'[v_depth]",
-            f"[v_depth]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p[vfinal]",
         ]
+        fx_inputs, next_inp_idx, has_audio_fx = _append_wave3_fx_filters(
+            lines=comp_lines,
+            v_in_label="v_depth",
+            v_out_label="v_depth_fx",
+            a_in_label="0:a" if clean_probe_fx.has_audio else None,
+            a_out_label="afinal_fx",
+            manifest=manifest,
+            clip_dir=clip_dir,
+            settings=settings,
+            first_input_idx=2,
+            clip_dur=total_dur,
+            out_fps=out_fps,
+            out_w=out_w,
+            out_h=out_h,
+            has_audio=clean_probe_fx.has_audio,
+            active_depth_beats=active_depth_beats,
+        )
+        comp_lines.append(
+            f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
+        )
+        emoji_inputs = _apply_emoji_overlays_fg(
+            comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+        )
         filter_script_path = clip_dir / "filter_complex.txt"
         filter_script_path.write_text(";\n".join(comp_lines), encoding="utf-8")
 
@@ -846,6 +1263,11 @@ def _try_depth_composited_render(
                     stale.unlink(missing_ok=True)
             thumbs_raw_dir.mkdir(parents=True, exist_ok=True)
 
+        audio_map_args = (
+            ["-map", "[afinal_fx]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+            if has_audio_fx
+            else ["-map", "0:a?", "-c:a", "copy"]
+        )
         last_err = ""
         for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
             pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
@@ -859,12 +1281,13 @@ def _try_depth_composited_render(
                 str(clean_reframed_path),
                 "-i",
                 str(matte_path),
+                *fx_inputs,
+                *emoji_inputs,
                 "-filter_complex_script",
                 str(filter_script_path),
                 "-map",
                 "[vfinal]",
-                "-map",
-                "0:a?",
+                *audio_map_args,
                 "-t",
                 f"{SAFE_RENDER_CEILING_SEC:.1f}",
                 "-r",
@@ -873,8 +1296,6 @@ def _try_depth_composited_render(
                 str(resolved_threads),
                 *codec_args,
                 *pix_fmt_args,
-                "-c:a",
-                "copy",
                 "-movflags",
                 "+faststart",
                 str(output_mp4_path),
@@ -979,27 +1400,53 @@ def render_clip_from_manifest(
             f"Clip {manifest.clip_id} duration {total_dur:.2f}s exceeds {SAFE_RENDER_CEILING_SEC:.1f}s safe ceiling"
         )
 
-    # Optional silence trimming
+    # Optional Trim-by-Text & silence trimming
+    trim_start = float(getattr(manifest.audio, "trim_start_sec", 0.0) or 0.0)
+    trim_end = getattr(manifest.audio, "trim_end_sec", None)
+    cut_ivs = list(getattr(manifest.audio, "cut_intervals", None) or [])
+    has_text_trim = trim_start > 0.02 or (trim_end is not None and float(trim_end) < total_dur - 0.02) or bool(cut_ivs)
+
     keep_intervals: list[tuple[float, float]] = [(0.0, total_dur)]
-    remapped_words = manifest.captions.words
+    if has_text_trim:
+        keep_intervals = _compute_trim_by_text_intervals(total_dur, trim_start, trim_end, cut_ivs)
+
     if manifest.audio.silence_trim_ms > 0:
-        keep_intervals = _detect_nonsilent_intervals(
+        sil_intervals = _detect_nonsilent_intervals(
             source_clip_path,
             manifest.audio.silence_trim_ms,
             total_dur,
             fps,
         )
-        if len(keep_intervals) > 1 or keep_intervals[0] != (0.0, total_dur):
-            remapped_words = _remap_words_for_silence_trim(manifest.captions.words, keep_intervals)
+        keep_intervals = _intersect_interval_lists(keep_intervals, sil_intervals) or keep_intervals
+
+    has_interval_trim = len(keep_intervals) > 1 or keep_intervals[0] != (0.0, total_dur)
+    render_manifest = manifest
+    remapped_words = manifest.captions.words
+    if has_interval_trim:
+        remapped_words = _filter_and_remap_words_for_trim(
+            manifest.captions.words,
+            keep_intervals,
+            cut_intervals=cut_ivs,
+            trim_start_sec=trim_start,
+            trim_end_sec=trim_end,
+        )
+        render_manifest = _remap_text_layout_for_trim(
+            manifest,
+            keep_intervals,
+            cut_intervals=cut_ivs,
+            trim_start_sec=trim_start,
+            trim_end_sec=trim_end,
+        )
 
     is_wm = manifest.watermark if watermark is None else bool(watermark)
     manifest.watermark = is_wm
+    render_manifest.watermark = is_wm
 
     # Pass 1: Loudness measurement
     loud_stats = _measure_loudnorm(
         source_clip_path,
         manifest.audio.target_lufs,
-        keep_intervals=keep_intervals if len(keep_intervals) > 1 else None,
+        keep_intervals=keep_intervals if has_interval_trim else None,
     )
     if loud_stats:
         loudnorm_filter = (
@@ -1090,7 +1537,7 @@ def render_clip_from_manifest(
     )
     if wants_depth_composite:
         depth_ok, _ = _try_depth_composited_render(
-            manifest=manifest,
+            manifest=render_manifest,
             source_clip_path=source_clip_path,
             output_mp4_path=output_mp4_path,
             settings=settings,
@@ -1110,6 +1557,11 @@ def render_clip_from_manifest(
             matting_backend=matting_backend,
         )
         if depth_ok:
+            if render_manifest is not manifest:
+                manifest.metadata = render_manifest.metadata
+                manifest.depth_applied = render_manifest.depth_applied
+                manifest.depth_fallback_reason = render_manifest.depth_fallback_reason
+                manifest.depth_matte_intervals = render_manifest.depth_matte_intervals
             if generate_thumbnails:
                 thumb_text = (manifest.thumbnail.thumbnail_text or manifest.hook_title or "").strip()
                 manifest.thumbnail = generate_thumbnails_from_raw(
@@ -1138,22 +1590,27 @@ def render_clip_from_manifest(
             )
 
     # Standard single-pass foreground render (or graceful depth fallback)
+    eff_fonts_dir = _prepare_effective_fonts_dir(render_manifest, output_mp4_path.parent, settings)
+    emoji_items = _resolve_valid_emoji_overlays(render_manifest, settings)
     ass_path = output_mp4_path.parent / "clip.ass"
     generate_ass_subtitles(
-        manifest,
+        render_manifest,
         ass_path,
         remapped_words=remapped_words,
         watermark=is_wm,
-        fonts_dir=settings.assets_fonts_dir,
+        fonts_dir=eff_fonts_dir,
         include_depth_hero=True,
-        promoted_beats=manifest.depth_hero_beats,
+        promoted_beats=render_manifest.depth_hero_beats,
     )
 
     has_banner = (
         (manifest.show_hook_banner and bool((manifest.on_screen_hook or "").strip()))
         or (manifest.hook_title_enabled and bool((manifest.hook_title or "").strip()))
     )
-    need_ass = bool(manifest.captions.enabled or has_banner or is_wm)
+    tl_cfg_render = getattr(render_manifest, "text_layout", None)
+    has_prog_bar = bool(tl_cfg_render is not None and getattr(tl_cfg_render, "progress_bar_enabled", True))
+    has_hook_bar = bool(tl_cfg_render is not None and getattr(tl_cfg_render, "hook_bar", None) and tl_cfg_render.hook_bar.enabled)
+    need_ass = bool(manifest.captions.enabled or has_banner or has_hook_bar or has_prog_bar or is_wm)
 
     clean_reframed_path = output_mp4_path.parent / "clean_reframed.mp4"
     emit_clean_in_pass = not clean_reframed_path.exists()
@@ -1182,19 +1639,44 @@ def render_clip_from_manifest(
     else:
         v_burn_src = v_pre_ass
 
+    if emit_clean_in_pass:
+        fg_lines.append(f"[{a_pre_loud}]{loudnorm_filter},asplit=2[a_loud_fx][aclean]")
+    else:
+        fg_lines.append(f"[{a_pre_loud}]{loudnorm_filter}[a_loud_fx]")
+
+    fx_inputs, next_inp_idx, has_audio_fx = _append_wave3_fx_filters(
+        lines=fg_lines,
+        v_in_label=v_burn_src,
+        v_out_label="v_burn_fx",
+        a_in_label="a_loud_fx" if clip_probe.has_audio else None,
+        a_out_label="afinal",
+        manifest=render_manifest,
+        clip_dir=output_mp4_path.parent,
+        settings=settings,
+        first_input_idx=1,
+        clip_dur=total_dur,
+        out_fps=manifest.output_video.fps,
+        out_w=out_w,
+        out_h=out_h,
+        has_audio=clip_probe.has_audio,
+        active_depth_beats=render_manifest.depth_hero_beats,
+    )
+    if not has_audio_fx:
+        fg_lines.append("[a_loud_fx]anull[afinal]")
+
     if need_ass:
         esc_ass = _escape_ffmpeg_filter_path(ass_path)
-        esc_fonts = _escape_ffmpeg_filter_path(settings.assets_fonts_dir)
+        esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
         fg_lines.append(
-            f"[{v_burn_src}]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p[vfinal]"
+            f"[v_burn_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
+        )
+        emoji_inputs = _apply_emoji_overlays_fg(
+            fg_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
     else:
-        fg_lines.append(f"[{v_burn_src}]format=yuv420p[vfinal]")
-
-    if emit_clean_in_pass:
-        fg_lines.append(f"[{a_pre_loud}]{loudnorm_filter},asplit=2[afinal][aclean]")
-    else:
-        fg_lines.append(f"[{a_pre_loud}]{loudnorm_filter}[afinal]")
+        emoji_inputs = _apply_emoji_overlays_fg(
+            fg_lines, "v_burn_fx", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+        )
 
     filter_complex = ";\n".join(fg_lines)
     filter_script_path = output_mp4_path.parent / "filter_complex.txt"
@@ -1213,6 +1695,8 @@ def render_clip_from_manifest(
             "error",
             "-i",
             str(source_clip_path),
+            *fx_inputs,
+            *emoji_inputs,
             "-filter_complex_script",
             str(filter_script_path),
             "-map",
@@ -1340,7 +1824,13 @@ def bake_clip_from_clean_plate(
     output_mp4_path = clip_dir / "rendered.mp4"
     source_clip_path = clip_dir / "source_clip.mp4"
 
-    if not clean_path.exists():
+    has_text_trim = bool(
+        float(getattr(manifest.audio, "trim_start_sec", 0.0) or 0.0) > 0.02
+        or getattr(manifest.audio, "trim_end_sec", None) is not None
+        or getattr(manifest.audio, "cut_intervals", None)
+    )
+
+    if not clean_path.exists() or (has_text_trim and source_clip_path.exists()):
         if not source_clip_path.exists():
             raise FileNotFoundError(f"Neither clean_reframed.mp4 nor source_clip.mp4 exists in {clip_dir}")
         render_clip_from_manifest(
@@ -1388,6 +1878,8 @@ def bake_clip_from_clean_plate(
 
     rematted_intervals: list[list[float]] = []
     matte_path = clip_dir / "depth_matte.mp4"
+    eff_fonts_dir = _prepare_effective_fonts_dir(manifest, clip_dir, settings)
+    emoji_items = _resolve_valid_emoji_overlays(manifest, settings)
 
     if wants_depth:
         missing_beats, uncovered_ivs = _uncovered_beats_and_intervals(
@@ -1404,13 +1896,13 @@ def bake_clip_from_clean_plate(
                 manifest,
                 fg_ass_path,
                 watermark=is_wm,
-                fonts_dir=settings.assets_fonts_dir,
+                fonts_dir=eff_fonts_dir,
                 include_depth_hero=False,
                 promoted_beats=manifest.depth_hero_beats,
             )
             esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
             esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
-            esc_fonts = _escape_ffmpeg_filter_path(settings.assets_fonts_dir)
+            esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
             enable_expr = _build_overlay_enable_expr(active_behind)
             comp_lines = [
                 "[0:v]split=2[v_bg][v_fg_src]",
@@ -1419,10 +1911,37 @@ def bake_clip_from_clean_plate(
                 f"[1:v]scale={out_w}:{out_h},format=gray[v_matte]",
                 "[v_fg_fmt][v_matte]alphamerge[v_fg_cutout]",
                 f"[v_bg_text][v_fg_cutout]overlay=format=auto:enable='{enable_expr}'[v_depth]",
-                f"[v_depth]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p[vfinal]",
             ]
+            fx_inputs, next_inp_idx, has_audio_fx = _append_wave3_fx_filters(
+                lines=comp_lines,
+                v_in_label="v_depth",
+                v_out_label="v_depth_fx",
+                a_in_label="0:a" if clean_probe.has_audio else None,
+                a_out_label="afinal_fx",
+                manifest=manifest,
+                clip_dir=clip_dir,
+                settings=settings,
+                first_input_idx=2,
+                clip_dur=clip_dur,
+                out_fps=out_fps,
+                out_w=out_w,
+                out_h=out_h,
+                has_audio=clean_probe.has_audio,
+                active_depth_beats=active_behind,
+            )
+            comp_lines.append(
+                f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
+            )
+            emoji_inputs = _apply_emoji_overlays_fg(
+                comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            )
             fscript = clip_dir / "filter_complex_bake.txt"
             fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
+            audio_map_args = (
+                ["-map", "[afinal_fx]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+                if has_audio_fx
+                else ["-map", "0:a?", "-c:a", "copy"]
+            )
             for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
                 pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
                 cmd = [
@@ -1435,12 +1954,13 @@ def bake_clip_from_clean_plate(
                     str(clean_path),
                     "-i",
                     str(matte_path),
+                    *fx_inputs,
+                    *emoji_inputs,
                     "-filter_complex_script",
                     str(fscript),
                     "-map",
                     "[vfinal]",
-                    "-map",
-                    "0:a?",
+                    *audio_map_args,
                     "-t",
                     f"{SAFE_RENDER_CEILING_SEC:.1f}",
                     "-r",
@@ -1449,8 +1969,6 @@ def bake_clip_from_clean_plate(
                     str(resolved_threads),
                     *codec_args,
                     *pix_fmt_args,
-                    "-c:a",
-                    "copy",
                     "-movflags",
                     "+faststart",
                     str(output_mp4_path),
@@ -1544,13 +2062,13 @@ def bake_clip_from_clean_plate(
                     manifest,
                     fg_ass_path,
                     watermark=is_wm,
-                    fonts_dir=settings.assets_fonts_dir,
+                    fonts_dir=eff_fonts_dir,
                     include_depth_hero=False,
                     promoted_beats=manifest.depth_hero_beats,
                 )
                 esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
                 esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
-                esc_fonts = _escape_ffmpeg_filter_path(settings.assets_fonts_dir)
+                esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
                 enable_expr = _build_overlay_enable_expr(active_behind)
                 comp_lines = [
                     "[0:v]split=2[v_bg][v_fg_src]",
@@ -1559,10 +2077,37 @@ def bake_clip_from_clean_plate(
                     f"[1:v]scale={out_w}:{out_h},format=gray[v_matte]",
                     "[v_fg_fmt][v_matte]alphamerge[v_fg_cutout]",
                     f"[v_bg_text][v_fg_cutout]overlay=format=auto:enable='{enable_expr}'[v_depth]",
-                    f"[v_depth]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p[vfinal]",
                 ]
+                fx_inputs, next_inp_idx, has_audio_fx = _append_wave3_fx_filters(
+                    lines=comp_lines,
+                    v_in_label="v_depth",
+                    v_out_label="v_depth_fx",
+                    a_in_label="0:a" if clean_probe.has_audio else None,
+                    a_out_label="afinal_fx",
+                    manifest=manifest,
+                    clip_dir=clip_dir,
+                    settings=settings,
+                    first_input_idx=2,
+                    clip_dur=clip_dur,
+                    out_fps=out_fps,
+                    out_w=out_w,
+                    out_h=out_h,
+                    has_audio=clean_probe.has_audio,
+                    active_depth_beats=active_behind,
+                )
+                comp_lines.append(
+                    f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
+                )
+                emoji_inputs = _apply_emoji_overlays_fg(
+                    comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+                )
                 fscript = clip_dir / "filter_complex_bake.txt"
                 fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
+                audio_map_args = (
+                    ["-map", "[afinal_fx]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+                    if has_audio_fx
+                    else ["-map", "0:a?", "-c:a", "copy"]
+                )
                 for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
                     pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
                     cmd = [
@@ -1575,12 +2120,13 @@ def bake_clip_from_clean_plate(
                         str(clean_path),
                         "-i",
                         str(matte_path),
+                        *fx_inputs,
+                        *emoji_inputs,
                         "-filter_complex_script",
                         str(fscript),
                         "-map",
                         "[vfinal]",
-                        "-map",
-                        "0:a?",
+                        *audio_map_args,
                         "-t",
                         f"{SAFE_RENDER_CEILING_SEC:.1f}",
                         "-r",
@@ -1589,8 +2135,6 @@ def bake_clip_from_clean_plate(
                         str(resolved_threads),
                         *codec_args,
                         *pix_fmt_args,
-                        "-c:a",
-                        "copy",
                         "-movflags",
                         "+faststart",
                         str(output_mp4_path),
@@ -1611,47 +2155,115 @@ def bake_clip_from_clean_plate(
         manifest,
         ass_path,
         watermark=is_wm,
-        fonts_dir=settings.assets_fonts_dir,
+        fonts_dir=eff_fonts_dir,
         include_depth_hero=True,
         promoted_beats=manifest.depth_hero_beats,
     )
     esc_ass = _escape_ffmpeg_filter_path(ass_path)
-    esc_fonts = _escape_ffmpeg_filter_path(settings.assets_fonts_dir)
-    vf_arg = f"ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p"
+    esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
 
     last_err = ""
-    for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-        pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
-        cmd = [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(clean_path),
-            "-vf",
-            vf_arg,
-            "-t",
-            f"{SAFE_RENDER_CEILING_SEC:.1f}",
-            "-r",
-            f"{out_fps:.3f}",
-            "-threads",
-            str(resolved_threads),
-            *codec_args,
-            *pix_fmt_args,
-            "-c:a",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(output_mp4_path),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
-        if proc.returncode == 0 and output_mp4_path.exists():
-            manifest.metadata.encoder = codec_name
-            if not wants_depth:
-                manifest.depth_applied = False
-            return output_mp4_path, True, rematted_intervals
-        last_err = proc.stderr.strip()
+    fg_bake_lines: list[str] = []
+    fx_inputs, next_inp_idx, has_audio_fx = _append_wave3_fx_filters(
+        lines=fg_bake_lines,
+        v_in_label="0:v",
+        v_out_label="v_bake_fx",
+        a_in_label="0:a" if clean_probe.has_audio else None,
+        a_out_label="afinal_fx",
+        manifest=manifest,
+        clip_dir=clip_dir,
+        settings=settings,
+        first_input_idx=1,
+        clip_dur=clip_dur,
+        out_fps=out_fps,
+        out_w=out_w,
+        out_h=out_h,
+        has_audio=clean_probe.has_audio,
+        active_depth_beats=manifest.depth_hero_beats,
+    )
+    use_complex_fg_bake = bool(emoji_items or fx_inputs or has_audio_fx)
+    if use_complex_fg_bake:
+        fg_bake_lines.append(f"[v_bake_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]")
+        emoji_inputs = _apply_emoji_overlays_fg(
+            fg_bake_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+        )
+        fg_bake_script = clip_dir / "filter_complex_fg_bake.txt"
+        fg_bake_script.write_text(";\n".join(fg_bake_lines), encoding="utf-8")
+        audio_map_args = (
+            ["-map", "[afinal_fx]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+            if has_audio_fx
+            else ["-map", "0:a?", "-c:a", "copy"]
+        )
+        for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
+            pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(clean_path),
+                *fx_inputs,
+                *emoji_inputs,
+                "-filter_complex_script",
+                str(fg_bake_script),
+                "-map",
+                "[vfinal]",
+                *audio_map_args,
+                "-t",
+                f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                "-r",
+                f"{out_fps:.3f}",
+                "-threads",
+                str(resolved_threads),
+                *codec_args,
+                *pix_fmt_args,
+                "-movflags",
+                "+faststart",
+                str(output_mp4_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode == 0 and output_mp4_path.exists():
+                manifest.metadata.encoder = codec_name
+                if not wants_depth:
+                    manifest.depth_applied = False
+                return output_mp4_path, True, rematted_intervals
+            last_err = proc.stderr.strip()
+    else:
+        vf_arg = f"ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p"
+        for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
+            pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(clean_path),
+                "-vf",
+                vf_arg,
+                "-t",
+                f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                "-r",
+                f"{out_fps:.3f}",
+                "-threads",
+                str(resolved_threads),
+                *codec_args,
+                *pix_fmt_args,
+                "-c:a",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(output_mp4_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode == 0 and output_mp4_path.exists():
+                manifest.metadata.encoder = codec_name
+                if not wants_depth:
+                    manifest.depth_applied = False
+                return output_mp4_path, True, rematted_intervals
+            last_err = proc.stderr.strip()
 
     raise RuntimeError(f"Fast bake FFmpeg failed for {manifest.clip_id}: {last_err}")

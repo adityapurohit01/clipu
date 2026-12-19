@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from statistics import median
 from typing import Any, Sequence
 
+from backend.config import get_settings
 from worker.captions import (
     contains_devanagari,
     group_words_into_lines,
@@ -14,6 +16,8 @@ from worker.manifest import (
     CaptionWord,
     ClipManifest,
     DepthHeroBeat,
+    EmojiOverlaySpec,
+    HookBarLayout,
     SceneLayoutMap,
     SceneLayoutSegment,
     ScenePersonZone,
@@ -308,6 +312,138 @@ def _choose_smart_depth_coords(
     return cx, max(320, min(780, fallback_y))
 
 
+_EMOJI_KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
+    (("fire", "viral", "insane", "crazy", "banger", "aag", "tabahi", "zabardast"), "fire"),
+    (("money", "paisa", "paise", "crore", "lakh", "dollar", "profit", "revenue", "funding", "valuation", "rich", "salary"), "money"),
+    (("rocket", "launch", "growth", "scale", "skyrocket", "boom", "10x", "100x"), "rocket"),
+    (("mind", "shocked", "unbelievable", "wtf", "plot", "twist", "secret", "truth", "sach"), "mind_blown"),
+    (("100", "exact", "facts", "fact", "agreed", "guarantee"), "100"),
+    (("laugh", "haha", "funny", "joke", "comedy", "hasna", "lol"), "laugh"),
+    (("warning", "mistake", "scam", "danger", "fraud", "never", "stop", "galat"), "warning"),
+    (("idea", "hack", "tip", "trick", "smart", "genius", "soch"), "idea"),
+    (("win", "winner", "trophy", "champion", "first", "jeeta", "rank"), "trophy"),
+    (("chart", "market", "stock", "stocks", "nifty", "crypto"), "chart_up"),
+    (("clock", "time", "month", "months", "year", "years", "deadline", "hours"), "clock"),
+    (("love", "heart", "pyar", "dil", "favorite"), "heart"),
+    (("clap", "bravo", "respect", "salute"), "clap"),
+    (("brain", "learn", "study", "iq", "focus"), "brain"),
+    (("lock", "private", "secure"), "lock"),
+    (("key", "unlock"), "key"),
+]
+
+
+def suggest_emoji_overlays(
+    *,
+    words: Sequence[CaptionWord],
+    cues: Sequence[TextLayoutForegroundCue],
+    scene_layout_map: SceneLayoutMap | None = None,
+    emojis_dir: Path | None = None,
+    max_emojis: int = 4,
+    min_spacing_sec: float = 3.2,
+) -> list[EmojiOverlaySpec]:
+    """AI keyword-synced Noto Color Emoji overlay planner placing PNGs safely away from faces."""
+    if not words:
+        return []
+    e_dir = emojis_dir or get_settings().assets_emojis_dir
+    overlays: list[EmojiOverlaySpec] = []
+    last_t = -min_spacing_sec
+    used_codes: set[str] = set()
+
+    for w in words:
+        token = "".join(ch for ch in (w.word or "").lower() if ch.isalnum() or "\u0900" <= ch <= "\u097f")
+        if not token:
+            continue
+        if w.start - last_t < min_spacing_sec:
+            continue
+
+        matched_code = None
+        for kws, code in _EMOJI_KEYWORD_RULES:
+            if token in kws:
+                matched_code = code
+                break
+        if not matched_code:
+            continue
+        if matched_code in used_codes and len(overlays) < 2:
+            continue
+        if e_dir.exists() and not (e_dir / f"{matched_code}.png").exists():
+            continue
+
+        s_t = round(max(0.0, float(w.start)), 3)
+        e_t = round(max(s_t + 1.4, float(w.end) + 1.1), 3)
+        cue = next((c for c in cues if c.start_sec <= s_t <= c.end_sec), None)
+        seg = _find_scene_segment(scene_layout_map, (s_t + e_t) / 2.0)
+
+        ex = 810 if (cue is None or cue.x_px <= 540) else 200
+        ey = max(320, min(1180, (cue.y_px - 95) if cue is not None else 980))
+        if seg and seg.zones:
+            for z in seg.zones:
+                fx1, fy1, fx2, fy2 = z.face_box
+                if (fx1 - 50) <= ex <= (fx2 + 50) and (fy1 - 50) <= ey <= (fy2 + 50):
+                    # Shift to opposite horizontal corner inside safe zone
+                    ex = 200 if (fx1 + fx2) / 2.0 > 500 else 810
+                    if (fy1 - 50) <= ey <= (fy2 + 50):
+                        ey = max(320, min(1180, fy2 + 90 if fy2 + 90 <= 1180 else fy1 - 80))
+
+        overlays.append(
+            EmojiOverlaySpec(
+                id=f"em_{len(overlays) + 1:03d}",
+                shortcode=matched_code,
+                start_sec=s_t,
+                end_sec=e_t,
+                x_px=int(max(120, min(860, ex))),
+                y_px=int(max(290, min(1220, ey))),
+                size_px=72,
+                is_user_overridden=False,
+            )
+        )
+        used_codes.add(matched_code)
+        last_t = s_t
+        if len(overlays) >= max_emojis:
+            break
+
+    return overlays
+
+
+def _choose_smart_hook_bar(
+    *,
+    manifest: ClipManifest,
+    scene_layout_map: SceneLayoutMap | None = None,
+) -> HookBarLayout | None:
+    existing = getattr(getattr(manifest, "text_layout", None), "hook_bar", None)
+    if existing is not None and existing.is_user_overridden:
+        return existing
+
+    title_txt = normalize_nfc((manifest.on_screen_hook or manifest.hook_title or "").strip())
+    enabled = bool(manifest.show_hook_banner and title_txt)
+    if not enabled:
+        return HookBarLayout(enabled=False, kicker="", title="", x_px=540, y_px=330)
+
+    first_seg = scene_layout_map.segments[0] if (scene_layout_map and scene_layout_map.segments) else None
+    first_layout = first_seg.layout if first_seg else (manifest.shots[0].layout if manifest.shots else "TRACK")
+    y_px = 820 if first_layout == "SPLIT" else 330
+    if first_seg and first_seg.zones and first_layout != "SPLIT":
+        top_face_y1 = min(z.face_box[1] for z in first_seg.zones)
+        top_face_y2 = max(z.face_box[3] for z in first_seg.zones)
+        if top_face_y1 - 45 <= y_px <= top_face_y2 + 45:
+            if top_face_y1 >= 340:
+                y_px = max(290, top_face_y1 - 65)
+            elif top_face_y2 <= 740:
+                y_px = min(780, top_face_y2 + 75)
+
+    kicker = (manifest.arc_type or "HIGHLIGHT").upper()
+    return HookBarLayout(
+        enabled=True,
+        kicker=kicker,
+        title=title_txt[:65],
+        x_px=504,
+        y_px=int(y_px),
+        scale=1.0,
+        rotation_deg=0.0,
+        style="shamani_dark",
+        is_user_overridden=False,
+    )
+
+
 def _split_words_into_lines(
     words: Sequence[CaptionWord],
     max_words_per_line: int,
@@ -411,6 +547,7 @@ def compute_smart_text_layout(
                                 start_sec=round(max(0.0, w.start), 3),
                                 end_sec=round(max(w.start + 0.02, w.end), 3),
                                 emphasis=bool(w.emphasis),
+                                confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                             )
                             for w in flat_words
                         ],
@@ -481,19 +618,44 @@ def compute_smart_text_layout(
             )
         )
 
+    existing_tl = getattr(manifest, "text_layout", None)
+    hook_bar = _choose_smart_hook_bar(manifest=manifest, scene_layout_map=s_map)
+    if existing_tl is not None and existing_tl.emoji_overlays and any(e.is_user_overridden for e in existing_tl.emoji_overlays):
+        emoji_overlays = list(existing_tl.emoji_overlays)
+    else:
+        emoji_overlays = suggest_emoji_overlays(
+            words=words,
+            cues=cues,
+            scene_layout_map=s_map,
+        )
+    prog_enabled = True if existing_tl is None else bool(existing_tl.progress_bar_enabled)
+    existing_broll = list(existing_tl.broll_beats) if existing_tl is not None else []
+    from worker.manifest import PolishFxConfig
+
+    existing_fx = existing_tl.fx if existing_tl is not None else PolishFxConfig()
+
     return TextLayoutConfig(
         schema_version="1.0",
         canvas={"width": 1080, "height": 1920},
         foreground_cues=cues,
         depth_beats=depth_cues,
+        hook_bar=hook_bar,
+        progress_bar_enabled=prog_enabled,
+        emoji_overlays=emoji_overlays,
+        broll_beats=existing_broll,
+        fx=existing_fx,
     )
 
 
 def sync_manifest_from_text_layout(manifest: ClipManifest) -> None:
-    """Propagate interactive text_layout depth beat coordinates/text back to manifest.depth_hero_beats."""
+    """Propagate interactive text_layout depth beat & hook_bar coordinates/text back to manifest."""
     tl = manifest.text_layout
     if tl is None:
         return
+    if tl.hook_bar is not None:
+        manifest.show_hook_banner = bool(tl.hook_bar.enabled and tl.hook_bar.title.strip())
+        if tl.hook_bar.title.strip():
+            manifest.on_screen_hook = tl.hook_bar.title.strip()
     if tl.depth_beats:
         manifest.depth_hero_beats = [
             DepthHeroBeat(

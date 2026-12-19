@@ -53,6 +53,15 @@ class JobRecord(Base):
     show_hook_banner: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enable_hook_reordering: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     enable_silence_trimming: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enable_audio_polish: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enable_dereverb: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enable_jumpcuts: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enable_dynamic_zooms: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    enable_sfx: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    music_bed: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
+    enable_broll: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    custom_prompt: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    episode_pack_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     openrouter_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     source_metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     credits_reserved: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -107,6 +116,9 @@ class ClipRecord(Base):
     nle_srt_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     nle_ass_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     nle_depth_ass_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    otio_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    premiere_xml_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    fcpxml_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     nle_unlocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     include_nle_kit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     depth_mode: Mapped[str] = mapped_column(String(24), default="selective_burst", nullable=False)
@@ -218,6 +230,15 @@ async def _migrate_sqlite_schema(conn) -> None:
         "show_hook_banner": "BOOLEAN NOT NULL DEFAULT 1",
         "enable_hook_reordering": "BOOLEAN NOT NULL DEFAULT 0",
         "enable_silence_trimming": "BOOLEAN NOT NULL DEFAULT 0",
+        "enable_audio_polish": "BOOLEAN NOT NULL DEFAULT 1",
+        "enable_dereverb": "BOOLEAN NOT NULL DEFAULT 0",
+        "enable_jumpcuts": "BOOLEAN NOT NULL DEFAULT 0",
+        "enable_dynamic_zooms": "BOOLEAN NOT NULL DEFAULT 1",
+        "enable_sfx": "BOOLEAN NOT NULL DEFAULT 1",
+        "music_bed": "VARCHAR(32) NOT NULL DEFAULT 'none'",
+        "enable_broll": "BOOLEAN NOT NULL DEFAULT 0",
+        "custom_prompt": "VARCHAR(300)",
+        "episode_pack_json": "TEXT",
         "openrouter_cost_usd": "FLOAT NOT NULL DEFAULT 0.0",
         "source_metadata_json": "TEXT",
         "credits_reserved": "INTEGER NOT NULL DEFAULT 0",
@@ -262,6 +283,9 @@ async def _migrate_sqlite_schema(conn) -> None:
         "nle_srt_object_key": "TEXT NOT NULL DEFAULT ''",
         "nle_ass_object_key": "TEXT NOT NULL DEFAULT ''",
         "nle_depth_ass_object_key": "TEXT NOT NULL DEFAULT ''",
+        "otio_object_key": "TEXT NOT NULL DEFAULT ''",
+        "premiere_xml_object_key": "TEXT NOT NULL DEFAULT ''",
+        "fcpxml_object_key": "TEXT NOT NULL DEFAULT ''",
         "nle_unlocked": "BOOLEAN NOT NULL DEFAULT 0",
         "include_nle_kit": "BOOLEAN NOT NULL DEFAULT 0",
         "depth_mode": "VARCHAR(24) NOT NULL DEFAULT 'selective_burst'",
@@ -287,9 +311,24 @@ async def init_db() -> None:
         DiscoveredVideoRecord,
         WatchedChannelRecord,
     )
-    from backend.models.saas import BrandKitRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord
+    from backend.models.saas import (
+        BrandKitRecord,
+        CreditTransactionRecord,
+        PaymentOrderRecord,
+        StockMediaCacheRecord,
+        UserFontRecord,
+        UserRecord,
+    )
 
-    _ = (BrandKitRecord, DiscoveredVideoRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord)
+    _ = (
+        BrandKitRecord,
+        DiscoveredVideoRecord,
+        CreditTransactionRecord,
+        PaymentOrderRecord,
+        StockMediaCacheRecord,
+        UserFontRecord,
+        UserRecord,
+    )
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

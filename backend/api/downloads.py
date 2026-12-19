@@ -28,8 +28,10 @@ from backend.database import ClipRecord, JobRecord, get_db_session
 from backend.models.saas import UserRecord
 from backend.schemas import ClipSummary, DownloadUrlResponse, NleKitResponse
 from backend.storage.manager import get_storage_backend, verify_local_media_signature
+from worker.highlights import format_episode_notes_txt
 from worker.manifest import ClipManifest, SceneLayoutMap, TemplateDirectorPlan, TextLayoutConfig
 from worker.nle_export import build_nle_guide_txt, generate_nle_kit_for_clip
+from worker.nle_timeline import write_nle_timeline_files
 
 downloads_router = APIRouter(prefix="/api", tags=["downloads"])
 
@@ -486,6 +488,8 @@ def _build_export_zip_sync(
     slug: str,
     storage,
     include_nle: bool = False,
+    episode_pack: dict[str, Any] | None = None,
+    source_title: str = "",
 ) -> Path:
     tmp_dir = Path(tempfile.mkdtemp(prefix="clipu_kit_"))
     try:
@@ -512,6 +516,11 @@ def _build_export_zip_sync(
         copy_txt = tmp_dir / "post_copy.txt"
         copy_txt.write_text(format_post_copy_txt(manifest, clip), encoding="utf-8")
 
+        episode_txt: Path | None = None
+        if episode_pack:
+            episode_txt = tmp_dir / "episode_notes.txt"
+            episode_txt.write_text(format_episode_notes_txt(episode_pack, source_title=source_title), encoding="utf-8")
+
         nle_files: list[tuple[Path, str]] = []
         if include_nle:
             nle_specs = [
@@ -520,15 +529,33 @@ def _build_export_zip_sync(
                 (getattr(clip, "nle_srt_object_key", ""), f"{slug}_captions.srt"),
                 (getattr(clip, "nle_ass_object_key", ""), f"{slug}_captions.ass"),
                 (getattr(clip, "nle_depth_ass_object_key", ""), f"{slug}_depth_hero.ass"),
+                (getattr(clip, "otio_object_key", ""), f"{slug}.otio"),
+                (getattr(clip, "premiere_xml_object_key", ""), f"{slug}_premiere.xml"),
+                (getattr(clip, "fcpxml_object_key", ""), f"{slug}.fcpxml"),
             ]
+            seen_arc: set[str] = set()
             for obj_key, arc_name in nle_specs:
                 if not obj_key:
                     continue
                 local_nle = storage.download_to_path(obj_key, tmp_dir / arc_name)
                 nle_files.append((local_nle, arc_name))
+                seen_arc.add(arc_name)
+
+            fps_val = float(manifest.output_video.fps) if manifest else 30.0
+            dur_val = float(clip.duration_sec or (max((s.end for s in manifest.shots), default=10.0) if manifest else 10.0))
+            if manifest is not None and f"{slug}.otio" not in seen_arc:
+                otio_p, xml_p, fcp_p = write_nle_timeline_files(
+                    manifest=manifest,
+                    clip_dir=tmp_dir,
+                    slug=slug,
+                    duration_sec=dur_val,
+                    fps=fps_val,
+                    clean_mp4_name=f"{slug}_clean.mp4",
+                    luma_matte_mp4_name=f"{slug}_luma_matte.mp4",
+                )
+                nle_files.extend([(otio_p, otio_p.name), (xml_p, xml_p.name), (fcp_p, fcp_p.name)])
 
             guide_path = tmp_dir / "NLE_GUIDE.txt"
-            fps_val = float(manifest.output_video.fps) if manifest else 30.0
             guide_path.write_text(build_nle_guide_txt(slug, fps_val), encoding="utf-8")
             nle_files.append((guide_path, "NLE_GUIDE.txt"))
 
@@ -542,6 +569,8 @@ def _build_export_zip_sync(
             if local_tc and local_tc.exists():
                 zf.write(local_tc, arcname=f"{slug}_thumbnail_clean.jpg")
             zf.write(copy_txt, arcname="post_copy.txt")
+            if episode_txt and episode_txt.exists():
+                zf.write(episode_txt, arcname="episode_notes.txt")
             for fpath, arc_name in nle_files:
                 if fpath.exists():
                     zf.write(fpath, arcname=arc_name)
@@ -587,6 +616,9 @@ async def upgrade_clip_nle_kit(
         f"{slug}_captions.srt",
         f"{slug}_captions.ass",
         f"{slug}_depth_hero.ass",
+        f"{slug}.otio",
+        f"{slug}_premiere.xml",
+        f"{slug}.fcpxml",
         "NLE_GUIDE.txt",
     ]
     if bool(getattr(clip, "nle_unlocked", False)) and getattr(clip, "nle_clean_object_key", ""):
@@ -666,6 +698,45 @@ async def upgrade_clip_nle_kit(
             artifacts.depth_hero_ass,
             "text/plain",
         )
+        otio_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                current_user.id,
+                job.id,
+                clip.clip_id,
+                artifacts.otio_path.name,
+                artifacts.otio_path,
+                "application/json",
+            )
+            if artifacts.otio_path
+            else ""
+        )
+        premiere_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                current_user.id,
+                job.id,
+                clip.clip_id,
+                artifacts.premiere_xml_path.name,
+                artifacts.premiere_xml_path,
+                "application/xml",
+            )
+            if artifacts.premiere_xml_path
+            else ""
+        )
+        fcpxml_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                current_user.id,
+                job.id,
+                clip.clip_id,
+                artifacts.fcpxml_path.name,
+                artifacts.fcpxml_path,
+                "application/xml",
+            )
+            if artifacts.fcpxml_path
+            else ""
+        )
     except Exception as exc:
         await refund_clip_nle_credits(
             current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS, note=str(exc)
@@ -680,6 +751,9 @@ async def upgrade_clip_nle_kit(
     clip.nle_srt_object_key = srt_key
     clip.nle_ass_object_key = ass_key
     clip.nle_depth_ass_object_key = depth_ass_key
+    clip.otio_object_key = otio_key
+    clip.premiere_xml_object_key = premiere_key
+    clip.fcpxml_object_key = fcpxml_key
     clip.nle_unlocked = True
     await session.commit()
 
@@ -720,10 +794,18 @@ async def download_creator_export_kit(
     manifest = ClipManifest.load(clip.manifest_path) if Path(clip.manifest_path).exists() else None
     slug = _slugify(clip.hook_title, fallback=f"{job.id}_{clip.clip_id}")
     storage = get_storage_backend()
+    ep_pack = json.loads(job.episode_pack_json) if getattr(job, "episode_pack_json", None) else None
+    src_title = job.original_filename or ""
+    if getattr(job, "source_metadata_json", None):
+        try:
+            sm = json.loads(job.source_metadata_json)
+            src_title = sm.get("source_title") or src_title
+        except Exception:
+            pass
 
     try:
         zip_path = await run_in_threadpool(
-            _build_export_zip_sync, clip, manifest, slug, storage, include_nle
+            _build_export_zip_sync, clip, manifest, slug, storage, include_nle, ep_pack, src_title
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Asset missing while building export kit: {exc}") from exc

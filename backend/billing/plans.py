@@ -20,6 +20,23 @@ class CreditPack:
 
 
 CREDIT_PACKS: dict[str, CreditPack] = {
+    "micro_99": CreditPack(
+        code="micro_99",
+        name="Micro Pack",
+        tier_name="starter",
+        credits=15,
+        display_price="$1.49",
+        display_price_inr="₹99",
+        amount_minor=149,
+        currency="USD",
+        badge="",
+        features=(
+            "15 video-minute credits",
+            "No Clipu watermark",
+            "Up to 120-min source videos",
+            "Unlocks Selective Depth templates",
+        ),
+    ),
     "starter_100": CreditPack(
         code="starter_100",
         name="Starter Pack",

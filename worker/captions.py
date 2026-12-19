@@ -122,8 +122,12 @@ def _format_ass_time(seconds: float) -> str:
     return f"{hours}:{minutes:02d}:{sec:02d}.{cs:02d}"
 
 
+_COLOR_EMOJI_RE = re.compile(r"[\U0001F300-\U0001FAFF\u2600-\u27BF\uFE0F]")
+
+
 def _escape_ass_text(text: str) -> str:
-    return normalize_nfc(text).replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    clean = _COLOR_EMOJI_RE.sub("", normalize_nfc(text))
+    return clean.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
 
 
 def _hex_to_pysubs2_color(hex_color: str, opacity: float = 1.0) -> pysubs2.Color:
@@ -353,6 +357,7 @@ async def transliterate_words_to_hinglish(
                     start=w.start,
                     end=w.end,
                     emphasis=w.emphasis,
+                    confidence=w.confidence,
                 )
                 for i, w in enumerate(words)
             ]
@@ -593,6 +598,7 @@ def generate_ass_subtitles(
             start=w.start,
             end=w.end,
             emphasis=w.emphasis,
+            confidence=w.confidence,
         )
         for w in raw_words
     ]
@@ -808,9 +814,64 @@ def generate_ass_subtitles(
                 f"{{\\an5\\pos(504,{default_hero_y}){fsp}\\fscx90\\fscy90\\t(0,{slam},\\fscx100\\fscy100)}}{_escape_ass_text(hero_text)}",
             )
 
-    # 3.5s Top Hook / Teaser Banner (suppressed if an opening depth hero occupies the upper safe zone)
-    if banner_text and not template.style.has_depth_hero and not has_opening_depth:
-        clip_end = max([s.end for s in manifest.shots], default=3.5)
+    # Persistent Draggable Top Hook Title Bar (when text_layout.hook_bar is present) vs legacy 3.5s HookBanner
+    hook_bar = tl_cfg.hook_bar if (tl_cfg is not None and getattr(tl_cfg, "hook_bar", None) is not None) else None
+    clip_end = max(
+        [s.end for s in manifest.shots]
+        + ([words[-1].end] if words else []),
+        default=3.5,
+    )
+    if hook_bar is not None:
+        if hook_bar.enabled and (hook_bar.title or hook_bar.kicker).strip() and not template.style.has_depth_hero and not has_opening_depth:
+            hb_title = normalize_nfc((hook_bar.title or "").strip())
+            hb_kicker = normalize_nfc((hook_bar.kicker or "").strip())
+            hb_has_dev = contains_devanagari(hb_title) or contains_devanagari(hb_kicker)
+            hb_font = "Noto Sans Devanagari" if hb_has_dev else (overrides.get("font_name") or "Montserrat")
+            st_mode = getattr(hook_bar, "style", "shamani_dark")
+            if st_mode == "vermilion_pill":
+                fg_hex, bg_hex, kick_hex, bg_alpha = "#FCFBF8", "#E54826", "#FFE600", 0.94
+            elif st_mode == "minimal_paper":
+                fg_hex, bg_hex, kick_hex, bg_alpha = "#181715", "#FCFBF8", "#E54826", 0.95
+            else:
+                fg_hex, bg_hex, kick_hex, bg_alpha = "#FFFFFF", "#171614", "#E54826", 0.86
+
+            subs.styles["HookBar"] = pysubs2.SSAStyle(
+                fontname=str(hb_font),
+                fontsize=40.0 * (1.1 if hb_has_dev else 1.0),
+                primarycolor=_hex_to_pysubs2_color(fg_hex, 1.0),
+                secondarycolor=_hex_to_pysubs2_color(fg_hex, 1.0),
+                outlinecolor=_hex_to_pysubs2_color(bg_hex, bg_alpha),
+                backcolor=_hex_to_pysubs2_color(bg_hex, bg_alpha),
+                bold=True,
+                spacing=0.0,
+                borderstyle=3,
+                outline=14.0,
+                shadow=0.0,
+                alignment=pysubs2.Alignment.MIDDLE_CENTER,
+                marginl=80,
+                marginr=80,
+                marginv=40,
+            )
+            hb_scale = int(round(max(0.5, min(2.0, float(hook_bar.scale or 1.0))) * 100))
+            hb_rot = f"\\frz{-float(hook_bar.rotation_deg):.1f}" if abs(float(hook_bar.rotation_deg or 0.0)) > 0.05 else ""
+            fsp = r"\fsp0" if hb_has_dev else ""
+            kick_abgr = hex_to_ass_abgr(kick_hex, 1.0)
+            fg_abgr = hex_to_ass_abgr(fg_hex, 1.0)
+            parts: list[str] = []
+            if hb_kicker:
+                parts.append(f"{{\\fs26\\1c{kick_abgr}}}{_escape_ass_text(hb_kicker.upper())}")
+            if hb_title:
+                title_sz = 42 if hb_has_dev else 38
+                parts.append(f"{{\\fs{title_sz}\\1c{fg_abgr}}}{_escape_ass_text(hb_title)}")
+            hb_text = r"\N".join(parts)
+            _add_event(
+                2,
+                0.0,
+                clip_end,
+                "HookBar",
+                f"{{\\an5{fsp}{hb_rot}\\pos({int(hook_bar.x_px)},{int(hook_bar.y_px)})\\fscx{hb_scale}\\fscy{hb_scale}}}{hb_text}",
+            )
+    elif banner_text and not template.style.has_depth_hero and not has_opening_depth:
         banner_end = min(clip_end, 3.5)
         first_layout = manifest.shots[0].layout if manifest.shots else "TRACK"
         banner_y = 820 if first_layout == "SPLIT" else 310
@@ -822,6 +883,47 @@ def generate_ass_subtitles(
             banner_end,
             "HookBanner",
             f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
+        )
+
+    # 6px Progress Bar along bottom safe-zone edge (y=1270, x=120..888)
+    if tl_cfg is not None and getattr(tl_cfg, "progress_bar_enabled", True) and clip_end > 0.2:
+        subs.styles["ProgressBar"] = pysubs2.SSAStyle(
+            fontname="Arial",
+            fontsize=20.0,
+            primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.26),
+            secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.26),
+            outlinecolor=_hex_to_pysubs2_color("#000000", 0.0),
+            backcolor=_hex_to_pysubs2_color("#000000", 0.0),
+            bold=False,
+            spacing=0.0,
+            borderstyle=1,
+            outline=0.0,
+            shadow=0.0,
+            alignment=pysubs2.Alignment.TOP_LEFT,
+            marginl=0,
+            marginr=0,
+            marginv=0,
+        )
+        bar_w = 768  # x=120..888
+        bar_h = 6
+        bar_y = 1270
+        dur_ms = max(200, int(round(clip_end * 1000)))
+        track_abgr = hex_to_ass_abgr("#FFFFFF", 0.25)
+        fill_abgr = hex_to_ass_abgr("#E54826", 0.95)
+        rect_draw = f"m 0 0 l {bar_w} 0 l {bar_w} {bar_h} l 0 {bar_h}"
+        _add_event(
+            2,
+            0.0,
+            clip_end,
+            "ProgressBar",
+            f"{{\\an7\\pos(120,{bar_y})\\bord0\\shad0\\1c{track_abgr}\\p1}}{rect_draw}{{\\p0}}",
+        )
+        _add_event(
+            3,
+            0.0,
+            clip_end,
+            "ProgressBar",
+            f"{{\\an7\\pos(120,{bar_y})\\bord0\\shad0\\1c{fill_abgr}\\fscx1\\fscy100\\t(0,{dur_ms},\\fscx100)\\p1}}{rect_draw}{{\\p0}}",
         )
 
     # Foreground Karaoke / Pill-Box / Motion-Typography Captions

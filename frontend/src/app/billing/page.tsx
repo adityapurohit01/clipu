@@ -261,9 +261,9 @@ function BillingContent() {
             Loading packs…
           </div>
         ) : (
-          <div className="grid gap-5 md:grid-cols-3">
+          <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-4">
             {packs.map((pack) => {
-              const isFeatured = Boolean(pack.badge);
+              const isFeatured = pack.code === "creator_350";
               const priceLabel =
                 currency === "INR"
                   ? pack.display_price_inr || pack.display_price

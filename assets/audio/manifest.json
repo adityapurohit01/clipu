@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "license": "CC0-1.0 (Creative Commons Zero Universal)",
+  "sfx": {
+    "whoosh_soft": {
+      "file": "whoosh_soft.wav",
+      "license": "CC0-1.0",
+      "description": "Soft air whoosh transition cue (0.45s)",
+      "duration_sec": 0.45
+    },
+    "pop_crisp": {
+      "file": "pop_crisp.wav",
+      "license": "CC0-1.0",
+      "description": "Crisp percussive pop cue (0.14s)",
+      "duration_sec": 0.14
+    },
+    "riser_hook": {
+      "file": "riser_hook.wav",
+      "license": "CC0-1.0",
+      "description": "Subtle opening hook riser cue (0.85s)",
+      "duration_sec": 0.85
+    },
+    "subtle_hit": {
+      "file": "subtle_hit.wav",
+      "license": "CC0-1.0",
+      "description": "Warm low sub hit cue (0.35s)",
+      "duration_sec": 0.35
+    }
+  },
+  "music_beds": {
+    "lofi_podcast": {
+      "file": "lofi_podcast_bed.mp3",
+      "license": "CC0-1.0",
+      "description": "Warm lo-fi podcast ambient chord bed (8.0s seamless loop)",
+      "duration_sec": 8.0
+    },
+    "tech_minimal": {
+      "file": "tech_minimal_bed.mp3",
+      "license": "CC0-1.0",
+      "description": "Clean minimal electronic pulse bed (8.0s seamless loop)",
+      "duration_sec": 8.0
+    },
+    "cinematic_tension": {
+      "file": "cinematic_tension_bed.mp3",
+      "license": "CC0-1.0",
+      "description": "Low cinematic ambient drone bed (8.0s seamless loop)",
+      "duration_sec": 8.0
+    }
+  }
+}

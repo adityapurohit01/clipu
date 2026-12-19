@@ -13,6 +13,7 @@ from worker.manifest import (
     BestPlatform,
     CaptionPreset,
     ClipManifest,
+    MusicBedType,
     SceneLayoutMap,
     TemplateDirectorPlan,
     TextLayoutConfig,
@@ -41,6 +42,15 @@ class CreateUrlJobRequest(BaseModel):
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
     enable_silence_trimming: bool = False
+    enable_audio_polish: bool = True
+    enable_dereverb: bool = False
+    enable_jumpcuts: bool = False
+    enable_dynamic_zooms: bool = True
+    enable_sfx: bool = True
+    music_bed: MusicBedType = "none"
+    enable_broll: Optional[bool] = None
+    custom_prompt: Optional[str] = Field(default=None, max_length=300)
+    generate_episode_pack: bool = False
 
 
 class ClipSummary(BaseModel):
@@ -126,6 +136,15 @@ class JobResponse(BaseModel):
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
     enable_silence_trimming: bool = False
+    enable_audio_polish: bool = True
+    enable_dereverb: bool = False
+    enable_jumpcuts: bool = False
+    enable_dynamic_zooms: bool = True
+    enable_sfx: bool = True
+    music_bed: str = "none"
+    enable_broll: bool = False
+    custom_prompt: str | None = None
+    episode_pack: dict[str, Any] | None = None
     openrouter_cost_usd: float = 0.0
     credits_reserved: int = 0
     credits_refunded: bool = False
@@ -322,3 +341,14 @@ class DepthPreviewFrameResponse(BaseModel):
     hero_text: str
     used_real_matte: bool = False
     message: str = ""
+
+
+class CustomFontResponse(BaseModel):
+    id: str
+    user_id: str
+    font_name: str
+    original_filename: str
+    ext: str
+    file_size_bytes: int
+    file_url: str
+    created_at: datetime

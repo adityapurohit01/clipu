@@ -49,6 +49,7 @@ import {
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
+  MusicBedType,
   PacingMode,
   STTMode,
   TemplateMode,
@@ -132,6 +133,16 @@ export default function DashboardPage() {
   const [showHookBanner, setShowHookBanner] = useState(true);
   const [enableHookReordering, setEnableHookReordering] = useState(false);
   const [enableSilenceTrimming, setEnableSilenceTrimming] = useState(false);
+  const [enableAudioPolish, setEnableAudioPolish] = useState(true);
+  const [enableDereverb, setEnableDereverb] = useState(false);
+  const [enableJumpcuts, setEnableJumpcuts] = useState(false);
+  const [enableDynamicZooms, setEnableDynamicZooms] = useState(true);
+  const [enableSfx, setEnableSfx] = useState(true);
+  const [musicBed, setMusicBed] = useState<MusicBedType>("none");
+  const [enableBroll, setEnableBroll] = useState(false);
+  const brollUserTouchedRef = useRef(false);
+  const [customPrompt, setCustomPrompt] = useState("");
+  const [generateEpisodePack, setGenerateEpisodePack] = useState(true);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
@@ -419,6 +430,15 @@ export default function DashboardPage() {
       show_hook_banner: showHookBanner,
       enable_hook_reordering: enableHookReordering,
       enable_silence_trimming: enableSilenceTrimming,
+      enable_audio_polish: enableAudioPolish,
+      enable_dereverb: enableDereverb,
+      enable_jumpcuts: enableJumpcuts,
+      enable_dynamic_zooms: enableDynamicZooms,
+      enable_sfx: enableSfx,
+      music_bed: musicBed,
+      enable_broll: enableBroll,
+      custom_prompt: customPrompt.trim() || undefined,
+      generate_episode_pack: generateEpisodePack,
     };
 
     setSubmitting(true);
@@ -479,6 +499,12 @@ export default function DashboardPage() {
   const userCredits = billing?.user?.credit_balance ?? 0;
   const planTier = (billing?.user?.plan_tier || "free").toLowerCase();
   const isProTier = planTier === "pro";
+
+  useEffect(() => {
+    if (!brollUserTouchedRef.current && billing?.user?.plan_tier) {
+      setEnableBroll(planTier !== "free");
+    }
+  }, [planTier, billing?.user?.plan_tier]);
   const isDepthTemplate =
     (templateMode === "single" &&
       (templateId === "eclipse_depth" || templateId === "monument_kumar_depth")) ||
@@ -685,6 +711,32 @@ export default function DashboardPage() {
             </div>
           </div>
         )}
+
+        {/* Prompt-to-Clip Search & Episode Pack */}
+        <div className="clay-well p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="text-xs font-semibold text-[#181715]">
+              Prompt-to-Clip Search <span className="font-normal text-[#5E5A53]">(Optional — English or Hinglish)</span>
+            </label>
+            <label className="flex items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={generateEpisodePack}
+                onChange={(e) => setGenerateEpisodePack(e.target.checked)}
+                className="accent-[#E54826]"
+              />
+              Generate Episode Pack (Chapters, Show Notes, LinkedIn &amp; X)
+            </label>
+          </div>
+          <input
+            type="text"
+            maxLength={300}
+            value={customPrompt}
+            onChange={(e) => setCustomPrompt(e.target.value)}
+            placeholder="e.g. jab sir funding debate pe bolte hain, or find the 3 productivity mistakes..."
+            className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-xs text-[#181715] outline-none focus:border-[#E54826]"
+          />
+        </div>
 
         {/* Language Pills */}
         <div className="space-y-2">
@@ -961,11 +1013,81 @@ export default function DashboardPage() {
               <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={enableSilenceTrimming}
-                  onChange={(e) => setEnableSilenceTrimming(e.target.checked)}
+                  checked={enableAudioPolish}
+                  onChange={(e) => setEnableAudioPolish(e.target.checked)}
                   className="accent-[#E54826]"
                 />
-                Trim Dead-Air Pauses (&gt;400ms)
+                Studio Audio Polish (Denoise + -14 LUFS)
+              </label>
+              <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableDereverb}
+                  onChange={(e) => setEnableDereverb(e.target.checked)}
+                  className="accent-[#E54826]"
+                />
+                Room Dereverb / Echo Removal
+              </label>
+              <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableJumpcuts || enableSilenceTrimming}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setEnableJumpcuts(checked);
+                    setEnableSilenceTrimming(checked);
+                  }}
+                  className="accent-[#E54826]"
+                />
+                Silero VAD Silence &amp; Filler Jump-Cuts
+              </label>
+            </div>
+
+            {/* Wave 3 Polish FX & Semantic Stock B-Roll */}
+            <div className="sm:col-span-2 lg:col-span-4 border-t border-[#181715]/10 pt-3 flex flex-wrap items-center gap-4 text-xs">
+              <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableDynamicZooms}
+                  onChange={(e) => setEnableDynamicZooms(e.target.checked)}
+                  className="accent-[#E54826]"
+                />
+                Dynamic Zooms (1.07x)
+              </label>
+              <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableSfx}
+                  onChange={(e) => setEnableSfx(e.target.checked)}
+                  className="accent-[#E54826]"
+                />
+                Cue SFX
+              </label>
+              <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={enableBroll}
+                  onChange={(e) => {
+                    brollUserTouchedRef.current = true;
+                    setEnableBroll(e.target.checked);
+                  }}
+                  className="accent-[#E54826]"
+                />
+                Smart Stock B-Roll
+              </label>
+              <label className="flex items-center gap-2 font-medium text-[#181715]">
+                <span>Background Music:</span>
+                <select
+                  value={musicBed}
+                  onChange={(e) => setMusicBed(e.target.value as MusicBedType)}
+                  className="rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-xs text-[#181715]"
+                >
+                  <option value="none">Off</option>
+                  <option value="auto">Auto Subtle</option>
+                  <option value="lofi_podcast">Lo-Fi Podcast</option>
+                  <option value="tech_minimal">Tech Minimal</option>
+                  <option value="cinematic_tension">Cinematic</option>
+                </select>
               </label>
             </div>
           </div>

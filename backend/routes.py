@@ -33,7 +33,7 @@ from backend.billing.credits import (
 from backend.config import HARD_MAX_CLIP_DURATION_SEC, MAX_UPLOAD_BYTES, get_settings
 from backend.database import ClipRecord, JobRecord, get_db_session
 from backend.job_runner import get_job_runner, run_deferred_bake, run_selective_rerender
-from backend.models.saas import BrandKitRecord, CreditTransactionRecord, UserRecord
+from backend.models.saas import BrandKitRecord, CreditTransactionRecord, UserFontRecord, UserRecord
 from backend.scheduler import run_scheduled_cleanup_sweep
 from backend.schemas import (
     BakeClipRequest,
@@ -161,6 +161,15 @@ def _job_to_response(job: JobRecord, include_manifests: bool = False) -> JobResp
         show_hook_banner=getattr(job, "show_hook_banner", True),
         enable_hook_reordering=job.enable_hook_reordering,
         enable_silence_trimming=job.enable_silence_trimming,
+        enable_audio_polish=bool(getattr(job, "enable_audio_polish", True)),
+        enable_dereverb=bool(getattr(job, "enable_dereverb", False)),
+        enable_jumpcuts=bool(getattr(job, "enable_jumpcuts", False)),
+        enable_dynamic_zooms=bool(getattr(job, "enable_dynamic_zooms", True)),
+        enable_sfx=bool(getattr(job, "enable_sfx", True)),
+        music_bed=str(getattr(job, "music_bed", "none") or "none"),
+        enable_broll=bool(getattr(job, "enable_broll", False)),
+        custom_prompt=getattr(job, "custom_prompt", None),
+        episode_pack=(json.loads(job.episode_pack_json) if getattr(job, "episode_pack_json", None) else None),
         openrouter_cost_usd=round(job.openrouter_cost_usd, 6),
         credits_reserved=int(getattr(job, "credits_reserved", 0)),
         credits_refunded=bool(getattr(job, "credits_refunded", False)),
@@ -562,6 +571,15 @@ async def _atomic_create_and_debit_job(
     enable_hook_reordering: bool,
     enable_silence_trimming: bool,
     source_duration_sec: float,
+    enable_audio_polish: bool = True,
+    enable_dereverb: bool = False,
+    enable_jumpcuts: bool = False,
+    enable_dynamic_zooms: bool = True,
+    enable_sfx: bool = True,
+    music_bed: str = "none",
+    enable_broll: bool | None = None,
+    custom_prompt: str | None = None,
+    generate_episode_pack: bool = False,
     template_id: str | None = None,
     template_mode: str | None = None,
     preferred_template_ids: list[str] | None = None,
@@ -589,6 +607,8 @@ async def _atomic_create_and_debit_job(
 
     raw_dmode = (depth_mode or "selective_burst").strip().lower()
     merged_overrides = dict(template_overrides or {})
+    if generate_episode_pack:
+        merged_overrides["generate_episode_pack"] = True
     if raw_dmode == "front_only":
         merged_overrides["depth_render_mode"] = "front_only"
         norm_depth_mode = "selective_burst"
@@ -612,6 +632,29 @@ async def _atomic_create_and_debit_job(
         if not kit:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand kit not found")
         merged_overrides = {**(kit.overrides_json or {}), **merged_overrides}
+
+    custom_font_id = str(merged_overrides.get("custom_font_id") or "").strip()
+    if custom_font_id:
+        if (current_user.plan_tier or "free").strip().lower() != "pro":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={
+                    "code": "FONT_REQUIRES_PRO",
+                    "message": "Custom .ttf/.otf fonts require a Pro pack.",
+                },
+            )
+        font_row = (
+            await session.execute(
+                select(UserFontRecord).where(
+                    UserFontRecord.id == custom_font_id,
+                    UserFontRecord.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not font_row:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Custom font not found")
+        merged_overrides["custom_font_object_key"] = font_row.object_key
+        merged_overrides["font_name"] = font_row.font_name
 
     quote = compute_job_pricing(
         plan_tier=current_user.plan_tier,
@@ -654,6 +697,15 @@ async def _atomic_create_and_debit_job(
             detail=f"Insufficient credits ({cost} required). Purchase a credit pack to continue.",
         )
 
+    eff_broll = (
+        bool(enable_broll)
+        if enable_broll is not None
+        else (current_user.plan_tier or "free").strip().lower() != "free"
+    )
+    eff_music = (music_bed or "none").strip().lower()
+    if eff_music not in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension"):
+        eff_music = "none"
+
     job = JobRecord(
         id=job_id,
         user_id=current_user.id,
@@ -676,6 +728,14 @@ async def _atomic_create_and_debit_job(
         show_hook_banner=show_hook_banner,
         enable_hook_reordering=enable_hook_reordering,
         enable_silence_trimming=enable_silence_trimming,
+        enable_audio_polish=bool(enable_audio_polish),
+        enable_dereverb=bool(enable_dereverb),
+        enable_jumpcuts=bool(enable_jumpcuts),
+        enable_dynamic_zooms=bool(enable_dynamic_zooms),
+        enable_sfx=bool(enable_sfx),
+        music_bed=eff_music,
+        enable_broll=eff_broll,
+        custom_prompt=((custom_prompt or "").strip()[:300] or None),
         credits_reserved=cost,
         credits_refunded=False,
         is_watermarked=limits.watermark,
@@ -726,6 +786,15 @@ async def create_unified_job(
     show_hook_banner: bool = Form(default=True),
     enable_hook_reordering: bool = Form(default=False),
     enable_silence_trimming: bool = Form(default=False),
+    enable_audio_polish: bool = Form(default=True),
+    enable_dereverb: bool = Form(default=False),
+    enable_jumpcuts: bool = Form(default=False),
+    enable_dynamic_zooms: bool = Form(default=True),
+    enable_sfx: bool = Form(default=True),
+    music_bed: str = Form(default="none"),
+    enable_broll: Optional[bool] = Form(default=None),
+    custom_prompt: Optional[str] = Form(default=None),
+    generate_episode_pack: bool = Form(default=False),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> JobResponse:
@@ -791,6 +860,15 @@ async def create_unified_job(
                 show_hook_banner=show_hook_banner,
                 enable_hook_reordering=enable_hook_reordering,
                 enable_silence_trimming=enable_silence_trimming,
+                enable_audio_polish=enable_audio_polish,
+                enable_dereverb=enable_dereverb,
+                enable_jumpcuts=enable_jumpcuts,
+                enable_dynamic_zooms=enable_dynamic_zooms,
+                enable_sfx=enable_sfx,
+                music_bed=music_bed,
+                enable_broll=enable_broll,
+                custom_prompt=custom_prompt,
+                generate_episode_pack=generate_episode_pack,
                 source_duration_sec=src_dur,
             )
         except Exception:
@@ -822,6 +900,15 @@ async def create_unified_job(
             show_hook_banner=show_hook_banner,
             enable_hook_reordering=enable_hook_reordering,
             enable_silence_trimming=enable_silence_trimming,
+            enable_audio_polish=enable_audio_polish,
+            enable_dereverb=enable_dereverb,
+            enable_jumpcuts=enable_jumpcuts,
+            enable_dynamic_zooms=enable_dynamic_zooms,
+            enable_sfx=enable_sfx,
+            music_bed=music_bed,
+            enable_broll=enable_broll,
+            custom_prompt=custom_prompt,
+            generate_episode_pack=generate_episode_pack,
             source_duration_sec=float(info["duration_sec"]),
         )
     else:
@@ -851,6 +938,15 @@ async def create_upload_job(
     show_hook_banner: bool = Form(default=True),
     enable_hook_reordering: bool = Form(default=False),
     enable_silence_trimming: bool = Form(default=False),
+    enable_audio_polish: bool = Form(default=True),
+    enable_dereverb: bool = Form(default=False),
+    enable_jumpcuts: bool = Form(default=False),
+    enable_dynamic_zooms: bool = Form(default=True),
+    enable_sfx: bool = Form(default=True),
+    music_bed: str = Form(default="none"),
+    enable_broll: Optional[bool] = Form(default=None),
+    custom_prompt: Optional[str] = Form(default=None),
+    generate_episode_pack: bool = Form(default=False),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> JobResponse:
@@ -905,6 +1001,15 @@ async def create_upload_job(
             show_hook_banner=show_hook_banner,
             enable_hook_reordering=enable_hook_reordering,
             enable_silence_trimming=enable_silence_trimming,
+            enable_audio_polish=enable_audio_polish,
+            enable_dereverb=enable_dereverb,
+            enable_jumpcuts=enable_jumpcuts,
+            enable_dynamic_zooms=enable_dynamic_zooms,
+            enable_sfx=enable_sfx,
+            music_bed=music_bed,
+            enable_broll=enable_broll,
+            custom_prompt=custom_prompt,
+            generate_episode_pack=generate_episode_pack,
             source_duration_sec=src_dur,
         )
     except Exception:
@@ -968,6 +1073,15 @@ async def create_url_job(
         show_hook_banner=payload.show_hook_banner,
         enable_hook_reordering=payload.enable_hook_reordering,
         enable_silence_trimming=payload.enable_silence_trimming,
+        enable_audio_polish=payload.enable_audio_polish,
+        enable_dereverb=payload.enable_dereverb,
+        enable_jumpcuts=payload.enable_jumpcuts,
+        enable_dynamic_zooms=payload.enable_dynamic_zooms,
+        enable_sfx=payload.enable_sfx,
+        music_bed=payload.music_bed,
+        enable_broll=payload.enable_broll,
+        custom_prompt=payload.custom_prompt,
+        generate_episode_pack=payload.generate_episode_pack,
         source_duration_sec=src_dur,
     )
 
@@ -1375,7 +1489,30 @@ async def bake_clip_endpoint(
     if payload is not None and payload.text_layout is not None:
         manifest.text_layout = payload.text_layout
         sync_manifest_from_text_layout(manifest)
-        clip.text_layout_json = payload.text_layout.model_dump_json()
+        if (
+            manifest.text_layout.fx.enable_broll
+            and not manifest.text_layout.broll_beats
+            and not job.assets_expired
+        ):
+            try:
+                from worker.broll import plan_and_fetch_broll
+
+                clip_dir = Path(clip.rendered_path).parent
+                fetched_broll = await plan_and_fetch_broll(
+                    transcript_segments=manifest.captions.words,
+                    depth_beats=manifest.depth_hero_beats,
+                    clip_duration_sec=float(clip.duration_sec or 30.0),
+                    clip_dir=clip_dir,
+                    enable_broll=True,
+                    user_id=current_user.id,
+                    job_id=job_id,
+                    clip_id=clip_id,
+                    settings=get_settings(),
+                )
+                manifest.text_layout.broll_beats = fetched_broll
+            except Exception:
+                pass
+        clip.text_layout_json = manifest.text_layout.model_dump_json()
 
     has_behind = any(
         (not b.promote_to_front)

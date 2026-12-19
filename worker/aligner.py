@@ -107,6 +107,7 @@ def _ctc_force_align_english(
                         start=round(w.start, 3),
                         end=round(max(w.start + 0.06, w.end), 3),
                         emphasis=_is_emphasis_word(w.word),
+                        confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                     )
                 )
                 continue
@@ -121,6 +122,7 @@ def _ctc_force_align_english(
                     start=s_t,
                     end=e_t,
                     emphasis=_is_emphasis_word(w.word),
+                    confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                 )
             )
         return aligned
@@ -184,6 +186,7 @@ def _ctc_force_align_hindi(
                         start=round(w.start, 3),
                         end=round(max(w.start + 0.06, w.end), 3),
                         emphasis=_is_emphasis_word(w.word),
+                        confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                     )
                 )
                 continue
@@ -198,6 +201,7 @@ def _ctc_force_align_hindi(
                     start=s_t,
                     end=e_t,
                     emphasis=_is_emphasis_word(w.word),
+                    confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                 )
             )
         return aligned
@@ -249,6 +253,7 @@ def align_clip_words(
                 start=start,
                 end=end,
                 emphasis=_is_emphasis_word(w.word),
+                confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
             )
         )
     return out, "openrouter_word_timestamps"

@@ -287,7 +287,10 @@ async def test_cross_tenant_isolation_returns_404_and_billing_endpoints_work(
         plans = client.get("/api/billing/plans")
         assert plans.status_code == 200
         packs = plans.json()
-        assert len(packs) == 3
+        assert len(packs) == 4
+        assert {"micro_99", "starter_100", "creator_350", "pro_1000"}.issubset(
+            {p.get("code") for p in packs}
+        )
         assert all(p.get("display_price") and p.get("display_price_inr") for p in packs)
 
         ledger = client.get("/api/billing/ledger", headers=user_a_headers)

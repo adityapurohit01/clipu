@@ -11,9 +11,11 @@ import {
   RefreshCw,
   Sliders,
   Trash2,
+  Upload,
 } from "lucide-react";
 import {
   BrandKit,
+  CustomFontItem,
   DepthHeroBeat,
   DepthRenderMode,
   WordItem,
@@ -51,16 +53,23 @@ interface DepthStyleDrawerProps {
     primary_hex: string;
     active_hex: string;
     outline: number;
+    custom_font_id?: string;
+    custom_font_object_key?: string;
   };
   onChangeBrandOverrides: (next: {
     font_name: string;
     primary_hex: string;
     active_hex: string;
     outline: number;
+    custom_font_id?: string;
+    custom_font_object_key?: string;
   }) => void;
   brandKits: BrandKit[];
   onSaveBrandKit: (name: string) => Promise<void>;
   onDeleteBrandKit: (kitId: string) => Promise<void>;
+  customFonts?: CustomFontItem[];
+  onUploadCustomFont?: (file: File) => Promise<void>;
+  onDeleteCustomFont?: (fontId: string) => Promise<void>;
   beats: DepthHeroBeat[];
   words: WordItem[];
   onToggleBeatWord: (word: WordItem) => void;
@@ -90,6 +99,9 @@ export function DepthStyleDrawer({
   brandKits,
   onSaveBrandKit,
   onDeleteBrandKit,
+  customFonts = [],
+  onUploadCustomFont,
+  onDeleteCustomFont,
   beats,
   words,
   onToggleBeatWord,
@@ -100,6 +112,8 @@ export function DepthStyleDrawer({
   const [open, setOpen] = useState(false);
   const [kitName, setKitName] = useState("");
   const [savingKit, setSavingKit] = useState(false);
+  const [uploadingFont, setUploadingFont] = useState(false);
+  const [fontUploadError, setFontUploadError] = useState<string | null>(null);
   const isPro = planTier.toLowerCase() === "pro";
 
   const activeWordStarts = new Set(
@@ -323,17 +337,49 @@ export function DepthStyleDrawer({
                   Font
                 </label>
                 <select
-                  value={brandOverrides.font_name}
-                  onChange={(e) =>
-                    onChangeBrandOverrides({ ...brandOverrides, font_name: e.target.value })
+                  value={
+                    brandOverrides.custom_font_id
+                      ? `custom:${brandOverrides.custom_font_id}`
+                      : brandOverrides.font_name
                   }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.startsWith("custom:")) {
+                      const fid = val.slice(7);
+                      const cf = customFonts.find((item) => item.id === fid);
+                      onChangeBrandOverrides({
+                        ...brandOverrides,
+                        font_name: cf?.font_name || brandOverrides.font_name,
+                        custom_font_id: fid,
+                        custom_font_object_key: undefined,
+                      });
+                    } else {
+                      onChangeBrandOverrides({
+                        ...brandOverrides,
+                        font_name: val,
+                        custom_font_id: undefined,
+                        custom_font_object_key: undefined,
+                      });
+                    }
+                  }}
                   className="w-full rounded-lg border border-[#181715]/15 bg-[#F5F2EB] px-2 py-1.5 text-xs text-[#181715]"
                 >
-                  {BRAND_FONTS.map((f) => (
-                    <option key={f} value={f}>
-                      {f}
-                    </option>
-                  ))}
+                  <optgroup label="Commercial-Safe Presets">
+                    {BRAND_FONTS.map((f) => (
+                      <option key={f} value={f}>
+                        {f}
+                      </option>
+                    ))}
+                  </optgroup>
+                  {customFonts.length > 0 && (
+                    <optgroup label="Pro Custom Fonts">
+                      {customFonts.map((cf) => (
+                        <option key={cf.id} value={`custom:${cf.id}`}>
+                          {cf.font_name} ({cf.ext})
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
                 </select>
               </div>
 
@@ -395,6 +441,101 @@ export function DepthStyleDrawer({
                 />
               </div>
             </div>
+
+            {/* Pro Custom Font Upload (.ttf / .otf, max 5 MB) */}
+            {onUploadCustomFont && (
+              <div className="rounded-xl border border-[#181715]/10 bg-[#F5F2EB]/70 p-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-wider text-[#5E5A53]">
+                    {!isPro && <Lock className="h-3 w-3 text-[#D97706]" />}
+                    Custom Fonts (.ttf / .otf · max 5 MB)
+                  </span>
+                  {isPro ? (
+                    <label className="clay-pill cursor-pointer px-2.5 py-1 text-[10px] font-semibold text-[#181715]">
+                      {uploadingFont ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3 text-[#E54826]" />
+                      )}
+                      {uploadingFont ? "Uploading…" : "Upload Font"}
+                      <input
+                        type="file"
+                        accept=".ttf,.otf"
+                        disabled={uploadingFont || isExpired}
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = "";
+                          if (!f) return;
+                          setFontUploadError(null);
+                          if (f.size > 5 * 1024 * 1024) {
+                            setFontUploadError("Font file exceeds 5 MB limit.");
+                            return;
+                          }
+                          setUploadingFont(true);
+                          onUploadCustomFont(f)
+                            .catch((err) => {
+                              setFontUploadError(
+                                err instanceof Error ? err.message : "Font upload failed"
+                              );
+                            })
+                            .finally(() => setUploadingFont(false));
+                        }}
+                      />
+                    </label>
+                  ) : (
+                    <span className="rounded-full bg-[#D97706]/15 px-2 py-0.5 font-mono text-[10px] font-bold text-[#D97706]">
+                      Pro Plan Only
+                    </span>
+                  )}
+                </div>
+                {fontUploadError && (
+                  <p className="text-[11px] font-medium text-[#E54826]">{fontUploadError}</p>
+                )}
+                {customFonts.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {customFonts.map((cf) => {
+                      const active = brandOverrides.custom_font_id === cf.id;
+                      return (
+                        <div
+                          key={cf.id}
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] ${
+                            active
+                              ? "border-[#E54826] bg-[#E54826]/10 text-[#181715]"
+                              : "border-[#181715]/12 bg-[#FCFBF8] text-[#181715]"
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeBrandOverrides({
+                                ...brandOverrides,
+                                font_name: cf.font_name,
+                                custom_font_id: cf.id,
+                                custom_font_object_key: undefined,
+                              })
+                            }
+                            className="font-mono font-semibold"
+                          >
+                            {cf.font_name}
+                          </button>
+                          {onDeleteCustomFont && (
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteCustomFont(cf.id)}
+                              className="text-[#5E5A53] hover:text-[#E54826]"
+                              aria-label={`Delete ${cf.font_name}`}
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <input

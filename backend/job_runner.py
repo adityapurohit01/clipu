@@ -265,6 +265,15 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             watermark = getattr(job, "is_watermarked", True)
             enable_hook_reordering = job.enable_hook_reordering
             enable_silence_trimming = job.enable_silence_trimming
+            enable_audio_polish = bool(getattr(job, "enable_audio_polish", True))
+            enable_dereverb = bool(getattr(job, "enable_dereverb", False))
+            enable_jumpcuts = bool(getattr(job, "enable_jumpcuts", False))
+            enable_dynamic_zooms = bool(getattr(job, "enable_dynamic_zooms", True))
+            enable_sfx = bool(getattr(job, "enable_sfx", True))
+            music_bed = str(getattr(job, "music_bed", "none") or "none")
+            enable_broll = bool(getattr(job, "enable_broll", False))
+            custom_prompt = getattr(job, "custom_prompt", None)
+            generate_ep_pack = bool((template_overrides or {}).get("generate_episode_pack", False))
 
         async def _progress_cb(stage: str, progress: int, message: str, cost_usd: float = 0.0) -> None:
             status = "completed" if stage == "completed" else "processing"
@@ -294,6 +303,15 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             watermark=watermark,
             enable_hook_reordering=enable_hook_reordering,
             enable_silence_trimming=enable_silence_trimming,
+            enable_audio_polish=enable_audio_polish,
+            enable_dereverb=enable_dereverb,
+            enable_jumpcuts=enable_jumpcuts,
+            enable_dynamic_zooms=enable_dynamic_zooms,
+            enable_sfx=enable_sfx,
+            music_bed=music_bed,
+            enable_broll=enable_broll,
+            custom_prompt=custom_prompt,
+            generate_episode_pack_flag=generate_ep_pack,
             settings=settings,
             progress_cb=_progress_cb,
             user_id=user_id,
@@ -345,6 +363,8 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                 return
             job.openrouter_cost_usd = total_cost
             job.source_duration_sec = float(meta.duration or job.source_duration_sec or 0.0)
+            if _transcript.episode_pack:
+                job.episode_pack_json = json.dumps(_transcript.episode_pack)
             job.source_metadata_json = json.dumps(
                 {
                     "width": meta.width,
@@ -414,6 +434,9 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                         nle_srt_object_key=keys.get("nle_srt_object_key", ""),
                         nle_ass_object_key=keys.get("nle_ass_object_key", ""),
                         nle_depth_ass_object_key=keys.get("nle_depth_ass_object_key", ""),
+                        otio_object_key=keys.get("otio_object_key", ""),
+                        premiere_xml_object_key=keys.get("premiere_xml_object_key", ""),
+                        fcpxml_object_key=keys.get("fcpxml_object_key", ""),
                         nle_unlocked=bool(keys.get("nle_unlocked")),
                         include_nle_kit=include_nle_kit,
                         depth_mode=depth_mode,

@@ -32,6 +32,7 @@ import {
   updateClipThumbnail,
 } from "@/lib/api";
 import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
+import { TranscriptConfidenceEditor } from "@/components/TranscriptConfidenceEditor";
 import {
   CaptionPreset,
   ClipManifest,
@@ -985,118 +986,12 @@ export default function ClipEditorPage() {
                   </div>
                 </div>
 
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between text-xs font-medium text-[#181715]">
-                    <span>
-                      Transcript Document Editor ({manifest.captions.words.length} words)
-                    </span>
-                    {originalWords.length > manifest.captions.words.length && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setManifest({
-                            ...manifest,
-                            captions: { ...manifest.captions, words: structuredClone(originalWords) },
-                          })
-                        }
-                        className="text-[11px] text-[#E54826] hover:underline"
-                      >
-                        Restore All Words
-                      </button>
-                    )}
-                  </div>
-                  <div className="max-h-72 space-y-1.5 overflow-y-auto pr-1">
-                    {manifest.captions.words.map((w, idx) => (
-                      <div
-                        key={w.id}
-                        className="flex items-center gap-1.5 rounded-lg border border-[#181715]/10 bg-[#EAE5DC]/70 px-2 py-1.5 text-xs"
-                      >
-                        <input
-                          type="text"
-                          value={w.word}
-                          onChange={(e) => {
-                            const nextWords = [...manifest.captions.words];
-                            nextWords[idx] = { ...w, word: e.target.value };
-                            setManifest({
-                              ...manifest,
-                              captions: { ...manifest.captions, words: nextWords },
-                            });
-                          }}
-                          className="w-24 rounded border border-[#181715]/10 bg-[#FCFBF8] px-2 py-1 text-[#181715]"
-                        />
-                        <span className="text-[10px] text-[#5E5A53]">
-                          {w.start.toFixed(2)}s–{w.end.toFixed(2)}s
-                        </span>
-                        <label className="ml-auto flex items-center gap-1 text-[11px] text-[#5E5A53]">
-                          <input
-                            type="checkbox"
-                            checked={w.emphasis}
-                            onChange={(e) => {
-                              const nextWords = [...manifest.captions.words];
-                              nextWords[idx] = { ...w, emphasis: e.target.checked };
-                              setManifest({
-                                ...manifest,
-                                captions: { ...manifest.captions, words: nextWords },
-                              });
-                            }}
-                            className="accent-amber-400"
-                          />
-                          Pop
-                        </label>
-                        {idx === 0 && manifest.captions.words.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextWords = manifest.captions.words.slice(1);
-                              const nextStart = nextWords[0]?.start ?? 0;
-                              const nextShots = manifest.shots.map((s, sIdx) =>
-                                sIdx === 0 && nextStart < s.end - 0.5
-                                  ? { ...s, start: Number(nextStart.toFixed(2)) }
-                                  : s
-                              );
-                              setManifest({
-                                ...manifest,
-                                shots: nextShots,
-                                captions: { ...manifest.captions, words: nextWords },
-                              });
-                            }}
-                            className="rounded border border-[#181715]/15 px-1.5 py-0.5 text-[10px] text-[#5E5A53] hover:border-rose-500 hover:text-rose-300"
-                            title="Trim start word"
-                          >
-                            Trim Start
-                          </button>
-                        )}
-                        {idx === manifest.captions.words.length - 1 &&
-                          manifest.captions.words.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const nextWords = manifest.captions.words.slice(0, -1);
-                                const nextEnd = nextWords[nextWords.length - 1]?.end;
-                                const nextShots =
-                                  nextEnd !== undefined
-                                    ? manifest.shots.map((s, sIdx) =>
-                                        sIdx === manifest.shots.length - 1 && nextEnd > s.start + 0.5
-                                          ? { ...s, end: Number(nextEnd.toFixed(2)) }
-                                          : s
-                                      )
-                                    : manifest.shots;
-                                setManifest({
-                                  ...manifest,
-                                  shots: nextShots,
-                                  captions: { ...manifest.captions, words: nextWords },
-                                });
-                              }}
-                              className="rounded border border-[#181715]/15 px-1.5 py-0.5 text-[10px] text-[#5E5A53] hover:border-rose-500 hover:text-rose-300"
-                              title="Trim end word"
-                            >
-                              Trim End
-                            </button>
-                          )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                <TranscriptConfidenceEditor
+                  manifest={manifest}
+                  originalWords={originalWords}
+                  onChangeManifest={setManifest}
+                  disabled={saving}
+                />
               </>
             )}
 

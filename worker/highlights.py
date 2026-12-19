@@ -952,6 +952,7 @@ async def curate_highlights(
     scraped_description_hashtags: Sequence[str] | None = None,
     scraped_video_tags: Sequence[str] | None = None,
     source_slice_offset_sec: float = 0.0,
+    custom_prompt: str | None = None,
 ) -> list[HighlightCandidate]:
     """Stage 3: Dynamic story/scene-complete highlight curation + platform scoring + reaction tail."""
     settings = settings or get_settings()
@@ -959,6 +960,7 @@ async def curate_highlights(
     effective_max = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
     cleaned_desc_tags = clean_source_tags(scraped_description_hashtags or [])
     cleaned_vid_tags = clean_source_tags(scraped_video_tags or [])
+    prompt_query = (custom_prompt or "").strip()[:300]
 
     # Low-speech (<40 words/min) visual contact-sheet fallback
     words_per_min = len(transcript.words) / max(0.05, dur / 60.0)
@@ -1035,6 +1037,13 @@ async def curate_highlights(
         f"Cleaned description hashtags: {json.dumps(cleaned_desc_tags[:12], ensure_ascii=False)}. "
         f"Cleaned video tags: {json.dumps(cleaned_vid_tags[:12], ensure_ascii=False)}.\n"
     )
+    prompt_instruction = (
+        f"\nUSER PROMPT SEARCH TARGET (HIGHEST PRIORITY): Find and extract complete-arc clips directly matching "
+        f"this English/Hinglish request: \"{prompt_query}\". Prefer exact topic/quote matches over generic highlights. "
+        "Set prompt_matched=true if the clip matches the user's request, or prompt_matched=false if returning general fallback highlights.\n"
+        if prompt_query
+        else ""
+    )
     system_prompt = (
         "You are an elite viral short-form story editor. Given a timestamped transcript with "
         "[XXX.Xs | MM:SS] timestamps, [MM:SS - AUDIO_PEAK], and [MM:SS - YT_MOST_REPLAYED_PEAK] markers, "
@@ -1058,6 +1067,7 @@ async def curate_highlights(
         "each text MUST be strictly 1-2 short impactful words matching clip script, clip-relative start_sec/end_sec)\n"
         + hook_instruction
         + source_ctx
+        + prompt_instruction
         + "Respond strictly as JSON:\n"
         '{"candidates": [{"source_start": float, "source_end": float, "is_complete_arc": bool, '
         '"arc_type": "joke|story|insight|debate|scene", "setup_summary": str, "payoff_summary": str, '
@@ -1085,7 +1095,8 @@ async def curate_highlights(
             continue
         user_prompt = (
             f"Pacing mode: {pacing_mode} ({min_sec:.0f}-{prompt_max:.0f}s, hard cap 179.5s). "
-            f"Window {w_idx + 1}/{len(windows)} ({w_start:.1f}s to {w_end:.1f}s of {dur:.1f}s). "
+            + (f"USER SEARCH QUERY: {prompt_query}. " if prompt_query else "")
+            + f"Window {w_idx + 1}/{len(windows)} ({w_start:.1f}s to {w_end:.1f}s of {dur:.1f}s). "
             f"Return up to {max(3, target_clips)} complete-arc clips.\n\nTRANSCRIPT:\n{formatted}"
         )
         payload = await _call_openrouter_chat_json(
@@ -1241,6 +1252,13 @@ async def curate_highlights(
                 source_slice_offset_sec=source_slice_offset_sec,
             )
 
+            cand_virality_reason = str(item.get("virality_reason", ""))
+            if prompt_query and item.get("prompt_matched") is False:
+                cand_virality_reason = (
+                    f"[Notice: No exact match for '{prompt_query}'; strongest related moment shown] "
+                    + cand_virality_reason
+                ).strip()
+
             raw_candidates.append(
                 HighlightCandidate(
                     clip_id="",
@@ -1249,7 +1267,7 @@ async def curate_highlights(
                     yt_shorts_score=yt_score,
                     ig_reels_score=ig_score,
                     best_platform=best_platform,
-                    virality_reason=str(item.get("virality_reason", "")),
+                    virality_reason=cand_virality_reason,
                     virality_axes=axes,
                     arc_type=arc_type,
                     setup_summary=str(item.get("setup_summary", "")),
@@ -1362,6 +1380,151 @@ async def curate_highlights(
         cand.yt_hashtags = rotated_meta["yt_hashtags"]
         cand.scraped_tags_used = rotated_meta["scraped_tags_used"]
     return winners
+
+
+def _fmt_chapter_ts(sec: float) -> str:
+    s = max(0, int(round(sec)))
+    h = s // 3600
+    m = (s % 3600) // 60
+    rem = s % 60
+    if h > 0:
+        return f"{h}:{m:02d}:{rem:02d}"
+    return f"{m:02d}:{rem:02d}"
+
+
+def _build_fallback_episode_pack(
+    transcript: TranscriptResult,
+    total_duration: float,
+    source_title: str = "",
+) -> dict[str, Any]:
+    dur = max(10.0, float(total_duration or transcript.duration or 120.0))
+    n_chapters = min(6, max(3, int(dur // 180) + 2))
+    step = dur / n_chapters
+    chapters = []
+    for idx in range(n_chapters):
+        t0 = idx * step
+        snippet_words = [
+            w.word
+            for w in transcript.words
+            if t0 <= w.start <= t0 + 25.0
+        ][:7]
+        title = (" ".join(snippet_words).strip() or f"Part {idx + 1}")[:60]
+        chapters.append({"timestamp": _fmt_chapter_ts(t0), "title": title})
+    if chapters:
+        chapters[0]["timestamp"] = "00:00"
+    summary_text = " ".join(w.word for w in transcript.words[:45]).strip()
+    title_eff = source_title or "Full Episode Highlights"
+    return {
+        "youtube_chapters": chapters,
+        "show_notes": summary_text or f"Complete discussion and key moments from {title_eff}.",
+        "key_takeaways": [
+            c["title"] for c in chapters[:4] if c.get("title")
+        ] or [title_eff],
+        "linkedin_post": f"{title_eff}\n\nKey moments broken down in this session:\n"
+        + "\n".join(f"- {c['timestamp']} {c['title']}" for c in chapters[:3]),
+        "x_thread": [
+            f"1/ Breakdown from {title_eff}:",
+            *[f"{i + 2}/ {c['title']} ({c['timestamp']})" for i, c in enumerate(chapters[:3])],
+        ],
+    }
+
+
+async def generate_episode_pack(
+    *,
+    transcript: TranscriptResult,
+    total_duration: float,
+    source_title: str = "",
+    source_channel_name: str = "",
+    custom_prompt: str | None = None,
+    settings: Settings | None = None,
+    llm_transport: httpx.AsyncBaseTransport | None = None,
+    cost_accumulator: list[float] | None = None,
+) -> dict[str, Any]:
+    """Run 1 lightweight source-level DeepSeek JSON call for YouTube chapters, show notes, LinkedIn, and X thread."""
+    settings = settings or get_settings()
+    fallback = _build_fallback_episode_pack(transcript, total_duration, source_title=source_title)
+    if not transcript.words or (not settings.openrouter_api_key and llm_transport is None):
+        return fallback
+
+    # Sample transcript evenly across the full duration to keep tokens tight on long videos
+    words = transcript.words
+    stride = max(1, len(words) // 450)
+    sampled_lines: list[str] = []
+    bucket: list[str] = []
+    bucket_t = words[0].start if words else 0.0
+    for i in range(0, len(words), stride):
+        w = words[i]
+        bucket.append(w.word)
+        if len(bucket) >= 12 or i + stride >= len(words):
+            sampled_lines.append(f"[{_fmt_chapter_ts(bucket_t)}] {' '.join(bucket)}")
+            bucket = []
+            if i + stride < len(words):
+                bucket_t = words[min(len(words) - 1, i + stride)].start
+
+    transcript_digest = "\n".join(sampled_lines)[:6500]
+    prompt = (
+        f"Title: {source_title or 'Untitled Episode'} | Channel: {source_channel_name or 'Creator'} | Duration: {_fmt_chapter_ts(total_duration)}\n"
+        + (f"Creator focus prompt: {custom_prompt}\n" if custom_prompt else "")
+        + "Generate a complete creator Episode Pack strictly as JSON:\n"
+        '{"youtube_chapters": [{"timestamp": "00:00", "title": "..."}], '
+        '"show_notes": "2-3 crisp sentences summarizing the episode.", '
+        '"key_takeaways": ["3 to 5 bullet insights"], '
+        '"linkedin_post": "Ready-to-publish LinkedIn post with hook + bullets + CTA.", '
+        '"x_thread": ["1/ ...", "2/ ...", "3/ ..."]}\n\n'
+        f"TRANSCRIPT DIGEST:\n{transcript_digest}"
+    )
+
+    try:
+        raw = await _call_openrouter_chat_json(
+            messages=[
+                {"role": "system", "content": "You produce structured creator episode packs strictly as JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            model=settings.openrouter_highlight_model,
+            fallback_model=settings.openrouter_highlight_fallback_model,
+            settings=settings,
+            transport=llm_transport,
+            cost_accumulator=cost_accumulator,
+            reasoning_effort="none",
+            max_tokens=1400,
+        )
+        chapters = [
+            {"timestamp": str(c.get("timestamp", "00:00"))[:12], "title": str(c.get("title", ""))[:90]}
+            for c in (raw.get("youtube_chapters") or [])
+            if isinstance(c, dict) and str(c.get("title", "")).strip()
+        ]
+        takeaways = [str(t).strip() for t in (raw.get("key_takeaways") or []) if str(t).strip()][:6]
+        x_thread = [str(t).strip() for t in (raw.get("x_thread") or []) if str(t).strip()][:8]
+        return {
+            "youtube_chapters": chapters or fallback["youtube_chapters"],
+            "show_notes": str(raw.get("show_notes") or fallback["show_notes"]).strip(),
+            "key_takeaways": takeaways or fallback["key_takeaways"],
+            "linkedin_post": str(raw.get("linkedin_post") or fallback["linkedin_post"]).strip(),
+            "x_thread": x_thread or fallback["x_thread"],
+        }
+    except Exception as exc:
+        logger.warning("Episode pack LLM call failed (%s); using deterministic fallback", exc)
+        return fallback
+
+
+def format_episode_notes_txt(episode_pack: dict[str, Any], source_title: str = "") -> str:
+    """Format episode_pack JSON cleanly into episode_notes.txt for the ZIP export bundle."""
+    chapters_str = "\n".join(
+        f"{c.get('timestamp', '00:00')} - {c.get('title', '')}"
+        for c in (episode_pack.get("youtube_chapters") or [])
+    )
+    takeaways_str = "\n".join(
+        f"- {t}" for t in (episode_pack.get("key_takeaways") or [])
+    )
+    x_str = "\n\n".join(str(t) for t in (episode_pack.get("x_thread") or []))
+    return (
+        f"=== EPISODE: {source_title or 'Clipu Source Video'} ===\n\n"
+        f"=== YOUTUBE 16:9 CHAPTERS ===\n{chapters_str}\n\n"
+        f"=== SHOW NOTES ===\n{episode_pack.get('show_notes', '')}\n\n"
+        f"=== KEY TAKEAWAYS ===\n{takeaways_str}\n\n"
+        f"=== LINKEDIN POST ===\n{episode_pack.get('linkedin_post', '')}\n\n"
+        f"=== X / TWITTER THREAD ===\n{x_str}\n"
+    )
 
 
 def _extract_segment_mp4(
@@ -1533,6 +1696,7 @@ def slice_winning_clips(
                     word=w.word,
                     start=round(max(0.0, w.start - final_start), 3),
                     end=round(min(final_dur, max(0.08, w.end - final_start)), 3),
+                    confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                 )
                 for w in transcript.words
                 if w.end >= final_start and w.start <= final_end
@@ -1587,6 +1751,7 @@ def slice_winning_clips(
                             word=w.word,
                             start=round(local_s, 3),
                             end=round(local_e, 3),
+                            confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                         )
                     )
             cursor_local += seg_dur

@@ -100,6 +100,7 @@ class CaptionWord(BaseModel):
     start: float = Field(ge=0.0)
     end: float = Field(ge=0.0)
     emphasis: bool = False
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class DirectorForegroundSegment(BaseModel):
@@ -158,6 +159,12 @@ class CaptionsConfig(BaseModel):
 class AudioConfig(BaseModel):
     target_lufs: float = Field(default=-14.0, ge=-30.0, le=-5.0)
     silence_trim_ms: int = Field(default=0, ge=0, le=3000)
+    enable_audio_polish: bool = True
+    enable_dereverb: bool = False
+    enable_jumpcuts: bool = False
+    trim_start_sec: float = Field(default=0.0, ge=0.0)
+    trim_end_sec: float | None = Field(default=None, gt=0.0)
+    cut_intervals: list[list[float]] = Field(default_factory=list)
 
 
 class ViralityAxes(BaseModel):
@@ -225,6 +232,7 @@ class TextLayoutWord(BaseModel):
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(ge=0.0)
     emphasis: bool = False
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
 class TextLayoutForegroundCue(BaseModel):
@@ -267,11 +275,64 @@ class TextLayoutDepthBeat(BaseModel):
     is_user_overridden: bool = False
 
 
+HookBarStyle = Literal["shamani_dark", "vermilion_pill", "minimal_paper"]
+
+
+class HookBarLayout(BaseModel):
+    enabled: bool = False
+    kicker: str = ""
+    title: str = ""
+    x_px: int = Field(default=540, ge=80, le=1000)
+    y_px: int = Field(default=330, ge=180, le=1450)
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
+    style: HookBarStyle = "shamani_dark"
+    is_user_overridden: bool = False
+
+
+class EmojiOverlaySpec(BaseModel):
+    id: str
+    shortcode: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    x_px: int = Field(default=820, ge=72, le=1008)
+    y_px: int = Field(default=980, ge=200, le=1500)
+    size_px: int = Field(default=72, ge=36, le=180)
+    is_user_overridden: bool = False
+
+
+MusicBedType = Literal["none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension"]
+
+
+class BrollBeatSpec(BaseModel):
+    id: str
+    query: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    score: float = Field(default=8.0, ge=0.0, le=10.0)
+    object_key: str = ""
+    local_path: str = ""
+    provider: str = "pixabay"
+    enabled: bool = True
+
+
+class PolishFxConfig(BaseModel):
+    enable_dynamic_zooms: bool = True
+    enable_sfx: bool = True
+    music_bed: MusicBedType = "none"
+    enable_broll: bool = False
+
+
 class TextLayoutConfig(BaseModel):
     schema_version: str = "1.0"
     canvas: dict[str, int] = Field(default_factory=lambda: {"width": 1080, "height": 1920})
     foreground_cues: list[TextLayoutForegroundCue] = Field(default_factory=list)
     depth_beats: list[TextLayoutDepthBeat] = Field(default_factory=list)
+    hook_bar: HookBarLayout | None = None
+    progress_bar_enabled: bool = True
+    emoji_overlays: list[EmojiOverlaySpec] = Field(default_factory=list)
+    broll_beats: list[BrollBeatSpec] = Field(default_factory=list)
+    fx: PolishFxConfig = Field(default_factory=PolishFxConfig)
 
 
 class ThumbnailCandidate(BaseModel):

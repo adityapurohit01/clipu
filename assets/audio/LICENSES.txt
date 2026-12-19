@@ -1,0 +1,3 @@
+Clipu Bundled Audio Assets (assets/audio/)
+All bundled SFX and background music beds are licensed under CC0-1.0 (Public Domain).
+You may drop custom CC0 .wav / .mp3 replacements matching the filenames in manifest.json.

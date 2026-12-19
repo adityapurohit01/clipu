@@ -1,24 +1,29 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { emojiPngUrl } from "@/lib/api";
 import {
   CaptionTemplateSpec,
+  EmojiOverlaySpec,
   SceneLayoutMap,
   TextLayoutConfig,
   TextLayoutDepthBeat,
   TextLayoutForegroundCue,
 } from "@/types/manifest";
 
+export type InteractiveItemKind = "fg" | "depth" | "hook" | "emoji";
+
 interface InteractiveStageOverlayProps {
   currentTime: number;
+  duration?: number;
   textLayout: TextLayoutConfig;
   sceneLayoutMap?: SceneLayoutMap | null;
   templates: CaptionTemplateSpec[];
   selectedItemId: string | null;
-  onSelectItem: (id: string, kind: "fg" | "depth") => void;
+  onSelectItem: (id: string, kind: InteractiveItemKind) => void;
   onUpdateCuePosition: (
     id: string,
-    kind: "fg" | "depth",
+    kind: InteractiveItemKind,
     xPx: number,
     yPx: number
   ) => void;
@@ -30,6 +35,7 @@ const SNAP_THRESHOLD_PX = 16;
 
 export function InteractiveStageOverlay({
   currentTime,
+  duration = 0,
   textLayout,
   sceneLayoutMap,
   templates,
@@ -41,7 +47,7 @@ export function InteractiveStageOverlay({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     id: string;
-    kind: "fg" | "depth";
+    kind: InteractiveItemKind;
     startClientX: number;
     startClientY: number;
     origX: number;
@@ -73,10 +79,22 @@ export function InteractiveStageOverlay({
       (currentTime < 0.08 && idx === 0)
   );
 
+  const activeEmojis: EmojiOverlaySpec[] = (
+    textLayout.emoji_overlays || []
+  ).filter(
+    (em, idx) =>
+      (currentTime >= em.start_sec && currentTime <= em.end_sec) ||
+      (currentTime < 0.08 && idx === 0)
+  );
+
+  const hookBar = textLayout.hook_bar;
+  const progressPct =
+    duration > 0 ? Math.max(1, Math.min(100, (currentTime / duration) * 100)) : 35;
+
   function startDrag(
     e: React.PointerEvent<HTMLDivElement>,
     id: string,
-    kind: "fg" | "depth",
+    kind: InteractiveItemKind,
     origX: number,
     origY: number
   ) {
@@ -196,6 +214,89 @@ export function InteractiveStageOverlay({
           style={{ left: "50%" }}
         />
       )}
+
+      {/* Draggable Persistent Top Hook Title Bar */}
+      {hookBar && hookBar.enabled && (hookBar.title || hookBar.kicker) && (
+        <div
+          onPointerDown={(e) => startDrag(e, "hook_bar", "hook", hookBar.x_px, hookBar.y_px)}
+          style={{
+            left: `${(hookBar.x_px / 1080) * 100}%`,
+            top: `${(hookBar.y_px / 1920) * 100}%`,
+            transform: `translate(-50%, -50%) scale(${hookBar.scale || 1}) rotate(${hookBar.rotation_deg || 0}deg)`,
+          }}
+          className={`pointer-events-auto absolute max-w-[82%] cursor-grab active:cursor-grabbing select-none rounded-xl px-3 py-1.5 text-center shadow-lg transition-shadow ${
+            hookBar.style === "vermilion_pill"
+              ? "bg-[#E54826] text-[#FCFBF8]"
+              : hookBar.style === "minimal_paper"
+                ? "bg-[#FCFBF8] text-[#181715]"
+                : "bg-[#171614]/90 text-white"
+          } ${
+            selectedItemId === "hook_bar"
+              ? "ring-2 ring-[#E54826] ring-offset-1 ring-offset-transparent"
+              : "hover:ring-1 hover:ring-white/60"
+          }`}
+        >
+          {hookBar.kicker && (
+            <div
+              className={`font-mono text-[8px] font-bold uppercase tracking-wider ${
+                hookBar.style === "vermilion_pill" ? "text-[#FFE600]" : "text-[#E54826]"
+              }`}
+            >
+              {hookBar.kicker}
+            </div>
+          )}
+          {hookBar.title && (
+            <div className="text-[11px] font-extrabold leading-tight">{hookBar.title}</div>
+          )}
+        </div>
+      )}
+
+      {/* 6px Animated Progress Bar Preview (y=1270, x=120..888) */}
+      {textLayout.progress_bar_enabled !== false && (
+        <div
+          className="pointer-events-none absolute overflow-hidden rounded-full bg-white/25"
+          style={{
+            left: `${(120 / 1080) * 100}%`,
+            width: `${(768 / 1080) * 100}%`,
+            top: `${(1270 / 1920) * 100}%`,
+            height: "3px",
+          }}
+        >
+          <div
+            className="h-full bg-[#E54826] transition-[width] duration-100"
+            style={{ width: `${progressPct}%` }}
+          />
+        </div>
+      )}
+
+      {/* Draggable Noto Color Emoji PNG Overlays */}
+      {activeEmojis.map((em) => {
+        const selected = selectedItemId === em.id;
+        const sizePctW = (em.size_px / 1080) * 100;
+        return (
+          <div
+            key={em.id}
+            onPointerDown={(e) => startDrag(e, em.id, "emoji", em.x_px, em.y_px)}
+            style={{
+              left: `${(em.x_px / 1080) * 100}%`,
+              top: `${(em.y_px / 1920) * 100}%`,
+              width: `${Math.max(7, sizePctW)}%`,
+              transform: "translate(-50%, -50%)",
+            }}
+            className={`pointer-events-auto absolute aspect-square cursor-grab active:cursor-grabbing select-none rounded-lg p-0.5 ${
+              selected ? "ring-2 ring-[#E54826] bg-black/25" : "hover:ring-1 hover:ring-white/50"
+            }`}
+            title={`Emoji :${em.shortcode}: (${em.start_sec.toFixed(1)}s–${em.end_sec.toFixed(1)}s)`}
+          >
+            <img
+              src={emojiPngUrl(em.shortcode)}
+              alt={em.shortcode}
+              draggable={false}
+              className="h-full w-full object-contain pointer-events-none"
+            />
+          </div>
+        );
+      })}
 
       {/* Depth hero beat drag handles (interactive bounding handle while WebGL2 composites behind speaker) */}
       {activeDepthBeats.map((b) => {

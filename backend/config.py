@@ -33,9 +33,11 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # OpenRouter API
+    # OpenRouter API + Stock Media APIs
     openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
     youtube_api_key: str = Field(default="", alias="YOUTUBE_API_KEY")
+    pixabay_api_key: str = Field(default="", alias="PIXABAY_API_KEY")
+    coverr_api_key: str = Field(default="", alias="COVERR_API_KEY")
     openrouter_base_url: str = Field(
         default="https://openrouter.ai/api/v1",
         alias="OPENROUTER_BASE_URL",
@@ -81,6 +83,8 @@ class Settings(BaseSettings):
         alias="DATABASE_URL",
     )
     assets_fonts_dir: Path = Field(default=Path("./assets/fonts"), alias="ASSETS_FONTS_DIR")
+    assets_emojis_dir: Path = Field(default=Path("./assets/emojis"), alias="ASSETS_EMOJIS_DIR")
+    assets_audio_dir: Path = Field(default=Path("./assets/audio"), alias="ASSETS_AUDIO_DIR")
     models_dir: Path = Field(default=Path("./assets/models"), alias="MODELS_DIR")
     model_cache_dir: Path = Field(default=Path("./assets/models/cache"), alias="MODEL_CACHE_DIR")
     depth_mode: DepthMode = Field(default="selective_burst", alias="DEPTH_MODE")
@@ -213,6 +217,7 @@ class Settings(BaseSettings):
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.assets_fonts_dir.mkdir(parents=True, exist_ok=True)
+        self.assets_audio_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
 

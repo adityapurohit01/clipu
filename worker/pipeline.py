@@ -24,12 +24,19 @@ from backend.config import (
     get_settings,
 )
 from worker.aligner import align_clip_words
+from worker.audio_polish import polish_clip_audio
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
 from worker.director import plan_clip_templates
 from worker.hardware import HardwareProfile, detect_hardware_profile, log_hardware_profile_once
-from worker.highlights import HighlightCandidate, curate_highlights, slice_winning_clips
+from worker.highlights import (
+    HighlightCandidate,
+    curate_highlights,
+    generate_episode_pack,
+    slice_winning_clips,
+)
 from worker.ingest import MediaMetadata, MediaSourceAdapter, ingest_media, probe_media
+from worker.jumpcut import apply_jump_cuts, remap_time_through_keep_intervals
 from worker.layout_router import assess_clip_headroom_portrait, route_shot_layouts
 from worker.manifest import (
     AudioConfig,
@@ -101,6 +108,13 @@ def _process_single_clip_sync(
     show_hook_banner: bool,
     watermark: bool,
     silence_ms: int,
+    enable_audio_polish: bool,
+    enable_dereverb: bool,
+    enable_jumpcuts: bool,
+    enable_dynamic_zooms: bool,
+    enable_sfx: bool,
+    music_bed: str,
+    enable_broll: bool,
     settings: Settings,
     hw: HardwareProfile,
     vlm_transport: httpx.AsyncBaseTransport | None,
@@ -110,8 +124,55 @@ def _process_single_clip_sync(
     costs: list[float],
     thread_progress: Callable[[str, int, str], None],
 ) -> ProcessedClipOutput:
-    """Execute Stages 4-7 (+ parallel R2 asset upload if enabled) for one clip inside its own worker thread."""
+    """Execute pre-CV audio polish & jump-cuts, then Stages 4-7 (+ parallel R2 upload) for one clip."""
     clip_dir = source_clip_path.parent
+
+    # STRICT ORDER: Audio Polish & Silero VAD Jump-Cuts MUST run before SBD, VLM, Tracker, Director, Spatial Map & Matting.
+    working_words = list(cand.clip_words)
+    working_beats = list(cand.depth_hero_beats)
+    local_peaks = [
+        float(p - cand.source_start)
+        for p in transcript.peak_seconds
+        if cand.source_start <= p <= cand.source_end
+    ]
+
+    if enable_audio_polish:
+        try:
+            polish_clip_audio(
+                source_clip_path,
+                source_clip_path,
+                enable_audio_polish=enable_audio_polish,
+                enable_dereverb=enable_dereverb,
+                hw=hw,
+            )
+        except Exception as exc:
+            logger.warning("Studio audio polish skipped for %s (%s)", cand.clip_id, exc)
+
+    did_jumpcut = False
+    if enable_jumpcuts or silence_ms > 0:
+        try:
+            _, working_words, keep_ivs = apply_jump_cuts(
+                source_clip_path,
+                source_clip_path,
+                working_words,
+                enable_jumpcuts=True,
+                min_silence_cut_sec=max(0.25, silence_ms / 1000.0) if silence_ms > 0 else 0.45,
+            )
+            did_jumpcut = True
+            if len(keep_ivs) > 1 or (
+                len(keep_ivs) == 1 and keep_ivs[0][0] > 0.02
+            ):
+                local_peaks = [remap_time_through_keep_intervals(p, keep_ivs) for p in local_peaks]
+                remapped_beats = []
+                for b in working_beats:
+                    ns = remap_time_through_keep_intervals(b.start_sec, keep_ivs)
+                    ne = remap_time_through_keep_intervals(b.end_sec, keep_ivs)
+                    if ne - ns >= 0.35:
+                        remapped_beats.append(b.model_copy(update={"start_sec": ns, "end_sec": ne}))
+                working_beats = remapped_beats
+        except Exception as exc:
+            logger.warning("Silero VAD jump-cuts skipped for %s (%s)", cand.clip_id, exc)
+
     clip_meta = probe_media(source_clip_path)
 
     base_pct = 50 + int((idx / max(1, total_clips)) * 45)
@@ -159,7 +220,7 @@ def _process_single_clip_sync(
     # Stage 6b: Language-Aware Per-Clip Alignment + Optional Hinglish Transliteration
     aligned_words, align_engine = align_clip_words(
         clip_path=source_clip_path,
-        clip_words=cand.clip_words,
+        clip_words=working_words,
         language=transcript.language,
     )
     if caption_script == "hinglish":
@@ -177,11 +238,7 @@ def _process_single_clip_sync(
             costs.extend(clip_local_costs)
 
     # Stage 6c: 5-Rule Camera Smoothing
-    local_peaks = [
-        int(round(p - cand.source_start))
-        for p in transcript.peak_seconds
-        if cand.source_start <= p <= cand.source_end
-    ]
+    int_peaks = [int(round(p)) for p in local_peaks]
     shot_specs = solve_camera_shots(
         shots=shots,
         layout_decisions=layout_decisions,
@@ -189,7 +246,7 @@ def _process_single_clip_sync(
         src_w=clip_meta.width,
         src_h=clip_meta.height,
         fps=clip_meta.fps,
-        peak_seconds=local_peaks,
+        peak_seconds=int_peaks,
     )
 
     thread_progress(
@@ -226,7 +283,7 @@ def _process_single_clip_sync(
         depth_mode=depth_mode,
         depth_render_mode=d_render_mode,  # type: ignore[arg-type]
         brand_kit_id=brand_kit_id,
-        depth_hero_beats=list(cand.depth_hero_beats),
+        depth_hero_beats=working_beats,
         watermark=watermark,
         social_caption=cand.social_caption,
         one_line_caption=cand.one_line_caption,
@@ -258,7 +315,13 @@ def _process_single_clip_sync(
             enabled=True,
             words=aligned_words,
         ),
-        audio=AudioConfig(target_lufs=-14.0, silence_trim_ms=silence_ms),
+        audio=AudioConfig(
+            target_lufs=-14.0,
+            silence_trim_ms=0 if did_jumpcut else silence_ms,
+            enable_audio_polish=enable_audio_polish,
+            enable_dereverb=enable_dereverb,
+            enable_jumpcuts=did_jumpcut,
+        ),
         metadata=EngineMetadata(
             shot_detector=sbd_engine,
             layout_router=vlm_engine,
@@ -351,6 +414,42 @@ def _process_single_clip_sync(
         manifest=manifest,
         scene_layout_map=manifest.scene_layout_map,
     )
+    from worker.manifest import PolishFxConfig
+
+    manifest.text_layout.fx = PolishFxConfig(
+        enable_dynamic_zooms=bool(enable_dynamic_zooms),
+        enable_sfx=bool(enable_sfx),
+        music_bed=(music_bed if music_bed in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension") else "none"),  # type: ignore[arg-type]
+        enable_broll=bool(enable_broll),
+    )
+    if enable_broll:
+        try:
+            from worker.broll import plan_and_fetch_broll
+
+            broll_costs: list[float] = []
+            broll_beats = asyncio.run(
+                plan_and_fetch_broll(
+                    transcript_segments=aligned_words,
+                    depth_beats=manifest.depth_hero_beats,
+                    clip_duration_sec=float(clip_meta.duration or cand.duration_sec),
+                    clip_dir=clip_dir,
+                    enable_broll=True,
+                    user_id=user_id,
+                    job_id=job_id,
+                    clip_id=cand.clip_id,
+                    settings=settings,
+                    llm_transport=llm_transport,
+                    vlm_transport=vlm_transport,
+                    cost_accumulator=broll_costs,
+                )
+            )
+            if broll_costs:
+                with cost_lock:
+                    costs.extend(broll_costs)
+            manifest.text_layout.broll_beats = broll_beats
+        except Exception as broll_exc:
+            logger.warning("B-roll discovery skipped for %s (%s)", cand.clip_id, broll_exc)
+            manifest.text_layout.broll_beats = []
 
     manifest_path = manifest.save(clip_dir / "manifest.json")
     uploaded_keys: dict[str, str] = {}
@@ -409,6 +508,18 @@ def _process_single_clip_sync(
                 uploaded_keys["nle_depth_ass_object_key"] = storage.upload_clip_file(
                     uid_eff, job_id, cand.clip_id, nle_art.depth_hero_ass.name, nle_art.depth_hero_ass, "text/plain"
                 )
+                if nle_art.otio_path and nle_art.otio_path.exists():
+                    uploaded_keys["otio_object_key"] = storage.upload_clip_file(
+                        uid_eff, job_id, cand.clip_id, nle_art.otio_path.name, nle_art.otio_path, "application/json"
+                    )
+                if nle_art.premiere_xml_path and nle_art.premiere_xml_path.exists():
+                    uploaded_keys["premiere_xml_object_key"] = storage.upload_clip_file(
+                        uid_eff, job_id, cand.clip_id, nle_art.premiere_xml_path.name, nle_art.premiere_xml_path, "application/xml"
+                    )
+                if nle_art.fcpxml_path and nle_art.fcpxml_path.exists():
+                    uploaded_keys["fcpxml_object_key"] = storage.upload_clip_file(
+                        uid_eff, job_id, cand.clip_id, nle_art.fcpxml_path.name, nle_art.fcpxml_path, "application/xml"
+                    )
                 uploaded_keys["nle_unlocked"] = "1"
             except Exception as exc:
                 logger.warning("Batch NLE generation failed for %s (%s)", cand.clip_id, exc)
@@ -490,6 +601,15 @@ async def run_full_pipeline(
     watermark: bool = False,
     enable_hook_reordering: bool = False,
     enable_silence_trimming: bool = False,
+    enable_audio_polish: bool = True,
+    enable_dereverb: bool = False,
+    enable_jumpcuts: bool = False,
+    enable_dynamic_zooms: bool = True,
+    enable_sfx: bool = True,
+    music_bed: str = "none",
+    enable_broll: bool = False,
+    custom_prompt: str | None = None,
+    generate_episode_pack_flag: bool = False,
     settings: Settings | None = None,
     progress_cb: ProgressCallback | None = None,
     media_adapter: MediaSourceAdapter | None = None,
@@ -556,7 +676,22 @@ async def run_full_pipeline(
         scraped_description_hashtags=meta.scraped_description_hashtags,
         scraped_video_tags=meta.scraped_video_tags,
         source_slice_offset_sec=meta.source_slice_offset_sec,
+        custom_prompt=custom_prompt,
     )
+    if (meta.duration >= 120.0 or generate_episode_pack_flag) and transcript.words:
+        try:
+            transcript.episode_pack = await generate_episode_pack(
+                transcript=transcript,
+                total_duration=meta.duration,
+                source_title=meta.source_title,
+                source_channel_name=meta.source_channel_name,
+                custom_prompt=custom_prompt,
+                settings=settings,
+                llm_transport=llm_transport,
+                cost_accumulator=costs,
+            )
+        except Exception as ep_exc:
+            logger.warning("Episode pack skipped (%s)", ep_exc)
     sliced = slice_winning_clips(
         source_video=video_path,
         candidates=candidates,
@@ -627,6 +762,13 @@ async def run_full_pipeline(
                     show_hook_banner=show_hook_banner,
                     watermark=watermark,
                     silence_ms=silence_ms,
+                    enable_audio_polish=enable_audio_polish,
+                    enable_dereverb=enable_dereverb,
+                    enable_jumpcuts=enable_jumpcuts,
+                    enable_dynamic_zooms=enable_dynamic_zooms,
+                    enable_sfx=enable_sfx,
+                    music_bed=music_bed,
+                    enable_broll=enable_broll,
                     settings=settings,
                     hw=hw,
                     vlm_transport=vlm_transport,

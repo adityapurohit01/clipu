@@ -9,7 +9,7 @@ import {
   SceneLayoutMap,
   TextLayoutConfig,
 } from "@/types/manifest";
-import { InteractiveStageOverlay } from "@/components/InteractiveStageOverlay";
+import { InteractiveItemKind, InteractiveStageOverlay } from "@/components/InteractiveStageOverlay";
 
 interface DepthPreviewPlayerProps {
   depthProxyUrl?: string | null;
@@ -30,8 +30,8 @@ interface DepthPreviewPlayerProps {
   textLayout?: TextLayoutConfig | null;
   sceneLayoutMap?: SceneLayoutMap | null;
   selectedItemId?: string | null;
-  onSelectItem?: (id: string, kind: "fg" | "depth") => void;
-  onUpdateCuePosition?: (id: string, kind: "fg" | "depth", xPx: number, yPx: number) => void;
+  onSelectItem?: (id: string, kind: InteractiveItemKind) => void;
+  onUpdateCuePosition?: (id: string, kind: InteractiveItemKind, xPx: number, yPx: number) => void;
   brandOverrides?: {
     font_name?: string;
     primary_hex?: string;
@@ -507,6 +507,9 @@ export function DepthPreviewPlayer({
       {interactiveEditMode && textLayout && onSelectItem && onUpdateCuePosition && (
         <InteractiveStageOverlay
           currentTime={currentTime}
+          duration={
+            (useWebglComposite ? proxyVideoRef.current?.duration : videoElRef.current?.duration) || 0
+          }
           textLayout={textLayout}
           sceneLayoutMap={sceneLayoutMap}
           templates={templates}

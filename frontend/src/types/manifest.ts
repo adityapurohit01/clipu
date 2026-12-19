@@ -129,6 +129,7 @@ export interface WordItem {
   start: number;
   end: number;
   emphasis: boolean;
+  confidence?: number;
 }
 
 export interface SegmentSpec {
@@ -196,6 +197,7 @@ export interface TextLayoutWord {
   start_sec: number;
   end_sec: number;
   emphasis: boolean;
+  confidence?: number;
 }
 
 export interface TextLayoutForegroundCue {
@@ -238,11 +240,91 @@ export interface TextLayoutDepthBeat {
   is_user_overridden: boolean;
 }
 
+export type HookBarStyle = "shamani_dark" | "vermilion_pill" | "minimal_paper";
+
+export interface HookBarLayout {
+  enabled: boolean;
+  kicker: string;
+  title: string;
+  x_px: number;
+  y_px: number;
+  scale: number;
+  rotation_deg: number;
+  style: HookBarStyle;
+  is_user_overridden?: boolean;
+}
+
+export interface EmojiOverlaySpec {
+  id: string;
+  shortcode: string;
+  start_sec: number;
+  end_sec: number;
+  x_px: number;
+  y_px: number;
+  size_px: number;
+  is_user_overridden?: boolean;
+}
+
+export type MusicBedType =
+  | "none"
+  | "auto"
+  | "lofi_podcast"
+  | "tech_minimal"
+  | "cinematic_tension";
+
+export interface BrollBeatSpec {
+  id: string;
+  query: string;
+  start_sec: number;
+  end_sec: number;
+  score: number;
+  object_key?: string;
+  local_path?: string;
+  provider?: string;
+  enabled?: boolean;
+}
+
+export interface PolishFxConfig {
+  enable_dynamic_zooms: boolean;
+  enable_sfx: boolean;
+  music_bed: MusicBedType;
+  enable_broll: boolean;
+}
+
 export interface TextLayoutConfig {
   schema_version: string;
   canvas: { width: number; height: number };
   foreground_cues: TextLayoutForegroundCue[];
   depth_beats: TextLayoutDepthBeat[];
+  hook_bar?: HookBarLayout | null;
+  progress_bar_enabled?: boolean;
+  emoji_overlays?: EmojiOverlaySpec[];
+  broll_beats?: BrollBeatSpec[];
+  fx?: PolishFxConfig;
+}
+
+export interface EpisodeChapter {
+  timestamp: string;
+  title: string;
+}
+
+export interface EpisodePack {
+  youtube_chapters: EpisodeChapter[];
+  show_notes: string;
+  key_takeaways: string[];
+  linkedin_post: string;
+  x_thread: string[];
+}
+
+export interface CustomFontItem {
+  id: string;
+  user_id: string;
+  font_name: string;
+  original_filename: string;
+  ext: string;
+  file_size_bytes: number;
+  file_url: string;
+  created_at: string;
 }
 
 export interface BrandKit {
@@ -341,7 +423,16 @@ export interface ClipManifest {
     words: WordItem[];
   };
   thumbnail?: ThumbnailSpec;
-  audio: { target_lufs: number; silence_trim_ms: number };
+  audio: {
+    target_lufs: number;
+    silence_trim_ms: number;
+    enable_audio_polish?: boolean;
+    enable_dereverb?: boolean;
+    enable_jumpcuts?: boolean;
+    trim_start_sec?: number;
+    trim_end_sec?: number | null;
+    cut_intervals?: number[][];
+  };
   metadata?: Record<string, string | number | boolean | null | undefined>;
 }
 
@@ -437,6 +528,15 @@ export interface JobRecord {
   brand_kit_id?: string | null;
   depth_mode?: DepthMode;
   include_nle_kit?: boolean;
+  enable_audio_polish?: boolean;
+  enable_dereverb?: boolean;
+  enable_jumpcuts?: boolean;
+  enable_dynamic_zooms?: boolean;
+  enable_sfx?: boolean;
+  music_bed?: MusicBedType;
+  enable_broll?: boolean;
+  custom_prompt?: string | null;
+  episode_pack?: EpisodePack | null;
   credits_reserved?: number;
   credits_refunded?: boolean;
   is_watermarked?: boolean;
