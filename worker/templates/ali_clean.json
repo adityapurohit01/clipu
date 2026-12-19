@@ -1,0 +1,66 @@
+{
+  "schema_version": "2.0",
+  "template_id": "ali_clean",
+  "name": "Ali Clean",
+  "tagline": "Calm studio sentence-case subtitles with soft opacity step.",
+  "tier": "free",
+  "category": "classic",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "sentence",
+  "max_words_per_line": 4,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Inter",
+    "font_file": "Inter-Bold.ttf",
+    "font_size": 78,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.25,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Noto Sans Devanagari SemiBold",
+    "font_file": "NotoSansDevanagari-SemiBold.ttf",
+    "font_size": 86,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 18
+  },
+  "colors": {
+    "primary_hex": "#FFFFFF",
+    "active_hex": "#FFFFFF",
+    "accent_hex": "#FFFFFF",
+    "outline_hex": "#000000",
+    "shadow_hex": "#000000",
+    "base_opacity": 0.55,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 0,
+    "shadow": 0,
+    "blur": 0.0,
+    "active_scale_pct": 100,
+    "animation": "none",
+    "animation_ms": 0,
+    "pill_radius_px": 0,
+    "pill_pad_h": 20,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": false,
+    "has_top_teaser": false,
+    "default_y": 1150,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": null,
+  "director_role": "Calm, structured educational explainers and clear storytelling setups."
+}

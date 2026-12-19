@@ -29,6 +29,7 @@ class HardwareProfile:
     vision_batch_size: int
     upload_workers: int
     ffmpeg_threads_per_worker: int
+    matting_backend: str = "MODNetBackend"
 
     def parallelism_dict(self) -> dict[str, int]:
         return {
@@ -47,6 +48,7 @@ class HardwareProfile:
             "cuda_vram_mb": self.cuda_vram_mb,
             "onnx_providers": list(self.onnx_providers),
             "cpu_count": self.cpu_count,
+            "matting_backend": self.matting_backend,
             "parallelism": self.parallelism_dict(),
         }
 
@@ -179,6 +181,15 @@ def resolve_hardware_profile(
 
     upload_workers = 4 if (storage_backend or "").strip().lower() == "r2" else 1
     ffmpeg_threads = max(1, cpus // max(1, render_workers))
+    matting_backend = (
+        "BiRefNetBackend"
+        if (
+            cuda_available
+            or video_encoder == "h264_nvenc"
+            or "CUDAExecutionProvider" in onnx_providers
+        )
+        else "MODNetBackend"
+    )
 
     return HardwareProfile(
         video_encoder=video_encoder,
@@ -192,6 +203,7 @@ def resolve_hardware_profile(
         vision_batch_size=vision_batch,
         upload_workers=upload_workers,
         ffmpeg_threads_per_worker=ffmpeg_threads,
+        matting_backend=matting_backend,
     )
 
 

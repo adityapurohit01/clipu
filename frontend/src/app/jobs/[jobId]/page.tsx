@@ -16,25 +16,43 @@ import {
   Image as ImageIcon,
   Loader2,
   Package,
-  Pause,
-  Play,
   RefreshCw,
   RotateCcw,
   Sliders,
-  Volume2,
-  VolumeX,
+  Layers,
 } from "lucide-react";
 import {
+  bakeClip,
+  createBrandKit,
+  deleteBrandKit,
   downloadExportKitZip,
   downloadSignedAsset,
   formatCopyForInstagram,
   formatCopyForYouTube,
   getJob,
+  getTemplates,
+  listBrandKits,
   mediaUrl,
+  patchClipTextLayout,
+  rerenderClipWithTemplate,
   updateClipManifestAndRerender,
+  upgradeClipNleKit,
 } from "@/lib/api";
+import { DepthPreviewPlayer } from "@/components/DepthPreviewPlayer";
+import { DepthStyleDrawer } from "@/components/DepthStyleDrawer";
+import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
 import { useAuth } from "@/lib/supabase";
-import { ClipSummary, JobRecord } from "@/types/manifest";
+import {
+  BrandKit,
+  CaptionTemplateSpec,
+  ClipSummary,
+  DepthHeroBeat,
+  DepthRenderMode,
+  JobRecord,
+  TemplateMode,
+  TextLayoutConfig,
+  WordItem,
+} from "@/types/manifest";
 
 function formatDurationMMSS(sec: number): string {
   const clamped = Math.min(180, Math.max(0, Math.round(sec)));
@@ -63,7 +81,8 @@ export default function JobStudioPage() {
   const params = useParams<{ jobId: string }>();
   const jobId = params?.jobId || "";
   const router = useRouter();
-  const { loading: authLoading, authenticated, refreshBilling } = useAuth();
+  const { loading: authLoading, authenticated, billing, refreshBilling } = useAuth();
+  const planTier = billing?.user?.plan_tier || "free";
 
   const [job, setJob] = useState<JobRecord | null>(null);
   const [loading, setLoading] = useState(true);
@@ -77,11 +96,46 @@ export default function JobStudioPage() {
 
   const [hookDraft, setHookDraft] = useState("");
   const [rerenderingHook, setRerenderingHook] = useState(false);
+  const [templateMode, setTemplateMode] = useState<TemplateMode>("single");
+  const [preferredTemplateIds, setPreferredTemplateIds] = useState<string[]>([
+    "desi_podcast_pill",
+    "shamani_serif",
+  ]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState("hormozi_punch");
+  const [selectedVariant, setSelectedVariant] = useState<"monument" | "kumar">("monument");
+  const [rerenderingTemplate, setRerenderingTemplate] = useState(false);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Sprint 3: Depth Preview & 5-Slider Drawer + Brand Kits + Pro NLE
+  const [templates, setTemplates] = useState<CaptionTemplateSpec[]>([]);
+  const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
+  const [depthRenderMode, setDepthRenderMode] = useState<DepthRenderMode>("hero_only");
+  const [heroYOffset, setHeroYOffset] = useState(0);
+  const [heroScale, setHeroScale] = useState(1.0);
+  const [feather, setFeather] = useState(1.5);
+  const [choke, setChoke] = useState(0);
+  const [showSafeZones, setShowSafeZones] = useState(false);
+  const [brandOverrides, setBrandOverrides] = useState({
+    font_name: "Anton",
+    primary_hex: "#FFFFFF",
+    active_hex: "#FEF08A",
+    outline: 4,
+  });
+  const [heroBeatsDraft, setHeroBeatsDraft] = useState<DepthHeroBeat[]>([]);
+  const [rerenderingDepth, setRerenderingDepth] = useState(false);
+  const [unlockingNle, setUnlockingNle] = useState(false);
+
+  // Decoupled Live Interactive Drag-and-Slide Text Canvas & Deferred HD Bake
+  const [interactiveEditMode, setInteractiveEditMode] = useState(false);
+  const [textLayoutDraft, setTextLayoutDraft] = useState<TextLayoutConfig | null>(null);
+  const [selectedCue, setSelectedCue] = useState<{ id: string; kind: "fg" | "depth" } | null>(null);
+  const [savingTextLayout, setSavingTextLayout] = useState(false);
+  const [textLayoutDirty, setTextLayoutDirty] = useState(false);
+  const [bakingHd, setBakingHd] = useState(false);
+  const layoutSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
 
   useEffect(() => {
@@ -112,6 +166,12 @@ export default function JobStudioPage() {
   }, [loadJob]);
 
   useEffect(() => {
+    if (!authenticated) return;
+    getTemplates().then(setTemplates).catch(() => {});
+    listBrandKits().then(setBrandKits).catch(() => {});
+  }, [authenticated]);
+
+  useEffect(() => {
     if (!job) return;
     const st = (job.status || "").toLowerCase();
     const isActive = st === "queued" || st === "processing" || st === "running";
@@ -128,7 +188,52 @@ export default function JobStudioPage() {
   useEffect(() => {
     if (selectedClip) {
       setHookDraft(selectedClip.on_screen_hook || selectedClip.hook_title || "");
-      setIsPlaying(false);
+      const tpl =
+        selectedClip.manifest?.captions?.template_id ||
+        selectedClip.template_id ||
+        "hormozi_punch";
+      setSelectedTemplateId(tpl);
+      const tMode =
+        selectedClip.template_mode ||
+        selectedClip.manifest?.captions?.template_mode ||
+        job?.template_mode ||
+        "single";
+      setTemplateMode(tMode);
+      const prefIds =
+        selectedClip.preferred_template_ids ||
+        selectedClip.manifest?.captions?.preferred_template_ids ||
+        job?.preferred_template_ids ||
+        [];
+      if (prefIds.length > 0) {
+        setPreferredTemplateIds(prefIds);
+      }
+      const v = selectedClip.manifest?.captions?.template_overrides?.variant;
+      if (v === "kumar" || v === "monument") {
+        setSelectedVariant(v);
+      }
+      setDepthRenderMode(selectedClip.manifest?.depth_render_mode || "hero_only");
+      setHeroYOffset(selectedClip.manifest?.hero_y_offset ?? 0);
+      setHeroScale(selectedClip.manifest?.hero_scale ?? 1.0);
+      setFeather(selectedClip.manifest?.matte_feather_px ?? 1.5);
+      setChoke(selectedClip.manifest?.matte_choke_px ?? 0);
+      setHeroBeatsDraft(selectedClip.manifest?.depth_hero_beats || []);
+      const tl = selectedClip.text_layout || selectedClip.manifest?.text_layout || null;
+      setTextLayoutDraft(tl);
+      setTextLayoutDirty(false);
+      if (tl?.foreground_cues?.length) {
+        setSelectedCue({ id: tl.foreground_cues[0].id, kind: "fg" });
+      } else if (tl?.depth_beats?.length) {
+        setSelectedCue({ id: tl.depth_beats[0].id, kind: "depth" });
+      } else {
+        setSelectedCue(null);
+      }
+      const ov = (selectedClip.manifest?.captions?.template_overrides || {}) as Record<string, unknown>;
+      setBrandOverrides({
+        font_name: typeof ov.font_name === "string" ? ov.font_name : "Anton",
+        primary_hex: typeof ov.primary_hex === "string" ? ov.primary_hex : "#FFFFFF",
+        active_hex: typeof ov.active_hex === "string" ? ov.active_hex : "#FEF08A",
+        outline: typeof ov.outline === "number" ? ov.outline : 4,
+      });
     }
   }, [selectedClip?.clip_id]);
 
@@ -157,6 +262,136 @@ export default function JobStudioPage() {
     setTimeout(() => setCopiedKey(null), 1600);
   }
 
+  function scheduleTextLayoutSave(nextLayout: TextLayoutConfig) {
+    setTextLayoutDraft(nextLayout);
+    setTextLayoutDirty(true);
+    if (layoutSaveTimerRef.current) clearTimeout(layoutSaveTimerRef.current);
+    if (!job || !selectedClip) return;
+    const jidLocal = job.id || job.job_id || jobId;
+    const cidLocal = selectedClip.clip_id;
+    layoutSaveTimerRef.current = setTimeout(async () => {
+      setSavingTextLayout(true);
+      try {
+        await patchClipTextLayout(jidLocal, cidLocal, nextLayout);
+      } catch {
+        // Non-blocking save; Bake HD sends full draft anyway
+      } finally {
+        setSavingTextLayout(false);
+      }
+    }, 350);
+  }
+
+  function handleUpdateCuePosition(
+    id: string,
+    kind: "fg" | "depth",
+    xPx: number,
+    yPx: number
+  ) {
+    if (!textLayoutDraft) return;
+    if (kind === "fg") {
+      scheduleTextLayoutSave({
+        ...textLayoutDraft,
+        foreground_cues: textLayoutDraft.foreground_cues.map((c) =>
+          c.id === id ? { ...c, x_px: xPx, y_px: yPx, is_user_overridden: true } : c
+        ),
+      });
+    } else {
+      scheduleTextLayoutSave({
+        ...textLayoutDraft,
+        depth_beats: textLayoutDraft.depth_beats.map((b) =>
+          b.id === id ? { ...b, x_px: xPx, y_px: yPx, is_user_overridden: true } : b
+        ),
+      });
+    }
+  }
+
+  function handleUpdateSelectedCueProps(patch: {
+    scale?: number;
+    rotation_deg?: number;
+    x_px?: number;
+    y_px?: number;
+    lines?: string[];
+    resetToAi?: boolean;
+  }) {
+    if (!textLayoutDraft || !selectedCue) return;
+    if (selectedCue.kind === "fg") {
+      scheduleTextLayoutSave({
+        ...textLayoutDraft,
+        foreground_cues: textLayoutDraft.foreground_cues.map((c) => {
+          if (c.id !== selectedCue.id) return c;
+          if (patch.resetToAi) {
+            return {
+              ...c,
+              x_px: c.ai_x_px,
+              y_px: c.ai_y_px,
+              scale: 1.0,
+              rotation_deg: 0.0,
+              is_user_overridden: false,
+            };
+          }
+          return {
+            ...c,
+            ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+            ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+            ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+            ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+            ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
+            is_user_overridden: true,
+          };
+        }),
+      });
+    } else {
+      scheduleTextLayoutSave({
+        ...textLayoutDraft,
+        depth_beats: textLayoutDraft.depth_beats.map((b) => {
+          if (b.id !== selectedCue.id) return b;
+          if (patch.resetToAi) {
+            return {
+              ...b,
+              x_px: b.ai_x_px,
+              y_px: b.ai_y_px,
+              scale: 1.0,
+              rotation_deg: 0.0,
+              is_user_overridden: false,
+            };
+          }
+          return {
+            ...b,
+            ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+            ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+            ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+            ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+            ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
+            is_user_overridden: true,
+          };
+        }),
+      });
+    }
+  }
+
+  async function handleBakeHd() {
+    if (!job || !selectedClip) return;
+    setBakingHd(true);
+    setToast(null);
+    try {
+      const jidLocal = job.id || job.job_id || jobId;
+      const res = await bakeClip(jidLocal, selectedClip.clip_id, textLayoutDraft);
+      setTextLayoutDirty(false);
+      await loadJob();
+      setInteractiveEditMode(false);
+      const modeLabel = res.used_fast_bake
+        ? res.rematted_intervals.length > 0
+          ? "Fast HD Bake (with incremental matting)"
+          : "Instant Fast HD Bake (0s re-matting)"
+        : "Full HD Render";
+      setToast(`${modeLabel} complete (v${res.render_version}).`);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Failed to bake HD clip");
+    } finally {
+      setBakingHd(false);
+    }
+  }
+
   async function handleSaveHookAndRerender() {
     if (!job || !selectedClip) return;
     setRerenderingHook(true);
@@ -179,15 +414,173 @@ export default function JobStudioPage() {
     }
   }
 
-  async function handleDownloadZip() {
+  async function handleApplyTemplateAndRerender() {
     if (!job || !selectedClip) return;
-    setDownloadingKey("zip");
+    if (
+      templateMode === "auto_preferred" &&
+      (preferredTemplateIds.length < 2 || preferredTemplateIds.length > 4)
+    ) {
+      setToast("Select 2–4 styles for Multi-Pick Auto mode.");
+      return;
+    }
+    setRerenderingTemplate(true);
+    setToast(null);
     try {
-      await downloadExportKitZip(job.id || job.job_id || jobId, selectedClip.clip_id);
+      const jid = job.id || job.job_id || jobId;
+      const usesMonument =
+        selectedTemplateId === "monument_kumar_depth" ||
+        (templateMode === "auto_preferred" &&
+          preferredTemplateIds.includes("monument_kumar_depth"));
+      const overrides = usesMonument ? { variant: selectedVariant } : undefined;
+      await rerenderClipWithTemplate(
+        jid,
+        selectedClip.clip_id,
+        templateMode === "auto" ? "auto" : selectedTemplateId,
+        overrides,
+        {
+          template_mode: templateMode,
+          preferred_template_ids:
+            templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+        }
+      );
+      await loadJob();
+      setToast(
+        templateMode === "single"
+          ? `Re-rendered with "${selectedTemplateId}" template.`
+          : `Auto Director planned and re-rendered "${selectedClip.clip_id}".`
+      );
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Failed to apply template");
+    } finally {
+      setRerenderingTemplate(false);
+    }
+  }
+
+  async function handleDownloadZip(includeNle = false) {
+    if (!job || !selectedClip) return;
+    setDownloadingKey(includeNle ? "nle_zip" : "zip");
+    try {
+      await downloadExportKitZip(
+        job.id || job.job_id || jobId,
+        selectedClip.clip_id,
+        undefined,
+        includeNle
+      );
     } catch (err) {
       setToast(err instanceof Error ? err.message : "ZIP export failed");
     } finally {
       setDownloadingKey(null);
+    }
+  }
+
+  async function handleUnlockAndDownloadNle() {
+    if (!job || !selectedClip) return;
+    const jidLocal = job.id || job.job_id || jobId;
+    if (selectedClip.nle_unlocked) {
+      await handleDownloadZip(true);
+      return;
+    }
+    setUnlockingNle(true);
+    setToast(null);
+    try {
+      const res = await upgradeClipNleKit(jidLocal, selectedClip.clip_id);
+      await loadJob();
+      await refreshBilling();
+      setToast(
+        res.credits_charged > 0
+          ? `Pro NLE Kit unlocked (-${res.credits_charged} credits). Downloading ZIP…`
+          : "Pro NLE Kit ready. Downloading ZIP…"
+      );
+      await downloadExportKitZip(jidLocal, selectedClip.clip_id, undefined, true);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Failed to unlock Pro NLE Kit");
+    } finally {
+      setUnlockingNle(false);
+    }
+  }
+
+  function handleToggleBeatWord(w: WordItem) {
+    const startKey = Math.round(w.start * 10);
+    setHeroBeatsDraft((prev) => {
+      const idx = prev.findIndex((b) => Math.round(b.start_sec * 10) === startKey);
+      if (idx >= 0) {
+        return prev.filter((_, i) => i !== idx);
+      }
+      if (prev.length >= 6) {
+        return prev;
+      }
+      return [
+        ...prev,
+        {
+          text: w.word.replace(/[^a-zA-Z0-9\u0900-\u097F]+/g, "").toUpperCase() || w.word,
+          start_sec: w.start,
+          end_sec: Math.max(w.start + 1.2, w.end + 0.6),
+          emphasis: "punchline",
+          promote_to_front: false,
+        },
+      ];
+    });
+  }
+
+  function handleToggleExistingBeat(idx: number) {
+    setHeroBeatsDraft((prev) =>
+      prev.map((b, i) => (i === idx ? { ...b, promote_to_front: !b.promote_to_front } : b))
+    );
+  }
+
+  async function handleSaveBrandKit(name: string) {
+    try {
+      const created = await createBrandKit(name, brandOverrides);
+      setBrandKits((prev) => [created, ...prev]);
+      setToast(`Saved Brand Kit "${created.name}".`);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Could not save Brand Kit");
+    }
+  }
+
+  async function handleDeleteBrandKit(kitId: string) {
+    try {
+      await deleteBrandKit(kitId);
+      setBrandKits((prev) => prev.filter((k) => k.id !== kitId));
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "Could not delete Brand Kit");
+    }
+  }
+
+  async function handleRerenderDepthAndStyle() {
+    if (!job || !selectedClip) return;
+    setRerenderingDepth(true);
+    setToast(null);
+    try {
+      const jidLocal = job.id || job.job_id || jobId;
+      const mergedOverrides: Record<string, unknown> = {
+        ...(selectedClip.manifest?.captions?.template_overrides || {}),
+        ...brandOverrides,
+      };
+      if (selectedTemplateId === "monument_kumar_depth") {
+        mergedOverrides.variant = selectedVariant;
+      }
+      const updatedManifest = {
+        ...selectedClip.manifest,
+        depth_render_mode: depthRenderMode,
+        hero_y_offset: heroYOffset,
+        hero_scale: heroScale,
+        matte_choke_px: choke,
+        matte_feather_px: feather,
+        depth_hero_beats: heroBeatsDraft,
+        captions: {
+          ...selectedClip.manifest.captions,
+          template_id: selectedTemplateId,
+          template_overrides: mergedOverrides,
+        },
+      };
+      await updateClipManifestAndRerender(jidLocal, selectedClip.clip_id, updatedManifest, true);
+      await loadJob();
+      setToast("Depth & Brand Kit overrides burned into HD MP4.");
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "HD depth re-render failed");
+    } finally {
+      setRerenderingDepth(false);
     }
   }
 
@@ -206,18 +599,6 @@ export default function JobStudioPage() {
       setToast(err instanceof Error ? err.message : "Download failed");
     } finally {
       setDownloadingKey(null);
-    }
-  }
-
-  function togglePlay() {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      void v.play();
-      setIsPlaying(true);
-    } else {
-      v.pause();
-      setIsPlaying(false);
     }
   }
 
@@ -264,6 +645,36 @@ export default function JobStudioPage() {
 
   const activeVideoUrl = mediaUrl(
     selectedClip?.preview_video_url || selectedClip?.video_url
+  );
+  const activeCleanVideoUrl = mediaUrl(selectedClip?.preview_clean_video_url);
+  const activeDepthProxyUrl = mediaUrl(
+    selectedClip?.preview_depth_proxy_url || selectedClip?.depth_proxy_url
+  );
+  const activeSceneLayoutMap =
+    selectedClip?.scene_layout_map ||
+    selectedClip?.manifest?.scene_layout_map ||
+    null;
+  const activeSelectedCueObj = selectedCue
+    ? selectedCue.kind === "fg"
+      ? textLayoutDraft?.foreground_cues.find((c) => c.id === selectedCue.id) || null
+      : textLayoutDraft?.depth_beats.find((b) => b.id === selectedCue.id) || null
+    : null;
+  const activePlan =
+    selectedClip?.template_plan ||
+    selectedClip?.manifest?.captions?.template_plan ||
+    null;
+  const activeDepthTplId =
+    activePlan?.depth_beats?.[0]?.template_id || selectedTemplateId;
+  const activeTemplateSpec =
+    templates.find((t) => t.template_id === activeDepthTplId) ||
+    templates.find((t) => t.template_id === selectedTemplateId) ||
+    null;
+  const isDepthTemplate = Boolean(
+    selectedClip?.depth_applied ||
+      (activePlan?.depth_beats && activePlan.depth_beats.length > 0) ||
+      activeTemplateSpec?.style?.has_depth_hero ||
+      selectedTemplateId === "eclipse_depth" ||
+      selectedTemplateId === "monument_kumar_depth"
   );
   const activeThumbTextUrl = mediaUrl(
     selectedClip?.preview_thumb_text_url ||
@@ -429,9 +840,24 @@ export default function JobStudioPage() {
                   ))}
                 </div>
 
-                <span className="font-mono text-xs tabular-nums text-[#FCFBF8]/75">
-                  {formatDurationMMSS(selectedClip.duration_sec)}
-                </span>
+                <div className="flex items-center gap-2">
+                  {stageView === "video" && textLayoutDraft && !isExpired && (
+                    <button
+                      type="button"
+                      onClick={() => setInteractiveEditMode((v) => !v)}
+                      className={`rounded-full px-3 py-1 font-mono text-[10px] font-semibold transition-colors ${
+                        interactiveEditMode
+                          ? "bg-[#E54826] text-white"
+                          : "bg-white/10 text-[#FCFBF8]/85 hover:bg-white/20"
+                      }`}
+                    >
+                      {interactiveEditMode ? "Exit Text Drag" : "Edit Text & Position"}
+                    </button>
+                  )}
+                  <span className="font-mono text-xs tabular-nums text-[#FCFBF8]/75">
+                    {formatDurationMMSS(selectedClip.duration_sec)}
+                  </span>
+                </div>
               </div>
 
               {/* Centered 9:16 Preview Frame */}
@@ -447,50 +873,32 @@ export default function JobStudioPage() {
                     </p>
                   </div>
                 ) : stageView === "video" ? (
-                  <>
-                    <video
-                      ref={videoRef}
-                      key={activeVideoUrl}
-                      src={activeVideoUrl}
-                      playsInline
-                      loop
-                      muted={isMuted}
-                      onPlay={() => setIsPlaying(true)}
-                      onPause={() => setIsPlaying(false)}
-                      onClick={togglePlay}
-                      className="h-full w-full cursor-pointer object-cover"
-                    />
-                    {/* Floating Glass Transport HUD */}
-                    <div className="glass-stage-hud absolute bottom-3 left-3 right-3 flex items-center justify-between rounded-full px-3 py-1.5 text-[#FCFBF8]">
-                      <button
-                        type="button"
-                        onClick={togglePlay}
-                        className="flex items-center gap-1.5 text-xs font-semibold"
-                      >
-                        {isPlaying ? (
-                          <Pause className="h-3.5 w-3.5" />
-                        ) : (
-                          <Play className="h-3.5 w-3.5 fill-current" />
-                        )}
-                        <span>{isPlaying ? "Pause" : "Play"}</span>
-                      </button>
-
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setIsMuted((m) => !m)}
-                          className="rounded-full p-1 hover:bg-white/10"
-                          aria-label={isMuted ? "Unmute" : "Mute"}
-                        >
-                          {isMuted ? (
-                            <VolumeX className="h-3.5 w-3.5" />
-                          ) : (
-                            <Volume2 className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  </>
+                  <DepthPreviewPlayer
+                    depthProxyUrl={activeDepthProxyUrl}
+                    cleanVideoUrl={activeCleanVideoUrl}
+                    fallbackVideoUrl={activeVideoUrl}
+                    isDepthTemplate={isDepthTemplate}
+                    template={activeTemplateSpec}
+                    templates={templates}
+                    variant={selectedVariant}
+                    beats={heroBeatsDraft}
+                    heroYOffset={heroYOffset}
+                    heroScale={heroScale}
+                    choke={choke}
+                    feather={feather}
+                    depthRenderMode={depthRenderMode}
+                    showSafeZones={showSafeZones}
+                    interactiveEditMode={interactiveEditMode}
+                    textLayout={textLayoutDraft}
+                    sceneLayoutMap={activeSceneLayoutMap}
+                    selectedItemId={selectedCue?.id || null}
+                    onSelectItem={(id, kind) => setSelectedCue({ id, kind })}
+                    onUpdateCuePosition={handleUpdateCuePosition}
+                    brandOverrides={brandOverrides}
+                    isMuted={isMuted}
+                    onToggleMute={() => setIsMuted((m) => !m)}
+                    fallbackVideoRef={videoRef}
+                  />
                 ) : stageView === "thumb_text" ? (
                   activeThumbTextUrl ? (
                     <img
@@ -515,6 +923,115 @@ export default function JobStudioPage() {
                   </div>
                 )}
               </div>
+
+              {/* Decoupled Live Interactive Drag Controls + Bake HD Video */}
+              {!isExpired && interactiveEditMode && textLayoutDraft && (
+                <div className="w-full max-w-[330px] rounded-2xl bg-[#23211E] border border-white/10 p-3.5 space-y-3 text-[#FCFBF8]">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="font-mono font-semibold text-[#FEF08A]">
+                      {selectedCue
+                        ? `${selectedCue.kind === "depth" ? "Depth Beat" : "Caption"} (${selectedCue.id})`
+                        : "Tap text on video to edit"}
+                    </span>
+                    <span className="font-mono text-[10px] text-[#FCFBF8]/65">
+                      {savingTextLayout
+                        ? "Saving…"
+                        : textLayoutDirty
+                          ? "Layout ready to bake"
+                          : "Saved"}
+                    </span>
+                  </div>
+
+                  {activeSelectedCueObj && (
+                    <div className="space-y-2.5 text-xs">
+                      <input
+                        type="text"
+                        value={activeSelectedCueObj.lines.join(" | ")}
+                        onChange={(e) =>
+                          handleUpdateSelectedCueProps({
+                            lines: e.target.value
+                              .split("|")
+                              .map((s) => s.trim())
+                              .filter(Boolean),
+                          })
+                        }
+                        placeholder="Line 1 | Line 2"
+                        className="w-full rounded-xl bg-[#171614] border border-white/15 px-3 py-1.5 text-xs text-[#FCFBF8] outline-none focus:border-[#E54826]"
+                      />
+                      <div className="grid grid-cols-2 gap-2 text-[11px]">
+                        <label className="space-y-1">
+                          <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
+                            <span>Scale</span>
+                            <span>{(activeSelectedCueObj.scale || 1).toFixed(2)}x</span>
+                          </span>
+                          <input
+                            type="range"
+                            min={0.6}
+                            max={1.8}
+                            step={0.05}
+                            value={activeSelectedCueObj.scale || 1}
+                            onChange={(e) =>
+                              handleUpdateSelectedCueProps({
+                                scale: parseFloat(e.target.value),
+                              })
+                            }
+                            className="w-full accent-[#E54826]"
+                          />
+                        </label>
+                        <label className="space-y-1">
+                          <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
+                            <span>Rotate</span>
+                            <span>{Math.round(activeSelectedCueObj.rotation_deg || 0)}°</span>
+                          </span>
+                          <input
+                            type="range"
+                            min={-25}
+                            max={25}
+                            step={1}
+                            value={activeSelectedCueObj.rotation_deg || 0}
+                            onChange={(e) =>
+                              handleUpdateSelectedCueProps({
+                                rotation_deg: parseFloat(e.target.value),
+                              })
+                            }
+                            className="w-full accent-[#E54826]"
+                          />
+                        </label>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateSelectedCueProps({ x_px: 540 })}
+                          className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
+                        >
+                          Snap Center
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleUpdateSelectedCueProps({ resetToAi: true })}
+                          className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
+                        >
+                          Reset to AI
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={bakingHd}
+                    onClick={() => void handleBakeHd()}
+                    className="w-full rounded-xl bg-[#E54826] px-4 py-2 text-xs font-bold text-white shadow hover:bg-[#d13f1f] disabled:opacity-60 flex items-center justify-center gap-2"
+                  >
+                    {bakingHd ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {bakingHd ? "Baking HD Video…" : "Bake HD Video"}
+                  </button>
+                </div>
+              )}
 
               {/* Crop & Caption Deep Editor Link */}
               {!isExpired && (
@@ -603,6 +1120,106 @@ export default function JobStudioPage() {
                   </button>
                 </div>
               </div>
+
+              {/* Template Switcher & Fast Re-Render */}
+              <div className="clay-well p-4 space-y-3">
+                {activePlan && (
+                  <div className="rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-3.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#E54826]">
+                        Director Plan • {activePlan.mode === "auto_preferred" ? "Multi-Pick Auto" : "Auto Director"}
+                      </span>
+                      <span className="font-mono text-[10px] text-[#5E5A53]">
+                        {activePlan.detected_category} · {activePlan.detected_tone}
+                      </span>
+                    </div>
+                    {activePlan.reasoning_summary && (
+                      <p className="text-xs leading-relaxed text-[#181715]">
+                        {activePlan.reasoning_summary}
+                      </p>
+                    )}
+                    <div className="flex flex-wrap gap-1.5">
+                      {activePlan.foreground_segments.map((seg, i) => (
+                        <span
+                          key={`${seg.template_id}-${i}`}
+                          title={seg.reason || ""}
+                          className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#181715]"
+                        >
+                          {seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s · {seg.role}: {seg.template_id}
+                        </span>
+                      ))}
+                      {activePlan.depth_beats.map((b, i) => (
+                        <span
+                          key={`db-${i}`}
+                          className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]"
+                        >
+                          Depth {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s: “{b.text}”
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <TemplatePickerGrid
+                  compact
+                  selectedTemplateId={selectedTemplateId}
+                  onSelectTemplate={setSelectedTemplateId}
+                  templateMode={templateMode}
+                  onChangeTemplateMode={setTemplateMode}
+                  preferredTemplateIds={preferredTemplateIds}
+                  onChangePreferredTemplateIds={setPreferredTemplateIds}
+                  planTier={planTier}
+                  selectedVariant={selectedVariant}
+                  onSelectVariant={setSelectedVariant}
+                />
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    disabled={rerenderingTemplate || isExpired}
+                    onClick={() => void handleApplyTemplateAndRerender()}
+                    className="clay-button clay-button-paper px-4 py-2 text-xs"
+                  >
+                    {rerenderingTemplate ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5 text-[#E54826]" />
+                    )}
+                    {templateMode === "single"
+                      ? "Apply Style & Re-Render"
+                      : "Run Auto Director & Re-Render"}
+                  </button>
+                </div>
+              </div>
+
+              {/* Collapsible Warm Studio Craft "Adjust Depth & Style" 5-Slider Drawer */}
+              <DepthStyleDrawer
+                planTier={planTier}
+                isDepthTemplate={isDepthTemplate}
+                isExpired={isExpired}
+                depthRenderMode={depthRenderMode}
+                onChangeDepthRenderMode={setDepthRenderMode}
+                heroYOffset={heroYOffset}
+                onChangeHeroYOffset={setHeroYOffset}
+                heroScale={heroScale}
+                onChangeHeroScale={setHeroScale}
+                feather={feather}
+                onChangeFeather={setFeather}
+                choke={choke}
+                onChangeChoke={setChoke}
+                showSafeZones={showSafeZones}
+                onToggleSafeZones={() => setShowSafeZones((s) => !s)}
+                brandOverrides={brandOverrides}
+                onChangeBrandOverrides={setBrandOverrides}
+                brandKits={brandKits}
+                onSaveBrandKit={handleSaveBrandKit}
+                onDeleteBrandKit={handleDeleteBrandKit}
+                beats={heroBeatsDraft}
+                words={selectedClip.manifest?.captions?.words || []}
+                onToggleBeatWord={handleToggleBeatWord}
+                onToggleExistingBeat={handleToggleExistingBeat}
+                onRerenderHd={handleRerenderDepthAndStyle}
+                rerendering={rerenderingDepth}
+              />
 
               {/* Platform Copy Tabs + Credit Line Toggle */}
               <div className="clay-well p-4 space-y-3.5">
@@ -747,7 +1364,7 @@ export default function JobStudioPage() {
                 <button
                   type="button"
                   disabled={isExpired || downloadingKey !== null}
-                  onClick={() => void handleDownloadZip()}
+                  onClick={() => void handleDownloadZip(false)}
                   className="clay-button clay-button-rec px-5 py-3 text-sm"
                 >
                   {downloadingKey === "zip" ? (
@@ -757,6 +1374,24 @@ export default function JobStudioPage() {
                   )}
                   Download Full Kit (.zip)
                 </button>
+
+                {planTier !== "free" && (
+                  <button
+                    type="button"
+                    disabled={isExpired || downloadingKey !== null || unlockingNle}
+                    onClick={() => void handleUnlockAndDownloadNle()}
+                    className="clay-button clay-button-paper px-4 py-3 text-xs border-[#E54826]/30"
+                  >
+                    {unlockingNle || downloadingKey === "nle_zip" ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E54826]" />
+                    ) : (
+                      <Layers className="h-3.5 w-3.5 text-[#E54826]" />
+                    )}
+                    {selectedClip.nle_unlocked
+                      ? "Pro NLE Kit (.zip)"
+                      : "Unlock Pro NLE Kit (+5 cr)"}
+                  </button>
+                )}
 
                 <button
                   type="button"

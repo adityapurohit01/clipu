@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -131,6 +131,7 @@ class MediaMetadata:
     source_category: str = ""
     scraped_description_hashtags: list[str] = field(default_factory=list)
     scraped_video_tags: list[str] = field(default_factory=list)
+    source_slice_offset_sec: float = 0.0
 
 
 class IngestionError(RuntimeError):
@@ -357,7 +358,8 @@ class YtDlpMediaAdapter(MediaSourceAdapter):
                 "outtmpl": out_template,
                 "format": (
                     "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
-                    "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                    "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+                    "best[ext=mp4][height<=1080]/best[height<=1080]/best"
                 ),
                 "merge_output_format": "mp4",
                 "noplaylist": True,
@@ -627,6 +629,8 @@ def ingest_media(
         trimmed_path = source_dir / "peaks_trimmed.mp4"
         video_path = pre_slice_peak_windows(video_path, windows, trimmed_path)
         meta = probe_media(video_path, heatmap_peaks=[], source_metadata=raw_src_meta)
+        if windows:
+            meta = replace(meta, source_slice_offset_sec=float(windows[0][0]))
 
     audio_mp3 = extract_mono_audio(
         video_path=video_path,

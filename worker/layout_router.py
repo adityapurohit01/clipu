@@ -30,7 +30,43 @@ class ShotLayoutDecision:
     two_speakers_simultaneous_ratio: float = 0.0
     box_2d: list[int] | None = None  # Median [x_min, y_min, x_max, y_max] on 0-1000 scale
     reason: str = ""
+    has_headroom_portrait: bool = True
     sampled_frame_boxes: list[list[int]] = field(default_factory=list)
+
+
+def assess_clip_headroom_portrait(
+    layout_decisions: dict[str, ShotLayoutDecision],
+    tracks_by_shot: dict[str, Any] | None = None,
+    src_h: int = 1080,
+) -> bool:
+    """Return True only when single-speaker portrait framing leaves headroom for behind-person depth hero text."""
+    if not layout_decisions:
+        return False
+    # Depth hero behind speaker is built for portrait TRACK shots (not SPLIT/SCREENCAST/GAMING/WIDE_BLUR)
+    track_shots = [d for d in layout_decisions.values() if d.layout == "TRACK"]
+    if not track_shots:
+        return False
+    if any(not d.has_headroom_portrait for d in track_shots):
+        return False
+
+    # Verify tracked face geometry doesn't leave <16% top headroom or show tight non-portrait crop
+    if tracks_by_shot and src_h > 0:
+        for sid, tracks in tracks_by_shot.items():
+            dec = layout_decisions.get(sid)
+            if not dec or dec.layout != "TRACK" or not tracks:
+                continue
+            primary = tracks[0] if isinstance(tracks, list) else None
+            boxes = getattr(primary, "boxes", None)
+            if boxes:
+                ys = [b[1] for b in boxes if len(b) == 4]
+                heights = [b[3] - b[1] for b in boxes if len(b) == 4]
+                if ys and heights:
+                    med_y1 = median(ys)
+                    med_fh = median(heights)
+                    # Tight extreme close-up (>62% frame height) or head touching top edge (<8% headroom)
+                    if med_fh > src_h * 0.62 or med_y1 < src_h * 0.06:
+                        return False
+    return True
 
 
 def sample_shot_keyframes(
@@ -174,6 +210,7 @@ def _face_count_heuristic_decisions(
             shot_id=shot.shot_id,
             layout=layout,
             two_speakers_simultaneous_ratio=round(ratio, 2),
+            has_headroom_portrait=(layout == "TRACK"),
             reason="face_count_heuristic",
         )
     cap.release()
@@ -211,7 +248,7 @@ async def route_shot_layouts(
         "Keep 'reason' under 8 words.\n"
         "Respond strictly as JSON:\n"
         '{"shots": [{"shot_id": "s1", "layout": "TRACK", "two_speakers_simultaneous_ratio": 0.0, '
-        '"frame_boxes": [[x_min, y_min, x_max, y_max]], "reason": "..."}]}'
+        '"has_headroom_portrait": true, "frame_boxes": [[x_min, y_min, x_max, y_max]], "reason": "..."}]}'
     )
 
     content_parts: list[dict[str, Any]] = [{"type": "text", "text": prompt_text}]
@@ -292,12 +329,17 @@ async def route_shot_layouts(
             raw_boxes = [item["box_2d"]]
         med_box = _median_box_2d(raw_boxes)
 
+        has_headroom = bool(item.get("has_headroom_portrait", layout == "TRACK"))
+        if layout != "TRACK":
+            has_headroom = False
+
         decisions[sid] = ShotLayoutDecision(
             shot_id=sid,
             layout=layout,  # type: ignore[arg-type]
             two_speakers_simultaneous_ratio=ratio,
             box_2d=med_box,
             reason=str(item.get("reason", "")),
+            has_headroom_portrait=has_headroom,
             sampled_frame_boxes=[vb for b in raw_boxes if (vb := validate_qwen_box_2d(b)) is not None],
         )
 

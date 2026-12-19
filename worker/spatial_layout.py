@@ -1,0 +1,511 @@
+"""Spatial Person Mapping (1-Person & 2-Frame Split) + AI Smart Text Coordinate Placement."""
+
+from __future__ import annotations
+
+from statistics import median
+from typing import Any, Sequence
+
+from worker.captions import (
+    contains_devanagari,
+    group_words_into_lines,
+    normalize_nfc,
+)
+from worker.manifest import (
+    CaptionWord,
+    ClipManifest,
+    DepthHeroBeat,
+    SceneLayoutMap,
+    SceneLayoutSegment,
+    ScenePersonZone,
+    ShotSpec,
+    TextLayoutConfig,
+    TextLayoutDepthBeat,
+    TextLayoutForegroundCue,
+    TextLayoutWord,
+)
+from worker.templates.registry import resolve_template_for_clip
+
+
+def _project_box_to_canvas(
+    src_box: Sequence[float],
+    crop_box: Sequence[int],
+    dst_x: int,
+    dst_y: int,
+    dst_w: int,
+    dst_h: int,
+) -> list[int]:
+    """Map a source [x1, y1, x2, y2] box through a pane crop_box into canvas [x1, y1, x2, y2]."""
+    cx1, cy1, cx2, cy2 = [float(v) for v in crop_box]
+    cw = max(1.0, cx2 - cx1)
+    ch = max(1.0, cy2 - cy1)
+    sx1, sy1, sx2, sy2 = [float(v) for v in src_box]
+
+    ox1 = dst_x + ((sx1 - cx1) / cw) * dst_w
+    oy1 = dst_y + ((sy1 - cy1) / ch) * dst_h
+    ox2 = dst_x + ((sx2 - cx1) / cw) * dst_w
+    oy2 = dst_y + ((sy2 - cy1) / ch) * dst_h
+
+    x1 = max(dst_x, min(dst_x + dst_w - 8, int(round(ox1))))
+    y1 = max(dst_y, min(dst_y + dst_h - 8, int(round(oy1))))
+    x2 = max(x1 + 8, min(dst_x + dst_w, int(round(ox2))))
+    y2 = max(y1 + 8, min(dst_y + dst_h, int(round(oy2))))
+    return [x1, y1, x2, y2]
+
+
+def _estimate_torso_box(
+    face_box: Sequence[int],
+    bounds: tuple[int, int, int, int],
+) -> list[int]:
+    bx1, by1, bx2, by2 = bounds
+    fx1, fy1, fx2, fy2 = face_box
+    fw = max(20, fx2 - fx1)
+    fh = max(20, fy2 - fy1)
+    fcx = (fx1 + fx2) / 2.0
+    tx1 = max(bx1, int(round(fcx - fw * 1.45)))
+    tx2 = min(bx2, int(round(fcx + fw * 1.45)))
+    ty1 = max(by1, fy2 + 4)
+    ty2 = min(by2, fy2 + int(round(fh * 2.8)))
+    if ty2 <= ty1:
+        ty2 = min(by2, ty1 + 24)
+    return [tx1, ty1, max(tx1 + 16, tx2), ty2]
+
+
+def _median_track_box(track: Any) -> tuple[float, float, float, float] | None:
+    boxes_map = getattr(track, "boxes_by_frame", None)
+    if isinstance(boxes_map, dict) and boxes_map:
+        vals = list(boxes_map.values())
+    else:
+        vals = list(getattr(track, "boxes", None) or [])
+    valid = [b for b in vals if len(b) == 4]
+    if not valid:
+        return None
+    return (
+        float(median(b[0] for b in valid)),
+        float(median(b[1] for b in valid)),
+        float(median(b[2] for b in valid)),
+        float(median(b[3] for b in valid)),
+    )
+
+
+def build_scene_layout_map(
+    *,
+    shots: Sequence[ShotSpec],
+    tracks_by_shot: dict[str, list[Any]] | None = None,
+    src_w: int = 1920,
+    src_h: int = 1080,
+    out_w: int = 1080,
+    out_h: int = 1920,
+) -> SceneLayoutMap:
+    """Build per-shot person spatial zones in canonical 1080x1920 coordinates."""
+    segments: list[SceneLayoutSegment] = []
+    half_h = out_h // 2
+
+    for shot in shots:
+        tracks = list((tracks_by_shot or {}).get(shot.shot_id) or [])
+        med_boxes = []
+        for idx, tr in enumerate(tracks):
+            mb = _median_track_box(tr)
+            if mb is not None:
+                med_boxes.append((idx, getattr(tr, "track_id", idx), mb))
+
+        zones: list[ScenePersonZone] = []
+        clear_seam_band: list[int] | None = None
+
+        if shot.layout == "SPLIT":
+            top_pane = shot.panes.get("top")
+            bot_pane = shot.panes.get("bottom")
+            top_crop = top_pane.crop_box if top_pane else [0, 0, src_w // 2, src_h]
+            bot_crop = bot_pane.crop_box if bot_pane else [src_w // 2, 0, src_w, src_h]
+
+            # Match tracks to left (top pane) vs right (bottom pane) by horizontal center
+            sorted_x = sorted(med_boxes, key=lambda it: (it[2][0] + it[2][2]) / 2.0)
+            if len(sorted_x) >= 2:
+                _, tid_l, box_l = sorted_x[0]
+                _, tid_r, box_r = sorted_x[-1]
+                f_top = _project_box_to_canvas(box_l, top_crop, 0, 0, out_w, half_h)
+                f_bot = _project_box_to_canvas(box_r, bot_crop, 0, half_h, out_w, half_h)
+                zones.append(
+                    ScenePersonZone(
+                        slot="top",
+                        face_box=f_top,
+                        torso_box=_estimate_torso_box(f_top, (0, 0, out_w, half_h)),
+                        track_id=int(tid_l) if tid_l is not None else None,
+                    )
+                )
+                zones.append(
+                    ScenePersonZone(
+                        slot="bottom",
+                        face_box=f_bot,
+                        torso_box=_estimate_torso_box(f_bot, (0, half_h, out_w, out_h)),
+                        track_id=int(tid_r) if tid_r is not None else None,
+                    )
+                )
+            else:
+                # Geometric defaults inside 50/50 split frames
+                f_top = [360, 260, 720, 620]
+                f_bot = [360, 1240, 720, 1600]
+                zones.append(ScenePersonZone(slot="top", face_box=f_top, torso_box=[220, 624, 860, 955]))
+                zones.append(ScenePersonZone(slot="bottom", face_box=f_bot, torso_box=[220, 1604, 860, 1915]))
+
+            top_face_bottom = zones[0].face_box[3]
+            bot_face_top = zones[1].face_box[1]
+            seam_lo = max(half_h - 110, min(half_h - 20, top_face_bottom + 24))
+            seam_hi = min(half_h + 110, max(half_h + 20, bot_face_top - 24))
+            if seam_hi <= seam_lo:
+                seam_lo, seam_hi = half_h - 60, half_h + 60
+            clear_seam_band = [int(seam_lo), int(seam_hi)]
+
+        elif shot.layout in ("SCREENCAST", "GAMING"):
+            bot_pane = shot.panes.get("bottom")
+            top_pane = shot.panes.get("top")
+            active_pane = top_pane if shot.layout == "GAMING" else bot_pane
+            dst_y = 0 if shot.layout == "GAMING" else half_h
+            crop_b = active_pane.crop_box if active_pane else [0, 0, src_w, src_h]
+            if med_boxes:
+                _, tid, mbox = med_boxes[0]
+                f_box = _project_box_to_canvas(mbox, crop_b, 0, dst_y, out_w, half_h)
+                zones.append(
+                    ScenePersonZone(
+                        slot="top" if shot.layout == "GAMING" else "bottom",
+                        face_box=f_box,
+                        torso_box=_estimate_torso_box(f_box, (0, dst_y, out_w, dst_y + half_h)),
+                        track_id=int(tid) if tid is not None else None,
+                    )
+                )
+            clear_seam_band = [half_h - 70, half_h + 70]
+
+        else:
+            # TRACK or WIDE_BLUR
+            main_pane = shot.panes.get("main")
+            crop_b = main_pane.crop_box if main_pane else [0, 0, src_w, src_h]
+            if len(med_boxes) >= 2 and shot.layout == "WIDE_BLUR":
+                sorted_x = sorted(med_boxes, key=lambda it: (it[2][0] + it[2][2]) / 2.0)
+                for slot_lbl, (_, tid, mbox) in zip(("left", "right"), (sorted_x[0], sorted_x[-1])):
+                    f_box = _project_box_to_canvas(mbox, crop_b, 0, 0, out_w, out_h)
+                    zones.append(
+                        ScenePersonZone(
+                            slot=slot_lbl,  # type: ignore[arg-type]
+                            face_box=f_box,
+                            torso_box=_estimate_torso_box(f_box, (0, 0, out_w, out_h)),
+                            track_id=int(tid) if tid is not None else None,
+                        )
+                    )
+            elif med_boxes:
+                _, tid, mbox = med_boxes[0]
+                f_box = _project_box_to_canvas(mbox, crop_b, 0, 0, out_w, out_h)
+                zones.append(
+                    ScenePersonZone(
+                        slot="primary",
+                        face_box=f_box,
+                        torso_box=_estimate_torso_box(f_box, (0, 0, out_w, out_h)),
+                        track_id=int(tid) if tid is not None else None,
+                    )
+                )
+
+        segments.append(
+            SceneLayoutSegment(
+                shot_id=shot.shot_id,
+                start_sec=shot.start,
+                end_sec=shot.end,
+                layout=shot.layout,
+                person_count=len(zones),
+                zones=zones,
+                clear_seam_band=clear_seam_band,
+            )
+        )
+
+    return SceneLayoutMap(schema_version="1.0", canvas={"width": out_w, "height": out_h}, segments=segments)
+
+
+def _find_scene_segment(scene_map: SceneLayoutMap | None, t: float) -> SceneLayoutSegment | None:
+    if scene_map is None or not scene_map.segments:
+        return None
+    for seg in scene_map.segments:
+        if seg.start_sec <= t <= seg.end_sec:
+            return seg
+    return min(scene_map.segments, key=lambda s: abs(((s.start_sec + s.end_sec) / 2.0) - t))
+
+
+def _choose_smart_fg_coords(
+    *,
+    seg: SceneLayoutSegment | None,
+    shot: ShotSpec | None,
+    default_y: int = 1145,
+    split_y: int = 960,
+) -> tuple[int, int]:
+    """Choose non-overlapping (x_px, y_px) inside 2026 safe box [x:120..888, y:288..1248]."""
+    center_x = 504  # centered horizontally inside TikTok/Reels safe box (120..888)
+
+    if seg is not None:
+        if seg.layout == "SPLIT":
+            if seg.clear_seam_band and len(seg.clear_seam_band) == 2:
+                seam_mid = int(round((seg.clear_seam_band[0] + seg.clear_seam_band[1]) / 2.0))
+                return center_x, max(860, min(1060, seam_mid))
+            return center_x, split_y
+
+        if seg.layout in ("SCREENCAST", "GAMING"):
+            y_cand = max(288, min(1248, default_y))
+            for z in seg.zones:
+                fy1, fy2 = z.face_box[1], z.face_box[3]
+                if fy1 - 65 <= y_cand <= fy2 + 65:
+                    return center_x, 960
+            return center_x, y_cand
+
+        # Single or dual horizontal faces
+        faces = [z.face_box for z in seg.zones]
+        y_cand = max(288, min(1248, default_y))
+        if not faces:
+            return center_x, y_cand
+
+        # Check whether candidate band collides with any face (+55px vertical padding)
+        collides = any((fb[1] - 55) <= y_cand <= (fb[3] + 55) for fb in faces)
+        if not collides:
+            return center_x, y_cand
+
+        # Try placing cleanly below the lowest face inside safe zone [288..1248]
+        lowest_face_y2 = max(fb[3] for fb in faces)
+        below_y = lowest_face_y2 + 95
+        if below_y <= 1248:
+            return center_x, max(288, below_y)
+
+        # Otherwise place cleanly above highest face inside safe zone [310..1248]
+        highest_face_y1 = min(fb[1] for fb in faces)
+        above_y = highest_face_y1 - 95
+        if above_y >= 310:
+            return center_x, min(1248, above_y)
+
+        # Last resort: shift slightly away from single off-center face if possible
+        if len(faces) == 1:
+            fcx = (faces[0][0] + faces[0][2]) / 2.0
+            if fcx < 420:
+                return 640, y_cand
+            if fcx > 640:
+                return 380, y_cand
+        return center_x, 1210
+
+    if shot is not None:
+        if shot.layout == "SPLIT":
+            return center_x, split_y
+        return center_x, max(288, min(1248, shot.caption_y if shot.caption_y != 1150 else default_y))
+
+    return center_x, max(288, min(1248, default_y))
+
+
+def _choose_smart_depth_coords(
+    *,
+    seg: SceneLayoutSegment | None,
+    fallback_y: int = 510,
+) -> tuple[int, int]:
+    """Place behind-speaker depth hero headline inside y=320..780 aligned behind head/shoulders."""
+    cx = 540
+    if seg and seg.zones:
+        z = seg.zones[0]
+        fy1, fy2 = z.face_box[1], z.face_box[3]
+        fh = max(60, fy2 - fy1)
+        # Position text center slightly overlapping head top/crown -> 3D depth occlusion without hiding eyes
+        target_y = int(round(fy1 + fh * 0.25))
+        return cx, max(320, min(780, target_y))
+    return cx, max(320, min(780, fallback_y))
+
+
+def _split_words_into_lines(
+    words: Sequence[CaptionWord],
+    max_words_per_line: int,
+    max_lines_per_cue: int = 2,
+) -> list[list[CaptionWord]]:
+    """Split words into visual lines (max 2 lines per cue so interactive boxes stay compact)."""
+    raw_lines = group_words_into_lines(list(words), max_words_per_line=max(1, max_words_per_line))
+    return raw_lines
+
+
+def compute_smart_text_layout(
+    *,
+    manifest: ClipManifest,
+    scene_layout_map: SceneLayoutMap | None = None,
+) -> TextLayoutConfig:
+    """Generate canonical 1080x1920 TextLayoutConfig with AI face-avoiding placement."""
+    s_map = scene_layout_map or manifest.scene_layout_map
+    words = list(manifest.captions.words or [])
+    plan = getattr(manifest.captions, "template_plan", None)
+    overrides = dict(manifest.captions.template_overrides or {})
+    fg_segments = list(plan.foreground_segments) if (plan is not None and plan.foreground_segments) else []
+
+    cues: list[TextLayoutForegroundCue] = []
+    cue_counter = 1
+
+    if words:
+        if len(fg_segments) > 1:
+            buckets: list[tuple[int, str, str | None, list[CaptionWord]]] = [
+                (idx, seg.template_id, seg.variant, []) for idx, seg in enumerate(fg_segments)
+            ]
+            for w in words:
+                w_mid = (w.start + w.end) / 2.0
+                matched = len(buckets) - 1
+                for idx, seg in enumerate(fg_segments):
+                    if seg.start_sec <= w_mid <= seg.end_sec or w_mid < seg.start_sec:
+                        matched = idx
+                        break
+                buckets[matched][3].append(w)
+        else:
+            tid = (
+                fg_segments[0].template_id
+                if len(fg_segments) == 1
+                else (manifest.captions.template_id or manifest.captions.preset)
+            )
+            if tid == "auto":
+                tid = plan.body_template_id if plan else "hormozi_punch"
+            var = fg_segments[0].variant if len(fg_segments) == 1 else overrides.get("variant")
+            buckets = [(0, tid, str(var) if var else None, words)]
+
+        for seg_idx, tpl_id, variant, seg_words in buckets:
+            if not seg_words:
+                continue
+            seg_ov = dict(overrides)
+            if variant:
+                seg_ov["variant"] = variant
+            tpl = resolve_template_for_clip(tpl_id, manifest.captions.preset, seg_ov)
+            raw_lines = _split_words_into_lines(seg_words, max_words_per_line=tpl.max_words_per_line)
+
+            # Group 1 or 2 visual lines per interactive cue
+            step = max(1, min(2, int(tpl.max_lines or 2)))
+            idx = 0
+            while idx < len(raw_lines):
+                chunk_lines = raw_lines[idx : idx + step]
+                idx += step
+                flat_words = [w for ln in chunk_lines for w in ln]
+                if not flat_words:
+                    continue
+                c_start = round(max(0.0, flat_words[0].start), 3)
+                c_end = round(max(c_start + 0.15, flat_words[-1].end), 3)
+                t_mid = (c_start + c_end) / 2.0
+                scene_seg = _find_scene_segment(s_map, t_mid)
+                shot_match = next(
+                    (sh for sh in manifest.shots if sh.start <= t_mid <= sh.end),
+                    manifest.shots[0] if manifest.shots else None,
+                )
+                ai_x, ai_y = _choose_smart_fg_coords(
+                    seg=scene_seg,
+                    shot=shot_match,
+                    default_y=tpl.style.default_y,
+                    split_y=tpl.style.split_y,
+                )
+
+                line_strings: list[str] = []
+                for ln in chunk_lines:
+                    txt = " ".join(normalize_nfc(w.word) for w in ln).strip()
+                    if txt:
+                        line_strings.append(txt)
+
+                cues.append(
+                    TextLayoutForegroundCue(
+                        id=f"fg_{cue_counter:03d}",
+                        segment_index=seg_idx,
+                        template_id=tpl.template_id,
+                        variant=variant,
+                        start_sec=c_start,
+                        end_sec=c_end,
+                        lines=line_strings,
+                        words=[
+                            TextLayoutWord(
+                                text=normalize_nfc(w.word),
+                                start_sec=round(max(0.0, w.start), 3),
+                                end_sec=round(max(w.start + 0.02, w.end), 3),
+                                emphasis=bool(w.emphasis),
+                            )
+                            for w in flat_words
+                        ],
+                        x_px=ai_x,
+                        y_px=ai_y,
+                        ai_x_px=ai_x,
+                        ai_y_px=ai_y,
+                        scale=1.0,
+                        rotation_deg=0.0,
+                        anchor="center",
+                        layer="front",
+                        is_user_overridden=False,
+                    )
+                )
+                cue_counter += 1
+
+    # Map depth beats
+    src_beats: list[DepthHeroBeat] = list(manifest.depth_hero_beats or [])
+    if not src_beats and plan is not None and plan.depth_beats:
+        src_beats = [
+            DepthHeroBeat(
+                text=b.text,
+                start_sec=b.start_sec,
+                end_sec=b.end_sec,
+                emphasis=b.emphasis,
+                template_id=b.template_id,
+                variant=b.variant,
+            )
+            for b in plan.depth_beats
+        ]
+
+    depth_cues: list[TextLayoutDepthBeat] = []
+    default_depth_tpl = manifest.captions.template_id or "eclipse_depth"
+    if default_depth_tpl not in ("eclipse_depth", "monument_kumar_depth"):
+        default_depth_tpl = "eclipse_depth"
+
+    for idx, beat in enumerate(src_beats, start=1):
+        t_mid = (beat.start_sec + beat.end_sec) / 2.0
+        scene_seg = _find_scene_segment(s_map, t_mid)
+        fallback_y = int(beat.y_pos) if beat.y_pos is not None else 510
+        ai_x, ai_y = _choose_smart_depth_coords(seg=scene_seg, fallback_y=fallback_y)
+        if beat.y_pos is not None:
+            ai_y = max(240, min(900, int(beat.y_pos)))
+        hero_line = normalize_nfc((beat.text or "").strip())
+        if not hero_line:
+            continue
+        b_tpl = beat.template_id or default_depth_tpl
+        b_var = beat.variant or (str(overrides.get("variant")) if b_tpl == "monument_kumar_depth" and overrides.get("variant") else None)
+        depth_cues.append(
+            TextLayoutDepthBeat(
+                id=f"db_{idx:03d}",
+                template_id=b_tpl,
+                variant=b_var,
+                start_sec=round(max(0.0, beat.start_sec), 3),
+                end_sec=round(max(beat.start_sec + 0.15, beat.end_sec), 3),
+                emphasis=beat.emphasis,
+                lines=[hero_line],
+                x_px=ai_x,
+                y_px=ai_y,
+                ai_x_px=ai_x,
+                ai_y_px=ai_y,
+                scale=float(getattr(manifest, "hero_scale", 1.0) or 1.0),
+                rotation_deg=0.0,
+                anchor="center",
+                layer="front" if beat.promote_to_front else "behind",
+                promote_to_front=bool(beat.promote_to_front),
+                is_user_overridden=False,
+            )
+        )
+
+    return TextLayoutConfig(
+        schema_version="1.0",
+        canvas={"width": 1080, "height": 1920},
+        foreground_cues=cues,
+        depth_beats=depth_cues,
+    )
+
+
+def sync_manifest_from_text_layout(manifest: ClipManifest) -> None:
+    """Propagate interactive text_layout depth beat coordinates/text back to manifest.depth_hero_beats."""
+    tl = manifest.text_layout
+    if tl is None:
+        return
+    if tl.depth_beats:
+        manifest.depth_hero_beats = [
+            DepthHeroBeat(
+                text=" ".join(ln.strip() for ln in b.lines if ln.strip()).strip(),
+                start_sec=b.start_sec,
+                end_sec=b.end_sec,
+                emphasis=b.emphasis,
+                template_id=b.template_id,
+                variant=b.variant,
+                y_pos=b.y_px,
+                promote_to_front=(b.promote_to_front or b.layer == "front"),
+            )
+            for b in tl.depth_beats
+            if any(ln.strip() for ln in b.lines)
+        ]

@@ -1,0 +1,72 @@
+{
+  "schema_version": "2.0",
+  "template_id": "shamani_serif",
+  "name": "Shamani Serif",
+  "tagline": "Editorial serif mixed with oversized red emphasis hit + top teaser bar.",
+  "tier": "free",
+  "category": "hindi_hinglish",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "none",
+  "max_words_per_line": 2,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Playfair Display",
+    "font_file": "PlayfairDisplay-Bold.ttf",
+    "font_size": 84,
+    "bold": -1,
+    "italic": 0,
+    "emphasis_font_name": "Anton",
+    "emphasis_font_file": "Anton-Regular.ttf",
+    "emphasis_font_size": 128,
+    "line_spacing_mult": 1.24,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Rozha One",
+    "font_file": "RozhaOne-Regular.ttf",
+    "font_size": 94,
+    "bold": -1,
+    "italic": 0,
+    "emphasis_font_name": "Teko",
+    "emphasis_font_file": "Teko-Bold.ttf",
+    "emphasis_font_size": 132,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 19
+  },
+  "colors": {
+    "primary_hex": "#FCFBF8",
+    "active_hex": "#EF4444",
+    "accent_hex": "#EF4444",
+    "outline_hex": "#000000",
+    "shadow_hex": "#000000",
+    "base_opacity": 1.0,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 4,
+    "shadow": 3,
+    "blur": 0.0,
+    "active_scale_pct": 110,
+    "animation": "serif_rise",
+    "animation_ms": 100,
+    "pill_radius_px": 0,
+    "pill_pad_h": 22,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": false,
+    "has_top_teaser": true,
+    "default_y": 1150,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": null,
+  "director_role": "Podcast wisdom, dramatic pivots, and red-accent punchline reveals."
+}

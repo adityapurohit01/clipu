@@ -6,6 +6,87 @@ export type CaptionPreset =
   | "neon_pop"
   | "podcast_split";
 
+export type TemplateCategory = "classic" | "hindi_hinglish" | "depth";
+export type TemplateTier = "free" | "paid";
+export type TemplateMode = "single" | "auto" | "auto_preferred";
+
+export interface DirectorForegroundSegment {
+  start_sec: number;
+  end_sec: number;
+  template_id: string;
+  variant?: string | null;
+  role: string;
+  reason?: string;
+}
+
+export interface DirectorDepthBeat {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  template_id: string;
+  variant?: string | null;
+  emphasis: "hook" | "punchline" | "number";
+}
+
+export interface TemplateDirectorPlan {
+  schema_version: string;
+  mode: TemplateMode;
+  detected_category: string;
+  detected_tone: string;
+  reasoning_summary: string;
+  body_template_id: string;
+  foreground_segments: DirectorForegroundSegment[];
+  depth_beats: DirectorDepthBeat[];
+}
+
+export interface CaptionTemplateSpec {
+  schema_version: string;
+  template_id: string;
+  name: string;
+  tagline: string;
+  director_role?: string;
+  tier: TemplateTier;
+  category: TemplateCategory;
+  case_transform: "upper" | "lower" | "sentence" | "none";
+  max_words_per_line: number;
+  latin: {
+    font_name: string;
+    font_size: number;
+    emphasis_font_name?: string | null;
+  };
+  devanagari: {
+    font_name: string;
+    font_size: number;
+    emphasis_font_name?: string | null;
+  };
+  colors: {
+    primary_hex: string;
+    active_hex: string;
+    accent_hex: string;
+    outline_hex: string;
+    pill_palette_hex: string[];
+    pill_bg_hex?: string | null;
+    pill_bg_opacity?: number;
+  };
+  style: {
+    outline: number;
+    shadow: number;
+    blur: number;
+    active_scale_pct: number;
+    animation: string;
+    has_pill_layer: boolean;
+    has_depth_hero: boolean;
+    has_top_teaser: boolean;
+  };
+  depth?: {
+    latin_hero_font: string;
+    latin_hero_size: number;
+    devanagari_hero_font: string;
+    hero_colors_hex: string[];
+    variants?: Record<string, Record<string, string>>;
+  } | null;
+}
+
 export type CaptionScript = "original" | "hinglish";
 
 export type PacingMode = "auto_complete" | "punchy" | "deep_dive";
@@ -73,6 +154,129 @@ export interface ThumbnailSpec {
   candidates: ThumbnailCandidate[];
 }
 
+export type DepthMode = "selective_burst" | "full_clip";
+export type DepthRenderMode = "hero_only" | "full_behind" | "front_only";
+
+export interface DepthHeroBeat {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  emphasis: "hook" | "punchline" | "number";
+  template_id?: string | null;
+  variant?: string | null;
+  y_pos?: number | null;
+  promote_to_front?: boolean;
+}
+
+export interface ScenePersonZone {
+  slot: "primary" | "top" | "bottom" | "left" | "right";
+  face_box: [number, number, number, number];
+  torso_box: [number, number, number, number];
+  track_id?: number | null;
+}
+
+export interface SceneLayoutSegment {
+  shot_id: string;
+  start_sec: number;
+  end_sec: number;
+  layout: LayoutType;
+  person_count: number;
+  zones: ScenePersonZone[];
+  clear_seam_band?: [number, number] | null;
+}
+
+export interface SceneLayoutMap {
+  schema_version: string;
+  canvas: { width: number; height: number };
+  segments: SceneLayoutSegment[];
+}
+
+export interface TextLayoutWord {
+  text: string;
+  start_sec: number;
+  end_sec: number;
+  emphasis: boolean;
+}
+
+export interface TextLayoutForegroundCue {
+  id: string;
+  segment_index: number;
+  template_id: string;
+  variant?: string | null;
+  start_sec: number;
+  end_sec: number;
+  lines: string[];
+  words: TextLayoutWord[];
+  x_px: number;
+  y_px: number;
+  ai_x_px: number;
+  ai_y_px: number;
+  scale: number;
+  rotation_deg: number;
+  anchor: "center";
+  layer: "front";
+  is_user_overridden: boolean;
+}
+
+export interface TextLayoutDepthBeat {
+  id: string;
+  template_id: string;
+  variant?: string | null;
+  start_sec: number;
+  end_sec: number;
+  emphasis: "hook" | "punchline" | "number";
+  lines: string[];
+  x_px: number;
+  y_px: number;
+  ai_x_px: number;
+  ai_y_px: number;
+  scale: number;
+  rotation_deg: number;
+  anchor: "center";
+  layer: "behind" | "front";
+  promote_to_front?: boolean;
+  is_user_overridden: boolean;
+}
+
+export interface TextLayoutConfig {
+  schema_version: string;
+  canvas: { width: number; height: number };
+  foreground_cues: TextLayoutForegroundCue[];
+  depth_beats: TextLayoutDepthBeat[];
+}
+
+export interface BrandKit {
+  id: string;
+  user_id: string;
+  name: string;
+  overrides: {
+    font_name?: string;
+    primary_hex?: string;
+    active_hex?: string;
+    outline?: number;
+    [key: string]: unknown;
+  };
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NleKitResponse {
+  job_id: string;
+  clip_id: string;
+  nle_unlocked: boolean;
+  credits_charged: number;
+  bundle_url: string;
+  files: string[];
+}
+
+export interface DepthPreviewFrameResponse {
+  image_base64: string;
+  template_id: string;
+  hero_text: string;
+  used_real_matte: boolean;
+  message: string;
+}
+
 export interface BoundaryAdjustments {
   raw_start: number;
   raw_end: number;
@@ -98,6 +302,20 @@ export interface ClipManifest {
   hook_title: string;
   on_screen_hook?: string;
   show_hook_banner?: boolean;
+  watermark?: boolean;
+  has_headroom_portrait?: boolean;
+  depth_mode?: DepthMode;
+  depth_render_mode?: DepthRenderMode;
+  hero_y_offset?: number;
+  hero_scale?: number;
+  matte_choke_px?: number | null;
+  matte_feather_px?: number | null;
+  depth_applied?: boolean;
+  depth_fallback_reason?: string;
+  depth_matte_intervals?: number[][];
+  scene_layout_map?: SceneLayoutMap | null;
+  text_layout?: TextLayoutConfig | null;
+  depth_hero_beats?: DepthHeroBeat[];
   thumbnail_text?: string;
   one_line_caption?: string;
   yt_shorts_title?: string;
@@ -113,6 +331,11 @@ export interface ClipManifest {
   shots: ShotSpec[];
   captions: {
     preset: CaptionPreset;
+    template_id?: string | null;
+    template_mode?: TemplateMode;
+    preferred_template_ids?: string[];
+    template_plan?: TemplateDirectorPlan | null;
+    template_overrides?: Record<string, unknown>;
     script?: CaptionScript;
     enabled: boolean;
     words: WordItem[];
@@ -135,6 +358,15 @@ export interface ClipSummary {
   hook_title: string;
   on_screen_hook?: string;
   show_hook_banner?: boolean;
+  watermark?: boolean;
+  has_headroom_portrait?: boolean;
+  depth_mode?: DepthMode;
+  depth_render_mode?: DepthRenderMode;
+  hero_y_offset?: number;
+  hero_scale?: number;
+  matte_choke_px?: number | null;
+  matte_feather_px?: number | null;
+  depth_hero_beats?: DepthHeroBeat[];
   thumbnail_text?: string;
   one_line_caption?: string;
   yt_shorts_title?: string;
@@ -154,10 +386,25 @@ export interface ClipSummary {
   thumb_text_url?: string | null;
   thumb_clean_url?: string | null;
   preview_video_url?: string | null;
+  preview_clean_video_url?: string | null;
+  preview_depth_matte_url?: string | null;
   preview_thumb_text_url?: string | null;
   preview_thumb_clean_url?: string | null;
+  depth_proxy_url?: string | null;
+  preview_depth_proxy_url?: string | null;
+  nle_unlocked?: boolean;
+  brand_kit_id?: string | null;
+  depth_applied?: boolean;
+  depth_fallback_reason?: string;
+  depth_matte_intervals?: number[][];
+  scene_layout_map?: SceneLayoutMap | null;
+  text_layout?: TextLayoutConfig | null;
   assets_expired?: boolean;
   render_version?: number;
+  template_id?: string;
+  template_mode?: TemplateMode;
+  preferred_template_ids?: string[];
+  template_plan?: TemplateDirectorPlan | null;
   thumbnail?: ThumbnailSpec | null;
   manifest: ClipManifest;
 }
@@ -183,6 +430,13 @@ export interface JobRecord {
     source_category?: string;
   } | null;
   source_duration_sec?: number | null;
+  template_id?: string;
+  template_mode?: TemplateMode;
+  preferred_template_ids?: string[];
+  template_overrides?: Record<string, unknown> | null;
+  brand_kit_id?: string | null;
+  depth_mode?: DepthMode;
+  include_nle_kit?: boolean;
   credits_reserved?: number;
   credits_refunded?: boolean;
   is_watermarked?: boolean;
@@ -199,12 +453,17 @@ export interface JobRecord {
 export interface EstimateResponse {
   duration_sec: number;
   estimated_credits: number;
+  multiplier?: number;
   user_credit_balance: number;
   can_afford: boolean;
   will_watermark: boolean;
   max_allowed_minutes: number;
   plan_tier: string;
   exceeds_tier_limit: boolean;
+  tier_eligible?: boolean;
+  ineligible_code?: string;
+  ineligible_reason?: string;
+  nle_upgrade_credits_per_clip?: number;
   source_title?: string | null;
 }
 
@@ -290,6 +549,7 @@ export interface SignedUrlsResponse {
   thumb_text_url: string | null;
   thumb_clean_url: string | null;
   source_url: string | null;
+  depth_proxy_url?: string | null;
   expires_in: number;
 }
 

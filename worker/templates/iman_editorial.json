@@ -1,0 +1,72 @@
+{
+  "schema_version": "2.0",
+  "template_id": "iman_editorial",
+  "name": "Iman Editorial",
+  "tagline": "Minimalist lowercase cream typography with weight shift and warm gold focus.",
+  "tier": "free",
+  "category": "classic",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "lower",
+  "max_words_per_line": 4,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Montserrat",
+    "font_file": "Montserrat-Regular.ttf",
+    "font_size": 80,
+    "bold": 0,
+    "italic": 0,
+    "emphasis_font_name": "Montserrat",
+    "emphasis_font_file": "Montserrat-Bold.ttf",
+    "emphasis_font_size": 82,
+    "line_spacing_mult": 1.24,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Hind",
+    "font_file": "Hind-Medium.ttf",
+    "font_size": 88,
+    "bold": 0,
+    "italic": 0,
+    "emphasis_font_name": "Hind",
+    "emphasis_font_file": "Hind-Bold.ttf",
+    "emphasis_font_size": 90,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 18
+  },
+  "colors": {
+    "primary_hex": "#F7F5F0",
+    "active_hex": "#E5B84B",
+    "accent_hex": "#E5B84B",
+    "outline_hex": "#181715",
+    "shadow_hex": "#181715",
+    "base_opacity": 0.92,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 0,
+    "shadow": 2,
+    "blur": 3.0,
+    "active_scale_pct": 100,
+    "animation": "weight_shift",
+    "animation_ms": 120,
+    "pill_radius_px": 0,
+    "pill_pad_h": 20,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": false,
+    "has_top_teaser": false,
+    "default_y": 1150,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": null,
+  "director_role": "Thoughtful insights, contrarian wisdom, and sleek lowercase editorial setups."
+}

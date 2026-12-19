@@ -100,6 +100,7 @@ def get_system_health(settings: Settings | None = None) -> dict[str, Any]:
     return {
         **static,
         "cookies_file_status": cookies_status,
+        "matting_backend": hw.matting_backend,
         "storage": storage,
         "hardware": hw.to_health_dict(),
     }

@@ -1,0 +1,100 @@
+{
+  "schema_version": "2.0",
+  "template_id": "monument_kumar_depth",
+  "name": "Monument / Kumar Depth",
+  "tagline": "220px behind-subject hero with Monument (Lime + Script) or Kumar (Crimson Serif) variants.",
+  "tier": "paid",
+  "category": "depth",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "upper",
+  "max_words_per_line": 3,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Inter",
+    "font_file": "Inter-Bold.ttf",
+    "font_size": 68,
+    "bold": -1,
+    "italic": 0,
+    "emphasis_font_name": "Rock Salt",
+    "emphasis_font_file": "RockSalt-Regular.ttf",
+    "emphasis_font_size": 74,
+    "line_spacing_mult": 1.24,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Mukta",
+    "font_file": "Mukta-Bold.ttf",
+    "font_size": 76,
+    "bold": -1,
+    "italic": 0,
+    "emphasis_font_name": "Kalam",
+    "emphasis_font_file": "Kalam-Bold.ttf",
+    "emphasis_font_size": 82,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 18
+  },
+  "colors": {
+    "primary_hex": "#FCFBF8",
+    "active_hex": "#A3E635",
+    "accent_hex": "#A3E635",
+    "outline_hex": "#171614",
+    "shadow_hex": "#000000",
+    "base_opacity": 0.9,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 3,
+    "shadow": 2,
+    "blur": 0.0,
+    "active_scale_pct": 104,
+    "animation": "depth_slam",
+    "animation_ms": 180,
+    "pill_radius_px": 0,
+    "pill_pad_h": 20,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": true,
+    "has_top_teaser": false,
+    "default_y": 1160,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": {
+    "hero_y_min": 320,
+    "hero_y_max": 780,
+    "latin_hero_font": "Bebas Neue",
+    "latin_hero_size": 220,
+    "devanagari_hero_font": "Rozha One",
+    "devanagari_hero_size": 220,
+    "hero_colors_hex": [
+      "#A3E635",
+      "#DC2626"
+    ],
+    "slam_ms": 180,
+    "variants": {
+      "monument": {
+        "latin_hero_font": "Bebas Neue",
+        "latin_accent_font": "Rock Salt",
+        "devanagari_hero_font": "Khand",
+        "devanagari_accent_font": "Kalam",
+        "accent_hex": "#A3E635"
+      },
+      "kumar": {
+        "latin_hero_font": "DM Serif Display",
+        "latin_sub_font": "Inter",
+        "devanagari_hero_font": "Rozha One",
+        "devanagari_sub_font": "Mukta",
+        "accent_hex": "#DC2626"
+      }
+    }
+  },
+  "director_role": "Expressive behind-subject depth headlines in bold Lime or Crimson Editorial accents."
+}

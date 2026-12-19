@@ -18,6 +18,9 @@ CLIP_TEMP_DIR_NAMES: set[str] = {"thumbs_raw"}
 SOURCE_KEEP_FILES: set[str] = {"source_metadata.json", "heatmap.json"}
 DELIVERABLE_EXACT_NAMES: set[str] = {
     "rendered.mp4",
+    "clean_reframed.mp4",
+    "depth_matte.mp4",
+    "stacked_depth_proxy.mp4",
     "source_clip.mp4",
     "thumbnail_clean.jpg",
     "thumbnail_text.jpg",
@@ -101,6 +104,7 @@ def _collect_job_raw_targets(job_dir: Path) -> tuple[list[Path], list[Path]]:
                 low = item.name.lower()
                 if (
                     low == "_buffered.mp4"
+                    or low in ("matte_temp.mp4", "reframed_clip.mp4", "reframed_filter.txt", "depth_hero.ass", "foreground_captions.ass")
                     or low.startswith("_seg_")
                     or low == "_concat.txt"
                     or low.endswith(".part")

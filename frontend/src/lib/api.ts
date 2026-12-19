@@ -3,23 +3,30 @@ import {
   AutopilotScanResult,
   BillingBalanceResponse,
   BillingMeResponse,
+  BrandKit,
   CaptionPreset,
   CaptionScript,
+  CaptionTemplateSpec,
   CheckoutResponse,
   CleanupResult,
   ClipManifest,
   ClipSummary,
   CreditPack,
   CreditTransaction,
+  DepthMode,
+  DepthPreviewFrameResponse,
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
   MockCompleteResponse,
+  NleKitResponse,
   PacingMode,
   PresignedUploadResponse,
   STTMode,
   SignedUrlsResponse,
   SystemHealth,
+  TemplateMode,
+  TextLayoutConfig,
   TrendingTop5Status,
   WatchedChannel,
 } from "@/types/manifest";
@@ -42,15 +49,17 @@ export function setOnUnauthorizedHandler(handler: (() => void) | null) {
 export class ApiError extends Error {
   status: number;
   detail: string;
+  code: string;
   isInsufficientCredits: boolean;
   isTooLarge: boolean;
   isNotFound: boolean;
   isExpired: boolean;
 
-  constructor(status: number, detail: string) {
+  constructor(status: number, detail: string, code = "") {
     super(detail);
     this.status = status;
     this.detail = detail;
+    this.code = code;
     this.isInsufficientCredits = status === 402;
     this.isTooLarge = status === 413;
     this.isNotFound = status === 404;
@@ -73,16 +82,25 @@ async function authHeaders(extra?: Record<string, string>): Promise<Record<strin
   return headers;
 }
 
-async function parseErrorDetail(res: Response): Promise<string> {
+async function parseErrorPayload(res: Response): Promise<{ detail: string; code: string }> {
   try {
     const data = await res.json();
-    if (typeof data?.detail === "string") return data.detail;
-    if (Array.isArray(data?.detail)) {
-      return data.detail.map((d: { msg?: string }) => d?.msg || JSON.stringify(d)).join("; ");
+    if (typeof data?.detail === "string") return { detail: data.detail, code: "" };
+    if (data?.detail && typeof data.detail === "object" && !Array.isArray(data.detail)) {
+      return {
+        detail: String(data.detail.message || data.detail.detail || JSON.stringify(data.detail)),
+        code: String(data.detail.code || ""),
+      };
     }
-    return JSON.stringify(data);
+    if (Array.isArray(data?.detail)) {
+      return {
+        detail: data.detail.map((d: { msg?: string }) => d?.msg || JSON.stringify(d)).join("; "),
+        code: "",
+      };
+    }
+    return { detail: JSON.stringify(data), code: "" };
   } catch {
-    return (await res.text()) || `HTTP ${res.status}`;
+    return { detail: (await res.text()) || `HTTP ${res.status}`, code: "" };
   }
 }
 
@@ -97,11 +115,11 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers,
   });
   if (!res.ok) {
-    const detail = await parseErrorDetail(res);
+    const parsed = await parseErrorPayload(res);
     if (res.status === 401 && !DEV_BYPASS && _onUnauthorized) {
       _onUnauthorized();
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, parsed.detail, parsed.code);
   }
   if (res.status === 204) {
     return undefined as unknown as T;
@@ -123,6 +141,13 @@ export interface CreateJobOptions {
   pacing_mode: PacingMode;
   stt_mode: STTMode;
   caption_preset: CaptionPreset;
+  template_id?: string;
+  template_mode?: TemplateMode;
+  preferred_template_ids?: string[];
+  template_overrides?: Record<string, unknown>;
+  brand_kit_id?: string;
+  depth_mode?: DepthMode;
+  include_nle_kit?: boolean;
   caption_script: CaptionScript;
   show_hook_banner: boolean;
   enable_hook_reordering: boolean;
@@ -178,20 +203,83 @@ export async function completeMockCheckout(order_id: string): Promise<MockComple
 
 // --- Estimates & Jobs ---
 
-export async function estimateUrlJob(url: string): Promise<EstimateResponse> {
+export async function estimateUrlJob(
+  url: string,
+  opts?: {
+    template_id?: string;
+    template_mode?: TemplateMode;
+    preferred_template_ids?: string[];
+    depth_mode?: DepthMode;
+    include_nle_kit?: boolean;
+  }
+): Promise<EstimateResponse> {
   return apiFetch<EstimateResponse>("/api/jobs/estimate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url }),
+    body: JSON.stringify({
+      url,
+      youtube_url: url,
+      template_id: opts?.template_id,
+      template_mode: opts?.template_mode,
+      preferred_template_ids: opts?.preferred_template_ids,
+      depth_mode: opts?.depth_mode || "selective_burst",
+      include_nle_kit: Boolean(opts?.include_nle_kit),
+    }),
   });
 }
 
-export async function estimateFileJob(file: File): Promise<EstimateResponse> {
+export async function estimateFileJob(
+  file: File,
+  opts?: {
+    template_id?: string;
+    template_mode?: TemplateMode;
+    preferred_template_ids?: string[];
+    depth_mode?: DepthMode;
+    include_nle_kit?: boolean;
+  }
+): Promise<EstimateResponse> {
   const form = new FormData();
   form.append("file", file);
+  if (opts?.template_id) form.append("template_id", opts.template_id);
+  if (opts?.template_mode) form.append("template_mode", opts.template_mode);
+  if (opts?.preferred_template_ids && opts.preferred_template_ids.length > 0) {
+    form.append("preferred_template_ids", JSON.stringify(opts.preferred_template_ids));
+  }
+  if (opts?.depth_mode) form.append("depth_mode", opts.depth_mode);
+  if (opts?.include_nle_kit !== undefined) form.append("include_nle_kit", String(opts.include_nle_kit));
   return apiFetch<EstimateResponse>("/api/jobs/estimate", {
     method: "POST",
     body: form,
+  });
+}
+
+export async function previewDepthSingleFrame(params: {
+  file?: File | null;
+  url?: string;
+  template_id?: string;
+  hero_text?: string;
+  timestamp_sec?: number;
+}): Promise<DepthPreviewFrameResponse> {
+  if (params.file) {
+    const form = new FormData();
+    form.append("file", params.file);
+    form.append("template_id", params.template_id || "eclipse_depth");
+    form.append("hero_text", params.hero_text || "8 MONTHS");
+    form.append("timestamp_sec", String(params.timestamp_sec ?? 2.0));
+    return apiFetch<DepthPreviewFrameResponse>("/api/jobs/depth-preview-frame", {
+      method: "POST",
+      body: form,
+    });
+  }
+  return apiFetch<DepthPreviewFrameResponse>("/api/jobs/depth-preview-frame", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      url: params.url || "",
+      template_id: params.template_id || "eclipse_depth",
+      hero_text: params.hero_text || "8 MONTHS",
+      timestamp_sec: params.timestamp_sec ?? 2.0,
+    }),
   });
 }
 
@@ -299,6 +387,27 @@ export async function uploadVideoJob(
   form.append("pacing_mode", opts.pacing_mode);
   form.append("stt_mode", opts.stt_mode);
   form.append("caption_preset", opts.caption_preset);
+  if (opts.template_id) {
+    form.append("template_id", opts.template_id);
+  }
+  if (opts.template_mode) {
+    form.append("template_mode", opts.template_mode);
+  }
+  if (opts.preferred_template_ids && opts.preferred_template_ids.length > 0) {
+    form.append("preferred_template_ids", JSON.stringify(opts.preferred_template_ids));
+  }
+  if (opts.brand_kit_id) {
+    form.append("brand_kit_id", opts.brand_kit_id);
+  }
+  if (opts.template_overrides && Object.keys(opts.template_overrides).length > 0) {
+    form.append("template_overrides_json", JSON.stringify(opts.template_overrides));
+  }
+  if (opts.depth_mode) {
+    form.append("depth_mode", opts.depth_mode);
+  }
+  if (opts.include_nle_kit !== undefined) {
+    form.append("include_nle_kit", String(opts.include_nle_kit));
+  }
   form.append("caption_script", opts.caption_script);
   form.append("show_hook_banner", String(opts.show_hook_banner));
   form.append("enable_hook_reordering", String(opts.enable_hook_reordering));
@@ -398,17 +507,19 @@ export async function downloadSignedAsset(
 export async function downloadExportKitZip(
   jobId: string,
   clipId: string,
-  _slug?: string
+  _slug?: string,
+  includeNle = false
 ): Promise<void> {
   const ref = encodeURIComponent(`${jobId}:${clipId}`);
   const headers = await authHeaders();
-  const res = await fetch(`${API_BASE}/api/clips/${ref}/bundle`, { headers });
+  const qs = includeNle ? "?include_nle=true" : "";
+  const res = await fetch(`${API_BASE}/api/clips/${ref}/bundle${qs}`, { headers });
   if (!res.ok) {
-    const detail = await parseErrorDetail(res);
+    const parsed = await parseErrorPayload(res);
     if (res.status === 401 && !DEV_BYPASS && _onUnauthorized) {
       _onUnauthorized();
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, parsed.detail, parsed.code);
   }
   const blob = await res.blob();
   const disp = res.headers.get("Content-Disposition") || "";
@@ -439,6 +550,32 @@ export async function fetchProtectedAssetUrl(pathOrUrl: string): Promise<string>
   return URL.createObjectURL(blob);
 }
 
+export async function getTemplates(): Promise<CaptionTemplateSpec[]> {
+  return apiFetch<CaptionTemplateSpec[]>("/api/templates", { cache: "no-store" });
+}
+
+export async function rerenderClipWithTemplate(
+  jobId: string,
+  clipId: string,
+  templateId: string,
+  templateOverrides?: Record<string, unknown>,
+  extra?: { template_mode?: TemplateMode; preferred_template_ids?: string[] }
+): Promise<{ status?: string; render_version?: number; clip?: ClipSummary; video_url?: string; manifest?: ClipManifest }> {
+  return apiFetch(
+    `/api/clips/${encodeURIComponent(clipId)}/rerender?job_id=${encodeURIComponent(jobId)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        template_id: templateId,
+        template_mode: extra?.template_mode,
+        preferred_template_ids: extra?.preferred_template_ids,
+        template_overrides: templateOverrides ?? null,
+      }),
+    }
+  );
+}
+
 export async function updateClipManifestAndRerender(
   jobId: string,
   clipId: string,
@@ -451,6 +588,46 @@ export async function updateClipManifestAndRerender(
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ manifest, rerender }),
+    }
+  );
+}
+
+export async function patchClipTextLayout(
+  jobId: string,
+  clipId: string,
+  textLayout: TextLayoutConfig
+): Promise<{ job_id: string; clip_id: string; text_layout: TextLayoutConfig }> {
+  const ref = encodeURIComponent(`${jobId}:${clipId}`);
+  return apiFetch<{ job_id: string; clip_id: string; text_layout: TextLayoutConfig }>(
+    `/api/clips/${ref}/text-layout`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text_layout: textLayout }),
+    }
+  );
+}
+
+export async function bakeClip(
+  jobId: string,
+  clipId: string,
+  textLayout?: TextLayoutConfig | null
+): Promise<{
+  job_id: string;
+  clip_id: string;
+  render_version: number;
+  video_url: string;
+  used_fast_bake: boolean;
+  rematted_intervals: number[][];
+  manifest: ClipManifest;
+}> {
+  const ref = encodeURIComponent(`${jobId}:${clipId}`);
+  return apiFetch(
+    `/api/clips/${ref}/bake`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(textLayout ? { text_layout: textLayout } : {}),
     }
   );
 }
@@ -480,6 +657,48 @@ export async function updateClipThumbnail(
       body: JSON.stringify(payload),
     }
   );
+}
+
+export async function upgradeClipNleKit(
+  jobId: string,
+  clipId: string
+): Promise<NleKitResponse> {
+  const ref = encodeURIComponent(`${jobId}:${clipId}`);
+  return apiFetch<NleKitResponse>(`/api/clips/${ref}/nle-kit`, {
+    method: "POST",
+  });
+}
+
+export async function listBrandKits(): Promise<BrandKit[]> {
+  return apiFetch<BrandKit[]>("/api/brand-kits", { cache: "no-store" });
+}
+
+export async function createBrandKit(
+  name: string,
+  overrides: BrandKit["overrides"]
+): Promise<BrandKit> {
+  return apiFetch<BrandKit>("/api/brand-kits", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, overrides }),
+  });
+}
+
+export async function updateBrandKit(
+  kitId: string,
+  payload: { name?: string; overrides?: BrandKit["overrides"] }
+): Promise<BrandKit> {
+  return apiFetch<BrandKit>(`/api/brand-kits/${encodeURIComponent(kitId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBrandKit(kitId: string): Promise<void> {
+  await apiFetch(`/api/brand-kits/${encodeURIComponent(kitId)}`, {
+    method: "DELETE",
+  });
 }
 
 export function formatCopyForInstagram(

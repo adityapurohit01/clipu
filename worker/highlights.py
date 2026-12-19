@@ -24,7 +24,7 @@ from backend.config import (
     get_settings,
 )
 from worker.ingest import clean_hashtag_token, clean_source_tags
-from worker.manifest import ArcType, BestPlatform, BoundaryAdjustments, EDLSegment, ViralityAxes
+from worker.manifest import ArcType, BestPlatform, BoundaryAdjustments, DepthHeroBeat, EDLSegment, ViralityAxes
 from worker.shots import refine_boundaries_to_scenes
 from worker.transcribe import TranscriptResult, TranscriptWord, format_transcript_with_peaks
 
@@ -77,7 +77,143 @@ class HighlightCandidate:
     scraped_tags_used: list[str] = field(default_factory=list)
     credit_line: str = ""
     boundary_adjustments: BoundaryAdjustments | None = None
+    depth_hero_beats: list[DepthHeroBeat] = field(default_factory=list)
     clip_words: list[TranscriptWord] = field(default_factory=list)
+
+
+def rebase_hero_beats_to_clip(
+    beats: Any,
+    clip_start_sec: float,
+    clip_duration_sec: float,
+    source_slice_offset_sec: float = 0.0,
+    fallback_hook: str = "",
+    clip_words: Sequence[TranscriptWord] | None = None,
+) -> list[DepthHeroBeat]:
+    """Normalize hero beats from full-video / heatmap-sliced timestamps into strict clip-relative [0.25, dur-0.25] bounds."""
+    dur = max(0.5, float(clip_duration_sec or 1.0))
+    min_bound = 0.25
+    max_bound = max(min_bound, dur - 0.25)
+    effective_offset = max(0.0, float(clip_start_sec) - float(source_slice_offset_sec))
+
+    candidates: list[DepthHeroBeat] = []
+    if isinstance(beats, (list, tuple)):
+        for item in beats:
+            if isinstance(item, DepthHeroBeat):
+                raw_text = item.text
+                raw_s = float(item.start_sec)
+                raw_e = float(item.end_sec)
+                emp_raw = item.emphasis
+                y_pos = item.y_pos
+                promote = item.promote_to_front
+            elif isinstance(item, dict):
+                raw_text = str(item.get("text") or "")
+                try:
+                    raw_s = float(item.get("start_sec", 0.0))
+                    raw_e = float(item.get("end_sec", raw_s + 2.5))
+                except (TypeError, ValueError):
+                    continue
+                emp_raw = str(item.get("emphasis", "hook")).strip().lower()
+                y_pos = item.get("y_pos")
+                promote = bool(item.get("promote_to_front", False))
+            else:
+                continue
+
+            tokens = " ".join(raw_text.split()).strip().split()[:2]
+            short_text = " ".join(tokens)
+            if not short_text:
+                continue
+
+            # Detect absolute timestamps vs already clip-relative timestamps
+            is_absolute = False
+            if effective_offset > 1.0 and (raw_s >= effective_offset - 1.0 or raw_e > dur + 1.0):
+                is_absolute = True
+
+            s = (raw_s - effective_offset) if is_absolute else raw_s
+            e = (raw_e - effective_offset) if is_absolute else raw_e
+
+            # Filter out beats completely outside the clip window
+            if e <= min_bound or s >= max_bound:
+                continue
+
+            s = max(min_bound, s)
+            e = min(max_bound, e)
+            if e - s < 0.40:
+                continue
+            if e - s > 4.5:
+                e = min(max_bound, s + 4.0)
+
+            emp = emp_raw if emp_raw in ("hook", "punchline", "number") else "hook"
+            candidates.append(
+                DepthHeroBeat(
+                    text=short_text,
+                    start_sec=round(s, 3),
+                    end_sec=round(e, 3),
+                    emphasis=emp,  # type: ignore[arg-type]
+                    y_pos=y_pos,
+                    promote_to_front=promote,
+                )
+            )
+
+    candidates.sort(key=lambda b: (b.start_sec, b.end_sec))
+    disjoint: list[DepthHeroBeat] = []
+    for b in candidates:
+        if disjoint and b.start_sec < disjoint[-1].end_sec:
+            # Trim start forward cleanly if overlap still leaves >=0.4s, otherwise skip
+            trimmed_s = round(disjoint[-1].end_sec + 0.05, 3)
+            if b.end_sec - trimmed_s >= 0.40:
+                b = DepthHeroBeat(
+                    text=b.text,
+                    start_sec=trimmed_s,
+                    end_sec=b.end_sec,
+                    emphasis=b.emphasis,
+                    y_pos=b.y_pos,
+                    promote_to_front=b.promote_to_front,
+                )
+            else:
+                continue
+        disjoint.append(b)
+        if len(disjoint) >= 4:
+            break
+
+    if disjoint:
+        return disjoint
+
+    # Fallback opening beat from on_screen_hook aligned with opening Whisper words
+    clean_hook = " ".join(str(fallback_hook or "").split()).strip()
+    if not clean_hook and clip_words:
+        clean_hook = " ".join(w.word for w in clip_words[:2])
+    tokens = [t for t in clean_hook.split() if len(t) > 1][:2] or clean_hook.split()[:2]
+    if tokens and dur >= 0.8:
+        word_start = float(clip_words[0].start) if clip_words else 0.4
+        fb_start = round(max(0.4, min(max(0.4, dur - 0.8), word_start if word_start >= 0.25 else 0.4)), 3)
+        fb_end = round(min(max_bound, max(fb_start + 0.45, min(3.0, fb_start + 2.6))), 3)
+        if fb_end - fb_start >= 0.40:
+            return [
+                DepthHeroBeat(
+                    text=" ".join(tokens),
+                    start_sec=fb_start,
+                    end_sec=fb_end,
+                    emphasis="hook",
+                )
+            ]
+    return []
+
+
+def parse_depth_hero_beats(
+    raw_beats: Any,
+    clip_duration: float,
+    fallback_hook: str = "",
+    clip_start_sec: float = 0.0,
+    source_slice_offset_sec: float = 0.0,
+) -> list[DepthHeroBeat]:
+    """Validate up to 4 short 1-2 word depth hero beats (~6-14s total) inside [0, clip_duration]."""
+    return rebase_hero_beats_to_clip(
+        raw_beats,
+        clip_start_sec=clip_start_sec,
+        clip_duration_sec=clip_duration,
+        source_slice_offset_sec=source_slice_offset_sec,
+        fallback_hook=fallback_hook,
+    )
 
 
 def _snap_to_word_boundaries(
@@ -584,6 +720,7 @@ async def _curate_low_speech_visual(
     source_category: str = "",
     scraped_description_hashtags: Sequence[str] | None = None,
     scraped_video_tags: Sequence[str] | None = None,
+    source_slice_offset_sec: float = 0.0,
 ) -> list[HighlightCandidate]:
     """Low-speech (<40 wpm) visual fallback using qwen/qwen3.8-flash on a contact sheet."""
     sheet_bytes = await asyncio.to_thread(_extract_contact_sheet_frames, source_video, total_duration)
@@ -687,6 +824,7 @@ def _fallback_short_video_candidates(
     source_category: str = "",
     scraped_description_hashtags: Sequence[str] | None = None,
     scraped_video_tags: Sequence[str] | None = None,
+    source_slice_offset_sec: float = 0.0,
 ) -> list[HighlightCandidate]:
     """Fallback when a video has minimal/no speech (e.g. silent synthetic clip)."""
     effective_max = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
@@ -783,6 +921,12 @@ def _fallback_short_video_candidates(
                 credit_line=pmeta["credit_line"],
                 source_start=cs,
                 source_end=ce,
+                depth_hero_beats=rebase_hero_beats_to_clip(
+                    None,
+                    clip_start_sec=cs,
+                    clip_duration_sec=max(1.0, ce - cs),
+                    fallback_hook=pmeta["on_screen_hook"] or hook_t,
+                ),
             )
         )
         cursor += step
@@ -807,6 +951,7 @@ async def curate_highlights(
     source_category: str = "",
     scraped_description_hashtags: Sequence[str] | None = None,
     scraped_video_tags: Sequence[str] | None = None,
+    source_slice_offset_sec: float = 0.0,
 ) -> list[HighlightCandidate]:
     """Stage 3: Dynamic story/scene-complete highlight curation + platform scoring + reaction tail."""
     settings = settings or get_settings()
@@ -909,6 +1054,8 @@ async def curate_highlights(
         "   - yt_shorts_title (<=85 chars, front-loaded keyword + curiosity hook)\n"
         "   - ig_hashtags (3-5 tags max prioritizing scraped source tags, NEVER #shorts or #youtubeshorts)\n"
         "   - yt_hashtags (3-5 tags max: #Shorts + 2-4 relevant/scraped tags, NEVER #reels or #instareels)\n"
+        "   - depth_hero_beats (optional, up to 4 beats totaling ~6-14s per 60s clip: opening hook + 2-3 punchline/number beats; "
+        "each text MUST be strictly 1-2 short impactful words matching clip script, clip-relative start_sec/end_sec)\n"
         + hook_instruction
         + source_ctx
         + "Respond strictly as JSON:\n"
@@ -920,6 +1067,7 @@ async def curate_highlights(
         '"social_caption": str, "virality_reason": str, '
         '"yt_shorts_score": int, "ig_reels_score": int, '
         '"best_platform": "youtube_shorts|instagram_reels|both", '
+        '"depth_hero_beats": [{"text": str, "start_sec": float, "end_sec": float, "emphasis": "hook|punchline|number"}], '
         '"axes": {"hook_strength": int, "standalone_coherence": int, "emotional_escalation": int, '
         '"information_density_or_payoff": int, "acoustic_energy": int}}]}'
     )
@@ -1084,6 +1232,15 @@ async def curate_highlights(
                 clip_index=len(raw_candidates) + cand_idx,
             )
 
+            clip_dur_est = sum(seg.source_end - seg.source_start for seg in edl_segments)
+            hero_beats = parse_depth_hero_beats(
+                item.get("depth_hero_beats"),
+                clip_duration=clip_dur_est,
+                fallback_hook=pmeta["on_screen_hook"] or hook_title,
+                clip_start_sec=edl_segments[0].source_start,
+                source_slice_offset_sec=source_slice_offset_sec,
+            )
+
             raw_candidates.append(
                 HighlightCandidate(
                     clip_id="",
@@ -1109,6 +1266,7 @@ async def curate_highlights(
                     credit_line=pmeta["credit_line"],
                     source_start=edl_segments[0].source_start,
                     source_end=edl_segments[-1].source_end,
+                    depth_hero_beats=hero_beats,
                     boundary_adjustments=BoundaryAdjustments(
                         original_start=s_word,
                         original_end=e_word,
@@ -1264,6 +1422,7 @@ def slice_winning_clips(
     models_dir: Path | None = None,
     total_duration: float | None = None,
     max_duration_sec: float = SAFE_RENDER_CEILING_SEC,
+    source_slice_offset_sec: float = 0.0,
 ) -> list[tuple[HighlightCandidate, Path]]:
     """Clip-First Slicing: extract ±5.0s buffer, snap boundaries to scene cuts, enforce <=179.5s, slice ONCE."""
     src_dur = total_duration or transcript.duration or 3600.0
@@ -1378,6 +1537,14 @@ def slice_winning_clips(
                 for w in transcript.words
                 if w.end >= final_start and w.start <= final_end
             ]
+            cand.depth_hero_beats = rebase_hero_beats_to_clip(
+                cand.depth_hero_beats,
+                clip_start_sec=final_start,
+                clip_duration_sec=final_dur,
+                source_slice_offset_sec=source_slice_offset_sec,
+                fallback_hook=cand.on_screen_hook or cand.hook_title,
+                clip_words=cand.clip_words,
+            )
             sliced.append((cand, out_clip))
             continue
 
@@ -1450,6 +1617,14 @@ def slice_winning_clips(
             raise RuntimeError(f"Failed concatenating EDL segments for {cand.clip_id}: {proc.stderr}")
 
         cand.clip_words = remapped_words
+        cand.depth_hero_beats = rebase_hero_beats_to_clip(
+            cand.depth_hero_beats,
+            clip_start_sec=cand.segments[0].source_start if cand.segments else cand.source_start,
+            clip_duration_sec=cursor_local,
+            source_slice_offset_sec=source_slice_offset_sec,
+            fallback_hook=cand.on_screen_hook or cand.hook_title,
+            clip_words=cand.clip_words,
+        )
         sliced.append((cand, out_clip))
 
     return sliced

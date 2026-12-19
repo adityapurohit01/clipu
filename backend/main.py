@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from backend.api.billing import auth_router, billing_router
+from backend.api.brand_kits import brand_kits_router
 from backend.api.downloads import downloads_router
 from backend.billing.credits import recover_orphaned_jobs
 from backend.config import get_settings, validate_runtime_security
@@ -60,6 +61,7 @@ def create_app() -> FastAPI:
     app.include_router(router)
     app.include_router(auth_router)
     app.include_router(billing_router)
+    app.include_router(brand_kits_router)
     app.include_router(downloads_router)
     app.include_router(discovery_router)
     app.include_router(autopilot_router)

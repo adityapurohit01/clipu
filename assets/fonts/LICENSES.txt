@@ -1,0 +1,29 @@
+Clipu Commercial-Safe Font Bundle Licenses
+=========================================
+All bundled caption & template fonts below are licensed under SIL Open Font License 1.1 (SIL OFL 1.1)
+or Apache License 2.0 (Apache-2.0) and are safe for commercial SaaS video rendering.
+
+- Montserrat-Regular.ttf | Family: Montserrat | License: SIL OFL 1.1 | Status: bundled
+- Montserrat-Bold.ttf | Family: Montserrat | License: SIL OFL 1.1 | Status: bundled
+- Montserrat-ExtraBold.ttf | Family: Montserrat | License: SIL OFL 1.1 | Status: bundled
+- Montserrat-Black.ttf | Family: Montserrat | License: SIL OFL 1.1 | Status: bundled
+- Inter-Bold.ttf | Family: Inter | License: SIL OFL 1.1 | Status: bundled
+- Anton-Regular.ttf | Family: Anton | License: SIL OFL 1.1 | Status: bundled
+- BebasNeue-Regular.ttf | Family: Bebas Neue | License: SIL OFL 1.1 | Status: bundled
+- LuckiestGuy-Regular.ttf | Family: Luckiest Guy | License: Apache-2.0 | Status: bundled
+- PlayfairDisplay-Bold.ttf | Family: Playfair Display | License: SIL OFL 1.1 | Status: bundled
+- PlayfairDisplay-Italic.ttf | Family: Playfair Display | License: SIL OFL 1.1 | Status: bundled
+- DMSerifDisplay-Regular.ttf | Family: DM Serif Display | License: SIL OFL 1.1 | Status: bundled
+- RockSalt-Regular.ttf | Family: Rock Salt | License: Apache-2.0 | Status: bundled
+- Poppins-Bold.ttf | Family: Poppins | License: SIL OFL 1.1 | Status: bundled
+- Poppins-ExtraBold.ttf | Family: Poppins | License: SIL OFL 1.1 | Status: bundled
+- NotoSansDevanagari-SemiBold.ttf | Family: Noto Sans Devanagari | License: SIL OFL 1.1 | Status: bundled
+- NotoSansDevanagari-Bold.ttf | Family: Noto Sans Devanagari | License: SIL OFL 1.1 | Status: bundled
+- Teko-Bold.ttf | Family: Teko | License: SIL OFL 1.1 | Status: bundled
+- Khand-Bold.ttf | Family: Khand | License: SIL OFL 1.1 | Status: bundled
+- Mukta-Bold.ttf | Family: Mukta | License: SIL OFL 1.1 | Status: bundled
+- Hind-Medium.ttf | Family: Hind | License: SIL OFL 1.1 | Status: bundled
+- Hind-Bold.ttf | Family: Hind | License: SIL OFL 1.1 | Status: bundled
+- Baloo2-ExtraBold.ttf | Family: Baloo 2 | License: SIL OFL 1.1 | Status: bundled
+- RozhaOne-Regular.ttf | Family: Rozha One | License: SIL OFL 1.1 | Status: bundled
+- Kalam-Bold.ttf | Family: Kalam | License: SIL OFL 1.1 | Status: bundled

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -17,16 +18,22 @@ from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from backend.auth.supabase_auth import get_current_user
+from backend.billing.credits import (
+    NLE_UPGRADE_CREDITS,
+    debit_clip_nle_credits,
+    refund_clip_nle_credits,
+)
 from backend.config import get_settings
 from backend.database import ClipRecord, JobRecord, get_db_session
 from backend.models.saas import UserRecord
-from backend.schemas import ClipSummary, DownloadUrlResponse
+from backend.schemas import ClipSummary, DownloadUrlResponse, NleKitResponse
 from backend.storage.manager import get_storage_backend, verify_local_media_signature
-from worker.manifest import ClipManifest
+from worker.manifest import ClipManifest, SceneLayoutMap, TemplateDirectorPlan, TextLayoutConfig
+from worker.nle_export import build_nle_guide_txt, generate_nle_kit_for_clip
 
 downloads_router = APIRouter(prefix="/api", tags=["downloads"])
 
-AssetKind = Literal["video", "thumb_text", "thumb_clean", "source"]
+AssetKind = Literal["video", "thumb_text", "thumb_clean", "source", "depth_proxy", "clean_video", "depth_matte"]
 
 
 def _slugify(text: str, fallback: str = "clipu_short") -> str:
@@ -46,11 +53,18 @@ def build_clip_signed_urls(
             "preview_thumb_text_url": "",
             "preview_thumb_clean_url": "",
             "preview_source_url": "",
+            "preview_depth_proxy_url": "",
+            "preview_clean_video_url": "",
+            "preview_depth_matte_url": "",
         }
     storage = get_storage_backend(settings)
+    clip_dir = Path(clip.rendered_path).parent
     v_key = clip.video_object_key or clip.rendered_path
-    tt_key = clip.thumb_text_object_key or str(Path(clip.rendered_path).parent / "thumbnail_text.jpg")
-    tc_key = clip.thumb_clean_object_key or str(Path(clip.rendered_path).parent / "thumbnail_clean.jpg")
+    tt_key = clip.thumb_text_object_key or str(clip_dir / "thumbnail_text.jpg")
+    tc_key = clip.thumb_clean_object_key or str(clip_dir / "thumbnail_clean.jpg")
+    dp_key = getattr(clip, "depth_proxy_object_key", "") or str(clip_dir / "stacked_depth_proxy.mp4")
+    cv_key = getattr(clip, "clean_object_key", None) or str(clip_dir / "clean_reframed.mp4")
+    dm_key = getattr(clip, "depth_matte_object_key", None) or str(clip_dir / "depth_matte.mp4")
     src_key = clip.source_clip_path
 
     # Encode unique job_id:clip_id cleanly for local lookup collision-safety
@@ -67,6 +81,15 @@ def build_clip_signed_urls(
         else "",
         "preview_source_url": storage.get_signed_url(src_key, clip_ref, "source", expires_in=3600, disposition="inline")
         if src_key and storage.backend_name == "local" and Path(src_key).exists()
+        else "",
+        "preview_depth_proxy_url": storage.get_signed_url(dp_key, clip_ref, "depth_proxy", expires_in=3600, disposition="inline")
+        if dp_key and (storage.backend_name != "local" or Path(dp_key).exists())
+        else "",
+        "preview_clean_video_url": storage.get_signed_url(cv_key, clip_ref, "clean_video", expires_in=3600, disposition="inline")
+        if cv_key and (storage.backend_name != "local" or Path(cv_key).exists())
+        else "",
+        "preview_depth_matte_url": storage.get_signed_url(dm_key, clip_ref, "depth_matte", expires_in=3600, disposition="inline")
+        if dm_key and (storage.backend_name != "local" or Path(dm_key).exists())
         else "",
     }
 
@@ -100,6 +123,56 @@ def clip_to_summary(
     )
     signed = build_clip_signed_urls(clip, assets_expired=assets_expired)
 
+    raw_pref = getattr(clip, "preferred_template_ids_json", None)
+    pref_ids: list[str] = []
+    if raw_pref:
+        try:
+            pref_ids = list(json.loads(raw_pref))
+        except Exception:
+            pref_ids = []
+    elif loaded_manifest and loaded_manifest.captions.preferred_template_ids:
+        pref_ids = list(loaded_manifest.captions.preferred_template_ids)
+
+    parsed_plan: TemplateDirectorPlan | None = None
+    raw_plan = getattr(clip, "template_plan_json", None)
+    if raw_plan:
+        try:
+            parsed_plan = TemplateDirectorPlan.model_validate_json(raw_plan)
+        except Exception:
+            parsed_plan = None
+    if parsed_plan is None and loaded_manifest and loaded_manifest.captions.template_plan is not None:
+        parsed_plan = loaded_manifest.captions.template_plan
+
+    parsed_intervals: list[list[float]] = []
+    raw_iv = getattr(clip, "depth_matte_intervals_json", None)
+    if raw_iv:
+        try:
+            parsed_intervals = list(json.loads(raw_iv))
+        except Exception:
+            parsed_intervals = []
+    elif loaded_manifest and loaded_manifest.depth_matte_intervals:
+        parsed_intervals = list(loaded_manifest.depth_matte_intervals)
+
+    parsed_scene_map: SceneLayoutMap | None = None
+    raw_sm = getattr(clip, "scene_layout_map_json", None)
+    if raw_sm:
+        try:
+            parsed_scene_map = SceneLayoutMap.model_validate_json(raw_sm)
+        except Exception:
+            parsed_scene_map = None
+    if parsed_scene_map is None and loaded_manifest and loaded_manifest.scene_layout_map is not None:
+        parsed_scene_map = loaded_manifest.scene_layout_map
+
+    parsed_text_layout: TextLayoutConfig | None = None
+    raw_tl = getattr(clip, "text_layout_json", None)
+    if raw_tl:
+        try:
+            parsed_text_layout = TextLayoutConfig.model_validate_json(raw_tl)
+        except Exception:
+            parsed_text_layout = None
+    if parsed_text_layout is None and loaded_manifest and loaded_manifest.text_layout is not None:
+        parsed_text_layout = loaded_manifest.text_layout
+
     return ClipSummary(
         clip_id=clip.clip_id,
         job_id=clip.job_id,
@@ -123,6 +196,16 @@ def clip_to_summary(
         yt_hashtags=loaded_manifest.yt_hashtags if loaded_manifest else [],
         scraped_tags_used=loaded_manifest.scraped_tags_used if loaded_manifest else [],
         credit_line=loaded_manifest.credit_line if loaded_manifest else "",
+        template_id=(
+            (loaded_manifest.captions.template_id if loaded_manifest else None)
+            or getattr(clip, "template_id", "hormozi_punch")
+        ),
+        template_mode=(
+            getattr(clip, "template_mode", None)
+            or (loaded_manifest.captions.template_mode if loaded_manifest else "single")
+        ),
+        preferred_template_ids=pref_ids,
+        template_plan=parsed_plan,
         render_version=clip.render_version,
         video_url=signed["preview_video_url"] or f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/video?v={clip.render_version}",
         source_url=f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/source",
@@ -155,6 +238,21 @@ def clip_to_summary(
             else ""
         ),
         preview_source_url=signed["preview_source_url"],
+        preview_clean_video_url=signed["preview_clean_video_url"],
+        preview_depth_matte_url=signed["preview_depth_matte_url"],
+        depth_proxy_url=signed["preview_depth_proxy_url"],
+        preview_depth_proxy_url=signed["preview_depth_proxy_url"],
+        nle_unlocked=bool(getattr(clip, "nle_unlocked", False)),
+        depth_mode=getattr(clip, "depth_mode", "selective_burst") or "selective_burst",
+        brand_kit_id=getattr(clip, "brand_kit_id", None) or (loaded_manifest.brand_kit_id if loaded_manifest else None),
+        depth_applied=bool(getattr(clip, "depth_applied", False) or (loaded_manifest.depth_applied if loaded_manifest else False)),
+        depth_fallback_reason=(
+            getattr(clip, "depth_fallback_reason", "")
+            or (loaded_manifest.depth_fallback_reason if loaded_manifest else "")
+        ),
+        depth_matte_intervals=parsed_intervals,
+        scene_layout_map=parsed_scene_map,
+        text_layout=parsed_text_layout,
         assets_expired=assets_expired,
         thumbnail=loaded_manifest.thumbnail if loaded_manifest else None,
         manifest=manifest_obj,
@@ -247,6 +345,27 @@ async def serve_signed_local_media(
         path = Path(clip.source_clip_path)
         media_type = "video/mp4"
         default_name = f"clipu_{clip.job_id}_{clip.clip_id}_source.mp4"
+    elif asset == "depth_proxy":
+        path = Path(
+            getattr(clip, "depth_proxy_object_key", "")
+            or (Path(clip.rendered_path).parent / "stacked_depth_proxy.mp4")
+        )
+        media_type = "video/mp4"
+        default_name = f"clipu_{clip.job_id}_{clip.clip_id}_depth_proxy.mp4"
+    elif asset == "clean_video":
+        path = Path(
+            getattr(clip, "clean_object_key", None)
+            or (Path(clip.rendered_path).parent / "clean_reframed.mp4")
+        )
+        media_type = "video/mp4"
+        default_name = f"clipu_{clip.job_id}_{clip.clip_id}_clean.mp4"
+    elif asset == "depth_matte":
+        path = Path(
+            getattr(clip, "depth_matte_object_key", None)
+            or (Path(clip.rendered_path).parent / "depth_matte.mp4")
+        )
+        media_type = "video/mp4"
+        default_name = f"clipu_{clip.job_id}_{clip.clip_id}_depth_matte.mp4"
     elif asset == "thumb_text":
         path = Path(clip.thumb_text_object_key or (Path(clip.rendered_path).parent / "thumbnail_text.jpg"))
         media_type = "image/jpeg"
@@ -291,6 +410,9 @@ async def get_clip_signed_urls(
         "thumb_text_url": signed["preview_thumb_text_url"],
         "thumb_clean_url": signed["preview_thumb_clean_url"],
         "source_url": signed["preview_source_url"],
+        "depth_proxy_url": signed["preview_depth_proxy_url"],
+        "clean_video_url": signed["preview_clean_video_url"],
+        "depth_matte_url": signed["preview_depth_matte_url"],
         "expires_in": 3600,
     }
 
@@ -363,6 +485,7 @@ def _build_export_zip_sync(
     manifest: ClipManifest | None,
     slug: str,
     storage,
+    include_nle: bool = False,
 ) -> Path:
     tmp_dir = Path(tempfile.mkdtemp(prefix="clipu_kit_"))
     try:
@@ -389,6 +512,26 @@ def _build_export_zip_sync(
         copy_txt = tmp_dir / "post_copy.txt"
         copy_txt.write_text(format_post_copy_txt(manifest, clip), encoding="utf-8")
 
+        nle_files: list[tuple[Path, str]] = []
+        if include_nle:
+            nle_specs = [
+                (getattr(clip, "nle_clean_object_key", ""), f"{slug}_clean.mp4"),
+                (getattr(clip, "nle_matte_object_key", ""), f"{slug}_luma_matte.mp4"),
+                (getattr(clip, "nle_srt_object_key", ""), f"{slug}_captions.srt"),
+                (getattr(clip, "nle_ass_object_key", ""), f"{slug}_captions.ass"),
+                (getattr(clip, "nle_depth_ass_object_key", ""), f"{slug}_depth_hero.ass"),
+            ]
+            for obj_key, arc_name in nle_specs:
+                if not obj_key:
+                    continue
+                local_nle = storage.download_to_path(obj_key, tmp_dir / arc_name)
+                nle_files.append((local_nle, arc_name))
+
+            guide_path = tmp_dir / "NLE_GUIDE.txt"
+            fps_val = float(manifest.output_video.fps) if manifest else 30.0
+            guide_path.write_text(build_nle_guide_txt(slug, fps_val), encoding="utf-8")
+            nle_files.append((guide_path, "NLE_GUIDE.txt"))
+
         with tempfile.NamedTemporaryFile(delete=False, prefix="clipu_bundle_", suffix=".zip") as tf:
             zip_path = Path(tf.name)
 
@@ -399,6 +542,9 @@ def _build_export_zip_sync(
             if local_tc and local_tc.exists():
                 zf.write(local_tc, arcname=f"{slug}_thumbnail_clean.jpg")
             zf.write(copy_txt, arcname="post_copy.txt")
+            for fpath, arc_name in nle_files:
+                if fpath.exists():
+                    zf.write(fpath, arcname=arc_name)
         return zip_path
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -411,10 +557,147 @@ def _unlink_zip_bg(path: Path) -> None:
         pass
 
 
+@downloads_router.post("/clips/{clip_id}/nle-kit", response_model=NleKitResponse)
+async def upgrade_clip_nle_kit(
+    clip_id: str,
+    job_id: str | None = Query(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session=Depends(get_db_session),
+) -> NleKitResponse:
+    """Generate & unlock the Pro Editor NLE Round-Trip Kit (+5 credits for Paid/Pro users)."""
+    clip, job = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id=job_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="These clip assets have expired.")
+
+    tier = (current_user.plan_tier or "free").strip().lower()
+    if tier == "free":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "NLE_REQUIRES_PAID",
+                "message": "Pro Editor NLE Round-Trip Kits require a Starter, Creator, or Pro plan.",
+            },
+        )
+
+    slug = _slugify(clip.hook_title, fallback=f"{job.id}_{clip.clip_id}")
+    bundle_url = f"/api/clips/{clip.clip_id}/bundle?job_id={job.id}&include_nle=true"
+    expected_files = [
+        f"{slug}_clean.mp4",
+        f"{slug}_luma_matte.mp4",
+        f"{slug}_captions.srt",
+        f"{slug}_captions.ass",
+        f"{slug}_depth_hero.ass",
+        "NLE_GUIDE.txt",
+    ]
+    if bool(getattr(clip, "nle_unlocked", False)) and getattr(clip, "nle_clean_object_key", ""):
+        return NleKitResponse(
+            job_id=job.id,
+            clip_id=clip.clip_id,
+            nle_unlocked=True,
+            credits_charged=0,
+            bundle_url=bundle_url,
+            files=expected_files,
+        )
+
+    await debit_clip_nle_credits(current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS)
+    manifest = ClipManifest.load(clip.manifest_path) if Path(clip.manifest_path).exists() else None
+    if manifest is None:
+        await refund_clip_nle_credits(
+            current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS, note="Manifest missing"
+        )
+        raise HTTPException(status_code=404, detail="Clip manifest missing; NLE credits refunded.")
+
+    settings = get_settings()
+    storage = get_storage_backend(settings)
+    clip_dir = Path(clip.rendered_path).parent
+    source_clip_path = Path(clip.source_clip_path)
+
+    try:
+        artifacts = await run_in_threadpool(
+            generate_nle_kit_for_clip,
+            manifest=manifest,
+            source_clip_path=source_clip_path,
+            clip_dir=clip_dir,
+            slug=slug,
+            settings=settings,
+        )
+        clean_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            current_user.id,
+            job.id,
+            clip.clip_id,
+            artifacts.clean_mp4.name,
+            artifacts.clean_mp4,
+            "video/mp4",
+        )
+        matte_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            current_user.id,
+            job.id,
+            clip.clip_id,
+            artifacts.luma_matte_mp4.name,
+            artifacts.luma_matte_mp4,
+            "video/mp4",
+        )
+        srt_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            current_user.id,
+            job.id,
+            clip.clip_id,
+            artifacts.captions_srt.name,
+            artifacts.captions_srt,
+            "text/plain",
+        )
+        ass_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            current_user.id,
+            job.id,
+            clip.clip_id,
+            artifacts.captions_ass.name,
+            artifacts.captions_ass,
+            "text/plain",
+        )
+        depth_ass_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            current_user.id,
+            job.id,
+            clip.clip_id,
+            artifacts.depth_hero_ass.name,
+            artifacts.depth_hero_ass,
+            "text/plain",
+        )
+    except Exception as exc:
+        await refund_clip_nle_credits(
+            current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS, note=str(exc)
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"NLE Round-Trip Kit generation failed (credits refunded): {exc}",
+        ) from exc
+
+    clip.nle_clean_object_key = clean_key
+    clip.nle_matte_object_key = matte_key
+    clip.nle_srt_object_key = srt_key
+    clip.nle_ass_object_key = ass_key
+    clip.nle_depth_ass_object_key = depth_ass_key
+    clip.nle_unlocked = True
+    await session.commit()
+
+    return NleKitResponse(
+        job_id=job.id,
+        clip_id=clip.clip_id,
+        nle_unlocked=True,
+        credits_charged=NLE_UPGRADE_CREDITS,
+        bundle_url=bundle_url,
+        files=expected_files,
+    )
+
+
 @downloads_router.get("/clips/{clip_id}/bundle")
 async def download_creator_export_kit(
     clip_id: str,
     job_id: str | None = Query(default=None),
+    include_nle: bool = Query(default=False),
     current_user: UserRecord = Depends(get_current_user),
     session=Depends(get_db_session),
 ) -> FileResponse:
@@ -425,19 +708,30 @@ async def download_creator_export_kit(
             status_code=status.HTTP_410_GONE,
             detail="These clip assets have expired and been cleaned up.",
         )
+    if include_nle and not bool(getattr(clip, "nle_unlocked", False)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "NLE_NOT_UNLOCKED",
+                "message": "Unlock the Pro NLE Round-Trip Kit on this clip first (+5 credits).",
+            },
+        )
 
     manifest = ClipManifest.load(clip.manifest_path) if Path(clip.manifest_path).exists() else None
     slug = _slugify(clip.hook_title, fallback=f"{job.id}_{clip.clip_id}")
     storage = get_storage_backend()
 
     try:
-        zip_path = await run_in_threadpool(_build_export_zip_sync, clip, manifest, slug, storage)
+        zip_path = await run_in_threadpool(
+            _build_export_zip_sync, clip, manifest, slug, storage, include_nle
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=f"Asset missing while building export kit: {exc}") from exc
 
+    fname = f"{slug}_pro_nle_kit.zip" if include_nle else f"{slug}_export_kit.zip"
     return FileResponse(
         zip_path,
         media_type="application/zip",
-        filename=f"{slug}_export_kit.zip",
+        filename=fname,
         background=BackgroundTask(_unlink_zip_bg, zip_path),
     )

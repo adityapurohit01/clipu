@@ -1,0 +1,327 @@
+"""5-Stage Portrait Matte Temporal Stabilizer & Occlusion Readability Guard."""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from typing import Sequence
+
+import cv2
+import numpy as np
+
+from worker.manifest import DepthHeroBeat, ShotSpec
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class StabilizerResult:
+    mattes_uint8: list[np.ndarray]  # Per-frame (H, W) uint8 full-range 0..255
+    shot_cut_resets: int
+    adjusted_beats: list[DepthHeroBeat]
+
+
+def fast_guided_filter(
+    guide_bgr: np.ndarray,
+    src_alpha: np.ndarray,
+    radius: int = 4,
+    eps: float = 1e-4,
+    subsample: int = 2,
+) -> np.ndarray:
+    """Edge-aware upsampling/refinement using cv2.ximgproc.guidedFilter or pure-OpenCV box-filter fallback."""
+    guide_f = guide_bgr.astype(np.float32) / 255.0
+    src_f = src_alpha.astype(np.float32)
+    if src_f.shape[:2] != guide_f.shape[:2]:
+        src_f = cv2.resize(src_f, (guide_f.shape[1], guide_f.shape[0]), interpolation=cv2.INTER_LINEAR)
+
+    if hasattr(cv2, "ximgproc") and hasattr(cv2.ximgproc, "guidedFilter"):
+        try:
+            out = cv2.ximgproc.guidedFilter(guide=guide_f, src=src_f, radius=radius, eps=eps)
+            return np.clip(out, 0.0, 1.0).astype(np.float32)
+        except Exception:
+            pass
+
+    # Pure-OpenCV Fast Box-Filter Guided Filter (grayscale luminance guide for speed + RAM safety)
+    gray = cv2.cvtColor(guide_f, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    s = max(1, int(subsample))
+    small_w = max(8, w // s)
+    small_h = max(8, h // s)
+    sub_i = cv2.resize(gray, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    sub_p = cv2.resize(src_f, (small_w, small_h), interpolation=cv2.INTER_AREA)
+
+    k = max(3, (2 * max(1, radius // s)) + 1)
+    ksize = (k, k)
+    mean_i = cv2.boxFilter(sub_i, cv2.CV_32F, ksize)
+    mean_p = cv2.boxFilter(sub_p, cv2.CV_32F, ksize)
+    mean_ii = cv2.boxFilter(sub_i * sub_i, cv2.CV_32F, ksize)
+    mean_ip = cv2.boxFilter(sub_i * sub_p, cv2.CV_32F, ksize)
+
+    var_i = mean_ii - mean_i * mean_i
+    cov_ip = mean_ip - mean_i * mean_p
+    a = cov_ip / (var_i + eps)
+    b = mean_p - a * mean_i
+
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, ksize)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, ksize)
+
+    up_a = cv2.resize(mean_a, (w, h), interpolation=cv2.INTER_LINEAR)
+    up_b = cv2.resize(mean_b, (w, h), interpolation=cv2.INTER_LINEAR)
+    return np.clip(up_a * gray + up_b, 0.0, 1.0).astype(np.float32)
+
+
+def is_hard_shot_cut(
+    prev_small_bgr: np.ndarray,
+    curr_small_bgr: np.ndarray,
+    mad_thresh: float = 0.18,
+    hist_thresh: float = 0.35,
+) -> bool:
+    """Detect shot cuts using MAD + Bhattacharyya grayscale histogram distance."""
+    prev_gray = cv2.cvtColor(prev_small_bgr, cv2.COLOR_BGR2GRAY)
+    curr_gray = cv2.cvtColor(curr_small_bgr, cv2.COLOR_BGR2GRAY)
+    mad = float(np.mean(np.abs(curr_gray.astype(np.float32) - prev_gray.astype(np.float32))) / 255.0)
+    if mad >= mad_thresh:
+        return True
+    h1 = cv2.calcHist([prev_gray], [0], None, [32], [0, 256])
+    h2 = cv2.calcHist([curr_gray], [0], None, [32], [0, 256])
+    cv2.normalize(h1, h1)
+    cv2.normalize(h2, h2)
+    bhatt = float(cv2.compareHist(h1, h2, cv2.HISTCMP_BHATTACHARYYA))
+    return bhatt >= hist_thresh
+
+
+def _warp_alpha_by_flow(
+    prev_alpha: np.ndarray,
+    prev_gray_small: np.ndarray,
+    curr_gray_small: np.ndarray,
+    flow_engine: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Warp prev_alpha using DISOpticalFlow and return (warped_alpha, normalized_motion_weight)."""
+    flow_small = flow_engine.calc(prev_gray_small, curr_gray_small, None)
+    mh, mw = prev_alpha.shape[:2]
+    sh, sw = prev_gray_small.shape[:2]
+
+    flow_full = cv2.resize(flow_small, (mw, mh), interpolation=cv2.INTER_LINEAR)
+    flow_full[..., 0] *= float(mw) / max(1, sw)
+    flow_full[..., 1] *= float(mh) / max(1, sh)
+
+    grid_x, grid_y = np.meshgrid(
+        np.arange(mw, dtype=np.float32),
+        np.arange(mh, dtype=np.float32),
+    )
+    map_x = grid_x - flow_full[..., 0]
+    map_y = grid_y - flow_full[..., 1]
+    warped = cv2.remap(
+        prev_alpha.astype(np.float32),
+        map_x,
+        map_y,
+        interpolation=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    mag = np.sqrt(flow_full[..., 0] ** 2 + flow_full[..., 1] ** 2)
+    # Static regions hold stronger EMA memory (w=0.45); fast-moving hands trust raw frame more (w->0.92)
+    blend_w = np.clip(0.45 + 0.47 * (mag / 6.0), 0.45, 0.92).astype(np.float32)
+    return np.clip(warped, 0.0, 1.0), blend_w
+
+
+def _apply_choke_feather_fullrange(
+    alpha_f: np.ndarray,
+    choke_px: int = 0,
+    feather_px: float = 1.5,
+) -> np.ndarray:
+    """Apply choke/dilate, Gaussian feather, noise clamp (<0.04->0, >0.96->1), and 0..255 uint8 remap."""
+    out = np.clip(alpha_f, 0.0, 1.0).astype(np.float32)
+    if choke_px != 0:
+        k = abs(int(choke_px)) * 2 + 1
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+        if choke_px > 0:
+            out = cv2.dilate(out, kernel, iterations=1)
+        else:
+            out = cv2.erode(out, kernel, iterations=1)
+
+    if feather_px > 0.05:
+        out = cv2.GaussianBlur(out, (0, 0), sigmaX=float(feather_px), sigmaY=float(feather_px))
+
+    # Clamp residual matte background/foreground noise & map strictly to full-range 0..255
+    remapped = np.where(
+        out < 0.04,
+        0.0,
+        np.where(out > 0.96, 1.0, (out - 0.04) / 0.92),
+    )
+    return np.clip(np.round(remapped * 255.0), 0, 255).astype(np.uint8)
+
+
+def evaluate_and_adjust_hero_readability(
+    mattes_uint8: Sequence[np.ndarray],
+    fps: float,
+    beats: Sequence[DepthHeroBeat],
+    frame_w: int = 1080,
+    frame_h: int = 1920,
+    hero_band_h: int = 210,
+    hero_y_min: int = 320,
+    hero_y_max: int = 780,
+) -> list[DepthHeroBeat]:
+    """Stage 5 Occlusion Readability Guard: nudge hero y ±80px if overlap >52%, or promote to front if >60% or <5%."""
+    if not beats or not mattes_uint8:
+        return [b.model_copy() for b in beats]
+
+    safe_fps = max(1.0, float(fps or 30.0))
+    total = len(mattes_uint8)
+    x0 = max(0, int(round(frame_w * 0.12)))
+    x1 = min(frame_w, int(round(frame_w * 0.88)))
+    default_center_y = (hero_y_min + hero_y_max) // 2
+
+    def _overlap_for_band(indices: list[int], cy: int) -> float:
+        y0 = max(0, cy - hero_band_h // 2)
+        y1 = min(frame_h, cy + hero_band_h // 2)
+        if y1 <= y0 or x1 <= x0 or not indices:
+            return 0.0
+        ratios: list[float] = []
+        for idx in indices:
+            fg = mattes_uint8[idx][y0:y1, x0:x1] > 127
+            ratios.append(float(np.mean(fg)))
+        return float(np.mean(ratios)) if ratios else 0.0
+
+    adjusted: list[DepthHeroBeat] = []
+    for beat in beats:
+        nb = beat.model_copy()
+        if nb.promote_to_front:
+            adjusted.append(nb)
+            continue
+
+        f0 = max(0, int(np.floor(nb.start_sec * safe_fps)))
+        f1 = min(total - 1, int(np.ceil(nb.end_sec * safe_fps)))
+        sample_step = max(1, (f1 - f0 + 1) // 8)
+        indices = list(range(f0, f1 + 1, sample_step))
+
+        base_cy = nb.y_pos if nb.y_pos is not None else default_center_y
+        base_ov = _overlap_for_band(indices, base_cy)
+
+        if base_ov < 0.05:
+            # No speaker detected behind text -> promote cleanly to front layer
+            nb.promote_to_front = True
+            nb.y_pos = base_cy
+        elif base_ov <= 0.52:
+            nb.y_pos = base_cy
+        else:
+            # Nudge ±80px inside hero_y_min..hero_y_max to keep occlusion readable (<=52%, ideal 15..45%)
+            best_cy = base_cy
+            best_ov = base_ov
+            for delta in (-20, 20, -40, 40, -60, 60, -80, 80):
+                cand_cy = max(hero_y_min + hero_band_h // 4, min(hero_y_max - hero_band_h // 4, base_cy + delta))
+                ov = _overlap_for_band(indices, cand_cy)
+                # Prefer readable candidates (>=5% and <=52%), else lowest overlap
+                if 0.05 <= ov <= 0.52:
+                    best_cy = cand_cy
+                    best_ov = ov
+                    break
+                if ov < best_ov:
+                    best_cy = cand_cy
+                    best_ov = ov
+
+            nb.y_pos = best_cy
+            if best_ov > 0.60 or best_ov < 0.05:
+                nb.promote_to_front = True
+
+        adjusted.append(nb)
+
+    return adjusted
+
+
+def stabilize_matte_sequence(
+    frames_bgr: Sequence[np.ndarray],
+    raw_alphas: Sequence[np.ndarray | None],
+    fps: float,
+    beats: Sequence[DepthHeroBeat],
+    shots: Sequence[ShotSpec] | None = None,
+    matte_choke_px: int = 0,
+    matte_feather_px: float = 1.5,
+) -> StabilizerResult:
+    """Run all 5 matte stabilization stages + occlusion readability guard across a clip frame sequence."""
+    total = len(frames_bgr)
+    if total == 0:
+        return StabilizerResult(mattes_uint8=[], shot_cut_resets=0, adjusted_beats=list(beats))
+
+    out_h, out_w = frames_bgr[0].shape[:2]
+    dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+    shot_cut_frames: set[int] = set()
+    if shots:
+        for s in shots[1:]:
+            shot_cut_frames.add(max(0, int(round(s.start * max(1.0, fps)))))
+
+    mattes_uint8: list[np.ndarray] = []
+    prev_small_bgr: np.ndarray | None = None
+    prev_small_gray: np.ndarray | None = None
+    prev_alpha_model: np.ndarray | None = None
+    prev_idx = -2
+    resets = 0
+
+    for idx in range(total):
+        frame = frames_bgr[idx]
+        raw = raw_alphas[idx] if idx < len(raw_alphas) else None
+        if raw is None:
+            # Inactive non-hero frame -> all-foreground opaque white matte (overlay disabled anyway)
+            mattes_uint8.append(np.full((out_h, out_w), 255, dtype=np.uint8))
+            prev_alpha_model = None
+            prev_small_bgr = None
+            prev_small_gray = None
+            continue
+
+        mh, mw = raw.shape[:2]
+        small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
+        small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+
+        # Stage 1: Shot-Cut Hard Reset (or gap between selective bursts)
+        cut_detected = False
+        if prev_alpha_model is not None:
+            if idx != prev_idx + 1 or idx in shot_cut_frames:
+                cut_detected = True
+            elif prev_small_bgr is not None and is_hard_shot_cut(prev_small_bgr, small_bgr):
+                cut_detected = True
+
+        if cut_detected:
+            prev_alpha_model = None
+            resets += 1
+
+        # Stage 2: Optical-Flow-Warped Adaptive EMA
+        raw_f = np.clip(raw.astype(np.float32), 0.0, 1.0)
+        if prev_alpha_model is not None and prev_small_gray is not None and prev_alpha_model.shape == raw_f.shape:
+            warped_prev, blend_w = _warp_alpha_by_flow(
+                prev_alpha_model,
+                prev_small_gray,
+                small_gray,
+                dis_flow,
+            )
+            stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
+        else:
+            stab_model = raw_f
+
+        prev_alpha_model = stab_model
+        prev_small_bgr = small_bgr
+        prev_small_gray = small_gray
+        prev_idx = idx
+
+        # Stage 3: Edge-Aware Upsampling via Fast Guided Filter
+        guided = fast_guided_filter(frame, stab_model, radius=4, eps=1e-4, subsample=2)
+
+        # Stage 4: Choke / Feather / Full-Range 0..255 uint8 Remap
+        u8 = _apply_choke_feather_fullrange(
+            guided,
+            choke_px=matte_choke_px,
+            feather_px=matte_feather_px,
+        )
+        mattes_uint8.append(u8)
+
+    # Stage 5: Occlusion Readability Guard per hero beat
+    adjusted_beats = evaluate_and_adjust_hero_readability(
+        mattes_uint8=mattes_uint8,
+        fps=fps,
+        beats=beats,
+        frame_w=out_w,
+        frame_h=out_h,
+    )
+    return StabilizerResult(
+        mattes_uint8=mattes_uint8,
+        shot_cut_resets=resets,
+        adjusted_beats=adjusted_beats,
+    )

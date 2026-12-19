@@ -1,22 +1,32 @@
-"""Stage 7a: libass (.ass) Karaoke Caption Generator (Hindi/Devanagari + Hinglish + 2026 Safe Zones)."""
+"""Stage 7a: Devanagari-safe pysubs2 libass (.ass) Motion-Typography & Karaoke Compiler."""
 
 from __future__ import annotations
 
 import json
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pysubs2
 
 from backend.config import Settings, get_settings
-from worker.manifest import CaptionPreset, CaptionWord, ClipManifest
+from worker.manifest import CaptionPreset, CaptionWord, ClipManifest, DepthHeroBeat
+from worker.templates.registry import (
+    CaptionTemplateSpec,
+    hex_to_ass_abgr,
+    resolve_template_for_clip,
+)
 
 logger = logging.getLogger(__name__)
 
 DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+DEVANAGARI_COMBINING_RE = re.compile(
+    r"[\u0900-\u0903\u093A-\u094F\u0951-\u0957\u0962-\u0963\u093C]"
+)
 
 
 @dataclass(frozen=True)
@@ -24,8 +34,8 @@ class CaptionStylePreset:
     name: str
     font_name: str
     font_size: int
-    primary_abgr: str  # Active/spoken karaoke color (&HAABBGGRR)
-    secondary_abgr: str  # Upcoming/unspoken karaoke color (&HAABBGGRR)
+    primary_abgr: str
+    secondary_abgr: str
     outline_abgr: str
     back_abgr: str
     bold: int
@@ -34,13 +44,13 @@ class CaptionStylePreset:
     uppercase: bool
 
 
-# Note: ASS colors are &HAABBGGRR (Alpha, Blue, Green, Red)
+# Backward-compatible export for legacy imports
 PRESETS: dict[CaptionPreset, CaptionStylePreset] = {
     "hormozi_yellow": CaptionStylePreset(
         name="Hormozi Bold Yellow",
         font_name="Anton",
         font_size=72,
-        primary_abgr="&H0000D7FF",  # Gold/Yellow (R=255, G=215, B=0)
+        primary_abgr="&H0000D7FF",
         secondary_abgr="&H00FFFFFF",
         outline_abgr="&H00000000",
         back_abgr="&H80000000",
@@ -66,7 +76,7 @@ PRESETS: dict[CaptionPreset, CaptionStylePreset] = {
         name="Neon Pop",
         font_name="Anton",
         font_size=70,
-        primary_abgr="&H00FFFF00",  # Electric Cyan
+        primary_abgr="&H00FFFF00",
         secondary_abgr="&H00FFFFFF",
         outline_abgr="&H00380028",
         back_abgr="&H80140014",
@@ -79,7 +89,7 @@ PRESETS: dict[CaptionPreset, CaptionStylePreset] = {
         name="Podcast Split Seam",
         font_name="Montserrat",
         font_size=56,
-        primary_abgr="&H0026C7FF",  # Warm Amber
+        primary_abgr="&H0026C7FF",
         secondary_abgr="&H00FFFFFF",
         outline_abgr="&H00000000",
         back_abgr="&HA0000000",
@@ -91,8 +101,13 @@ PRESETS: dict[CaptionPreset, CaptionStylePreset] = {
 }
 
 
+def normalize_nfc(text: str) -> str:
+    """Invariant 1: Normalize all subtitle text to Unicode NFC so Devanagari matras combine properly."""
+    return unicodedata.normalize("NFC", text or "")
+
+
 def contains_devanagari(text: str) -> bool:
-    return bool(DEVANAGARI_RE.search(text))
+    return bool(DEVANAGARI_RE.search(text or ""))
 
 
 def _format_ass_time(seconds: float) -> str:
@@ -108,7 +123,97 @@ def _format_ass_time(seconds: float) -> str:
 
 
 def _escape_ass_text(text: str) -> str:
-    return text.replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+    return normalize_nfc(text).replace("\\", "\\\\").replace("{", "\\{").replace("}", "\\}")
+
+
+def _hex_to_pysubs2_color(hex_color: str, opacity: float = 1.0) -> pysubs2.Color:
+    raw = hex_color.strip().lstrip("#")
+    r = int(raw[0:2], 16)
+    g = int(raw[2:4], 16)
+    b = int(raw[4:6], 16)
+    a = int(round((1.0 - max(0.0, min(1.0, opacity))) * 255))
+    return pysubs2.Color(r=r, g=g, b=b, a=a)
+
+
+def _apply_case_transform(word: str, mode: str) -> str:
+    clean = normalize_nfc(word)
+    if contains_devanagari(clean):
+        # Devanagari has no letter case; never mutate Unicode codepoints
+        return clean
+    if mode == "upper":
+        return clean.upper()
+    if mode == "lower":
+        return clean.lower()
+    if mode == "sentence":
+        return clean[:1].upper() + clean[1:].lower() if clean else clean
+    return clean
+
+
+def _count_grapheme_bases(word: str) -> int:
+    """Count visual base characters (excluding combining marks/virama) for pill box calibration."""
+    nfc = normalize_nfc(word)
+    stripped = DEVANAGARI_COMBINING_RE.sub("", nfc).replace("\u094D", "")
+    return max(1, len(stripped))
+
+
+def measure_text_box_px(
+    text: str,
+    font_size: int,
+    font_path: Path | None = None,
+    is_upper: bool = False,
+) -> tuple[float, float]:
+    """Measure approximate pixel width/height using uharfbuzz if available, else calibrated metrics."""
+    nfc = normalize_nfc(text)
+    is_dev = contains_devanagari(nfc)
+    if font_path is not None and font_path.exists():
+        try:
+            import uharfbuzz as hb  # type: ignore[import-not-found]
+
+            blob = hb.Blob.from_file_path(str(font_path))
+            face = hb.Face(blob)
+            font = hb.Font(face)
+            upem = face.upem or 1000
+            scale = font_size / float(upem)
+            buf = hb.Buffer()
+            buf.add_str(nfc)
+            buf.guess_segment_properties()
+            hb.shape(font, buf)
+            adv_x = sum(pos.x_advance for pos in (buf.glyph_positions or [])) * scale
+            if adv_x > 0:
+                line_h = font_size * (1.4 if is_dev else 1.18)
+                return adv_x, line_h
+        except Exception:
+            pass
+
+    char_factor = 0.58 if is_dev else (0.62 if is_upper else 0.54)
+    width = 0.0
+    for token in re.split(r"(\s+)", nfc):
+        if not token:
+            continue
+        if token.isspace():
+            width += font_size * 0.28 * len(token)
+        else:
+            width += _count_grapheme_bases(token) * font_size * char_factor
+    height = font_size * (1.4 if is_dev else 1.18)
+    return max(float(font_size) * 0.75, width), height
+
+
+def _ass_rounded_rect_drawing(x0: int, y0: int, x1: int, y1: int, radius: int) -> str:
+    """Build an ASS \\p1 vector rounded-rectangle Bezier drawing in 1080x1920 pixel space."""
+    w = max(8, x1 - x0)
+    h = max(8, y1 - y0)
+    r = max(2, min(radius, w // 2, h // 2))
+    return (
+        f"m {x0 + r} {y0} "
+        f"l {x1 - r} {y0} "
+        f"b {x1} {y0} {x1} {y0} {x1} {y0 + r} "
+        f"l {x1} {y1 - r} "
+        f"b {x1} {y1} {x1} {y1} {x1 - r} {y1} "
+        f"l {x0 + r} {y1} "
+        f"b {x0} {y1} {x0} {y1} {x0} {y1 - r} "
+        f"l {x0} {y0 + r} "
+        f"b {x0} {y0} {x0} {y0} {x0 + r} {y0}"
+    )
 
 
 def group_words_into_lines(
@@ -117,7 +222,7 @@ def group_words_into_lines(
     max_line_duration: float = 2.0,
     max_gap_sec: float = 0.55,
 ) -> list[list[CaptionWord]]:
-    """Group word timestamps into punchy 2-4 word display lines (supports Hindi danda ।)."""
+    """Group word timestamps into punchy 1-4 word display lines (supports Hindi danda ।)."""
     if not words:
         return []
 
@@ -152,7 +257,8 @@ def group_words_into_lines(
         if (
             len(line) == 1
             and merged
-            and len(merged[-1]) < 4
+            and max_words_per_line >= 3
+            and len(merged[-1]) < max(3, max_words_per_line)
             and (line[0].end - merged[-1][0].start) <= 2.3
         ):
             merged[-1].append(line[0])
@@ -161,14 +267,22 @@ def group_words_into_lines(
     return merged
 
 
-def _resolve_caption_y_for_time(manifest: ClipManifest, t: float) -> int:
+def _resolve_caption_y_for_time(
+    manifest: ClipManifest,
+    t: float,
+    template: CaptionTemplateSpec | None = None,
+) -> int:
     """Resolve safe-zone caption Y coordinate based on active shot layout."""
+    split_y = template.style.split_y if template else 960
+    default_y = template.style.default_y if template else 1150
     for shot in manifest.shots:
         if shot.start <= t <= shot.end:
             if shot.layout == "SPLIT":
-                return 960
-            return max(288, min(1248, shot.caption_y))
-    return 1150
+                return split_y
+            # Keep user override if explicitly tuned away from 1150, otherwise honor template default_y
+            base_y = shot.caption_y if shot.caption_y != 1150 else default_y
+            return max(288, min(1248, base_y))
+    return default_y
 
 
 async def transliterate_words_to_hinglish(
@@ -185,7 +299,7 @@ async def transliterate_words_to_hinglish(
     if not settings.openrouter_api_key and transport is None:
         return words
 
-    source_tokens = [w.word for w in words]
+    source_tokens = [normalize_nfc(w.word) for w in words]
     prompt = (
         "Transliterate each Hindi/Devanagari word into natural Romanized Hinglish (Latin script) "
         "in an exact 1-to-1 JSON array of the EXACT same length. Do not translate meaning, do not "
@@ -247,95 +361,815 @@ async def transliterate_words_to_hinglish(
         return words
 
 
+def _pick_depth_headline(manifest: ClipManifest, words: list[CaptionWord]) -> str:
+    raw = normalize_nfc((manifest.on_screen_hook or manifest.hook_title or "").strip())
+    if raw:
+        tokens = raw.split()
+        return " ".join(tokens[:3])
+    emph = [normalize_nfc(w.word) for w in words if w.emphasis]
+    if emph:
+        return " ".join(emph[:2])
+    if words:
+        return " ".join(normalize_nfc(w.word) for w in words[:2])
+    return ""
+
+
+def _build_depth_ssa_style(
+    template: CaptionTemplateSpec,
+    overrides: dict[str, Any],
+    has_dev: bool,
+    hero_scale: float,
+    opacity: float = 0.96,
+    variant_override: str | None = None,
+) -> pysubs2.SSAStyle:
+    depth = template.depth
+    variant_key = str(variant_override or overrides.get("variant") or "monument").lower()
+    variant_cfg = depth.variants.get(variant_key, {}) if (depth and depth.variants) else {}
+    if depth is not None:
+        if has_dev:
+            hero_font = str(variant_cfg.get("devanagari_hero_font") or depth.devanagari_hero_font)
+            hero_size = depth.devanagari_hero_size
+        else:
+            hero_font = str(variant_cfg.get("latin_hero_font") or depth.latin_hero_font)
+            hero_size = depth.latin_hero_size
+        hero_hex = str(variant_cfg.get("accent_hex") or depth.hero_colors_hex[0])
+    else:
+        hero_font = template.devanagari.font_name if has_dev else template.latin.font_name
+        hero_size = 220
+        hero_hex = template.colors.accent_hex
+
+    return pysubs2.SSAStyle(
+        fontname=hero_font,
+        fontsize=float(round(hero_size * hero_scale)),
+        primarycolor=_hex_to_pysubs2_color(hero_hex, opacity),
+        secondarycolor=_hex_to_pysubs2_color(hero_hex, opacity),
+        outlinecolor=_hex_to_pysubs2_color("#000000", 0.85),
+        backcolor=_hex_to_pysubs2_color("#000000", 0.5),
+        bold=True,
+        spacing=0.0,
+        borderstyle=1,
+        outline=4.0,
+        shadow=4.0,
+        alignment=pysubs2.Alignment.MIDDLE_CENTER,
+        marginl=80,
+        marginr=80,
+        marginv=0,
+    )
+
+
+def generate_depth_hero_ass(
+    manifest: ClipManifest,
+    output_path: Path,
+    beats: list[DepthHeroBeat] | None = None,
+) -> Path:
+    """Compile depth_hero.ass with ONLY behind-speaker hero beats (supports multi-template Director beats)."""
+    overrides = dict(manifest.captions.template_overrides or {})
+    default_tpl = resolve_template_for_clip(manifest.captions.template_id, manifest.captions.preset, overrides)
+    tl = getattr(manifest, "text_layout", None)
+    raw_beats = beats if beats is not None else manifest.depth_hero_beats
+    if not raw_beats and tl is not None and tl.depth_beats:
+        raw_beats = [
+            DepthHeroBeat(
+                text=" ".join(ln for ln in tb.lines if ln.strip()),
+                start_sec=tb.start_sec,
+                end_sec=tb.end_sec,
+                emphasis=tb.emphasis,
+                template_id=tb.template_id,
+                variant=tb.variant,
+                y_pos=tb.y_px,
+                promote_to_front=(tb.promote_to_front or tb.layer == "front"),
+            )
+            for tb in tl.depth_beats
+            if any(ln.strip() for ln in tb.lines)
+        ]
+    target_beats = [b for b in raw_beats if not b.promote_to_front]
+    has_dev = any(contains_devanagari(b.text) for b in target_beats)
+
+    subs = pysubs2.SSAFile()
+    subs.info["ScriptType"] = "v4.00+"
+    subs.info["PlayResX"] = str(manifest.output_video.width)
+    subs.info["PlayResY"] = str(manifest.output_video.height)
+    subs.info["WrapStyle"] = "2"
+    subs.info["ScaledBorderAndShadow"] = "yes"
+
+    hero_scale = max(0.5, min(2.0, float(getattr(manifest, "hero_scale", 1.0) or 1.0)))
+    hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
+    subs.styles["DepthHero"] = _build_depth_ssa_style(default_tpl, overrides, has_dev, hero_scale, opacity=0.96)
+
+    # Prefer canonical interactive text_layout depth_beats if caller did not pass explicit overrides
+    tl = getattr(manifest, "text_layout", None)
+    tl_beats_by_span: dict[tuple[int, int], Any] = {}
+    if tl is not None and tl.depth_beats:
+        for tb in tl.depth_beats:
+            tl_beats_by_span[(int(round(tb.start_sec * 10)), int(round(tb.end_sec * 10)))] = tb
+
+    for beat in target_beats:
+        tl_match = tl_beats_by_span.get((int(round(beat.start_sec * 10)), int(round(beat.end_sec * 10))))
+        beat_tpl = (
+            resolve_template_for_clip(
+                (tl_match.template_id if tl_match else beat.template_id),
+                manifest.captions.preset,
+                overrides,
+            )
+            if (beat.template_id or (tl_match and tl_match.template_id))
+            else default_tpl
+        )
+        eff_var = tl_match.variant if (tl_match and tl_match.variant) else beat.variant
+        style_name = "DepthHero"
+        if beat.template_id or eff_var or (tl_match and tl_match.template_id):
+            style_name = f"DepthHero_{beat_tpl.template_id}_{eff_var or 'default'}"
+            if style_name not in subs.styles:
+                subs.styles[style_name] = _build_depth_ssa_style(
+                    beat_tpl,
+                    overrides,
+                    has_dev or contains_devanagari(beat.text),
+                    hero_scale,
+                    opacity=0.96,
+                    variant_override=eff_var,
+                )
+
+        b_depth = beat_tpl.depth
+        slam = max(60, b_depth.slam_ms) if b_depth is not None else 180
+        default_y = ((b_depth.hero_y_min + b_depth.hero_y_max) // 2) if b_depth is not None else 550
+        raw_lines = (tl_match.lines if (tl_match and tl_match.lines) else [beat.text])
+        txt_lines = [_escape_ass_text(_apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform)) for ln in raw_lines if ln.strip()]
+        txt = r"\N".join(txt_lines)
+        cx = int(tl_match.x_px) if tl_match is not None else 504
+        base_cy = int(tl_match.y_px) if tl_match is not None else (beat.y_pos if beat.y_pos is not None else default_y)
+        cy = max(160, min(1450, base_cy if tl_match is not None else (base_cy + hero_y_offset)))
+        scale_pct = int(round(max(0.5, min(2.0, float(tl_match.scale if tl_match is not None else 1.0))) * 100))
+        rot_tag = f"\\frz{-float(tl_match.rotation_deg):.1f}" if (tl_match is not None and abs(float(tl_match.rotation_deg)) > 0.05) else ""
+        fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
+        start_pct = max(50, int(round(scale_pct * 0.90)))
+        subs.events.append(
+            pysubs2.SSAEvent(
+                layer=0,
+                start=int(round(max(0.0, beat.start_sec) * 1000)),
+                end=int(round(max(beat.start_sec + 0.05, beat.end_sec) * 1000)),
+                style=style_name,
+                text=f"{{\\an5{fsp}{rot_tag}\\pos({cx},{cy})\\fscx{start_pct}\\fscy{start_pct}\\t(0,{slam},\\fscx{scale_pct}\\fscy{scale_pct})}}{txt}",
+            )
+        )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(subs.to_string("ass"), encoding="utf-8")
+    return output_path
+
+
+def _register_foreground_template_styles(
+    subs: pysubs2.SSAFile,
+    *,
+    karaoke_style_name: str,
+    pill_style_name: str,
+    tpl: CaptionTemplateSpec,
+    has_devanagari: bool,
+) -> tuple[str, int, Any]:
+    """Register Karaoke + PillBox ASS styles for one template (Devanagari-safe +10% & \\fsp0)."""
+    font_layer = tpl.devanagari if has_devanagari else tpl.latin
+    karaoke_font = font_layer.font_name
+    karaoke_size = font_layer.font_size
+    if has_devanagari:
+        karaoke_size = max(karaoke_size, int(round(tpl.latin.font_size * 1.10)))
+
+    active_color = _hex_to_pysubs2_color(tpl.colors.active_hex, 1.0)
+    base_color = _hex_to_pysubs2_color(tpl.colors.primary_hex, tpl.colors.base_opacity)
+    outline_color = _hex_to_pysubs2_color(tpl.colors.outline_hex, 1.0)
+    shadow_color = _hex_to_pysubs2_color(tpl.colors.shadow_hex, 0.72)
+
+    subs.styles[karaoke_style_name] = pysubs2.SSAStyle(
+        fontname=karaoke_font,
+        fontsize=float(karaoke_size),
+        primarycolor=active_color,
+        secondarycolor=base_color,
+        outlinecolor=outline_color,
+        backcolor=shadow_color,
+        bold=(font_layer.bold != 0),
+        italic=(font_layer.italic != 0),
+        scalex=100.0,
+        scaley=100.0,
+        spacing=0.0,  # Invariant 3: \fsp0 so Devanagari shirorekha never fractures
+        borderstyle=1,
+        outline=float(tpl.style.outline),
+        shadow=float(tpl.style.shadow),
+        alignment=pysubs2.Alignment.MIDDLE_CENTER,
+        marginl=125,
+        marginr=305,
+        marginv=0,
+    )
+
+    subs.styles[pill_style_name] = pysubs2.SSAStyle(
+        fontname=karaoke_font,
+        fontsize=float(karaoke_size),
+        primarycolor=_hex_to_pysubs2_color(tpl.colors.pill_bg_hex or "#171614", tpl.colors.pill_bg_opacity or 0.9),
+        secondarycolor=_hex_to_pysubs2_color("#000000", 0.0),
+        outlinecolor=_hex_to_pysubs2_color("#000000", 0.0),
+        backcolor=_hex_to_pysubs2_color("#000000", 0.0),
+        borderstyle=1,
+        outline=0.0,
+        shadow=0.0,
+        alignment=pysubs2.Alignment.TOP_LEFT,
+        marginl=0,
+        marginr=0,
+        marginv=0,
+    )
+    return karaoke_font, karaoke_size, font_layer
+
+
 def generate_ass_subtitles(
     manifest: ClipManifest,
     output_path: Path,
     remapped_words: list[CaptionWord] | None = None,
     watermark: bool | None = None,
+    fonts_dir: Path | None = None,
+    include_depth_hero: bool = True,
+    promoted_beats: list[DepthHeroBeat] | None = None,
 ) -> Path:
-    """Generate a libass .ass subtitle file with cumulative {\\k<cs>} timing, hook banner, watermark, and Devanagari font switching."""
-    preset = PRESETS.get(manifest.captions.preset, PRESETS["hormozi_yellow"])
-    words = remapped_words if remapped_words is not None else manifest.captions.words
+    """Compile a Devanagari-safe pysubs2 .ass file supporting all 10 templates, \\p1 pill boxes, depth hero & watermark."""
+    raw_words = remapped_words if remapped_words is not None else manifest.captions.words
+    words = [
+        CaptionWord(
+            id=w.id,
+            word=normalize_nfc(w.word),
+            start=w.start,
+            end=w.end,
+            emphasis=w.emphasis,
+        )
+        for w in raw_words
+    ]
     is_wm = manifest.watermark if watermark is None else bool(watermark)
+
+    # Resolve template (preserving legacy #FFD700 gold for pure hormozi_yellow without template_id)
+    plan = getattr(manifest.captions, "template_plan", None)
+    explicit_tid = manifest.captions.template_id
+    if explicit_tid == "auto" and plan is not None:
+        explicit_tid = plan.body_template_id
+    elif explicit_tid == "auto":
+        explicit_tid = None
+
+    overrides = dict(manifest.captions.template_overrides or {})
+    if not explicit_tid and manifest.captions.preset == "hormozi_yellow" and "colors" not in overrides:
+        overrides.setdefault("colors", {})["active_hex"] = "#FFD700"
+    template = resolve_template_for_clip(explicit_tid, manifest.captions.preset, overrides)
 
     banner_text = ""
     if manifest.show_hook_banner and (manifest.on_screen_hook or "").strip():
-        banner_text = manifest.on_screen_hook.strip()
+        banner_text = normalize_nfc(manifest.on_screen_hook.strip())
     elif manifest.hook_title_enabled and (manifest.hook_title or "").strip():
-        banner_text = manifest.hook_title.strip()
+        banner_text = normalize_nfc(manifest.hook_title.strip())
 
     has_devanagari = any(contains_devanagari(w.word) for w in words) or contains_devanagari(banner_text)
-    karaoke_font = "Noto Sans Devanagari" if has_devanagari else preset.font_name
-    hook_font = "Noto Sans Devanagari" if contains_devanagari(banner_text) else "Montserrat"
+    hook_font = "Noto Sans Devanagari" if has_devanagari else "Montserrat"
+    resolved_fonts_dir = fonts_dir or get_settings().assets_fonts_dir
 
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {manifest.output_video.width}
-PlayResY: {manifest.output_video.height}
-WrapStyle: 2
-ScaledBorderAndShadow: yes
+    subs = pysubs2.SSAFile()
+    subs.info["ScriptType"] = "v4.00+"
+    subs.info["PlayResX"] = str(manifest.output_video.width)
+    subs.info["PlayResY"] = str(manifest.output_video.height)
+    subs.info["WrapStyle"] = "2"
+    subs.info["ScaledBorderAndShadow"] = "yes"
 
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Karaoke,{karaoke_font},{preset.font_size},{preset.primary_abgr},{preset.secondary_abgr},{preset.outline_abgr},{preset.back_abgr},{preset.bold},0,0,0,100,100,0,0,1,{preset.outline},{preset.shadow},5,125,305,0,1
-Style: HookBanner,{hook_font},44,&H00FFFFFF,&H00FFFFFF,&H00000000,&HC8101010,-1,0,0,0,100,100,0,0,3,12,0,8,125,200,310,1
-Style: Watermark,Montserrat,26,&H75FFFFFF,&H75FFFFFF,&H88000000,&H50000000,-1,0,0,0,100,100,0,0,1,2,0,9,30,45,30,1
+    # Always register default "Karaoke" and "PillBox" styles for backward compatibility
+    _register_foreground_template_styles(
+        subs,
+        karaoke_style_name="Karaoke",
+        pill_style_name="PillBox",
+        tpl=template,
+        has_devanagari=has_devanagari,
+    )
 
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
+    subs.styles["HookBanner"] = pysubs2.SSAStyle(
+        fontname=hook_font,
+        fontsize=44.0,
+        primarycolor=_hex_to_pysubs2_color("#FFFFFF", 1.0),
+        secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 1.0),
+        outlinecolor=_hex_to_pysubs2_color("#000000", 1.0),
+        backcolor=_hex_to_pysubs2_color("#101010", 0.78),
+        bold=True,
+        spacing=0.0,
+        borderstyle=3,
+        outline=12.0,
+        shadow=0.0,
+        alignment=pysubs2.Alignment.TOP_CENTER,
+        marginl=125,
+        marginr=200,
+        marginv=310,
+    )
 
-    events: list[str] = []
+    subs.styles["Watermark"] = pysubs2.SSAStyle(
+        fontname="Montserrat",
+        fontsize=26.0,
+        primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.54),
+        secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.54),
+        outlinecolor=_hex_to_pysubs2_color("#000000", 0.47),
+        backcolor=_hex_to_pysubs2_color("#000000", 0.69),
+        bold=True,
+        spacing=0.0,
+        borderstyle=1,
+        outline=2.0,
+        shadow=0.0,
+        alignment=pysubs2.Alignment.TOP_RIGHT,
+        marginl=30,
+        marginr=45,
+        marginv=30,
+    )
 
-    if is_wm:
-        wm_end = max([s.end for s in manifest.shots], default=5.0)
-        events.append(
-            f"Dialogue: 2,{_format_ass_time(0.0)},{_format_ass_time(wm_end)},"
-            f"Watermark,,0,0,0,,{{\\an9\\pos(1035,190)}}Made with Clipu"
+    hero_scale = max(0.5, min(2.0, float(getattr(manifest, "hero_scale", 1.0) or 1.0)))
+    if template.style.has_depth_hero and template.depth is not None:
+        subs.styles["DepthHero"] = _build_depth_ssa_style(template, overrides, has_devanagari, hero_scale, opacity=0.92)
+
+    def _add_event(layer: int, start_s: float, end_s: float, style: str, text: str) -> None:
+        subs.events.append(
+            pysubs2.SSAEvent(
+                layer=layer,
+                start=int(round(max(0.0, start_s) * 1000)),
+                end=int(round(max(start_s + 0.02, end_s) * 1000)),
+                style=style,
+                text=text,
+            )
         )
 
-    if banner_text:
+    # Free-tier top-right watermark inside safe zone
+    if is_wm:
+        wm_end = max([s.end for s in manifest.shots], default=5.0)
+        _add_event(2, 0.0, wm_end, "Watermark", r"{\an9\pos(1035,190)}Made with Clipu")
+
+    # Depth Hero Layer (y=320..780 band; or promoted foreground beats when occlusion guard / fallback runs)
+    tl_cfg = getattr(manifest, "text_layout", None)
+    tl_depth_by_span = {}
+    if tl_cfg is not None and tl_cfg.depth_beats:
+        for tb in tl_cfg.depth_beats:
+            tl_depth_by_span[(int(round(tb.start_sec * 10)), int(round(tb.end_sec * 10)))] = tb
+
+    effective_beats_for_front: list[DepthHeroBeat] = list(promoted_beats or [])
+    if not effective_beats_for_front and tl_cfg is not None and tl_cfg.depth_beats:
+        effective_beats_for_front = [
+            DepthHeroBeat(
+                text=" ".join(ln for ln in tb.lines if ln.strip()),
+                start_sec=tb.start_sec,
+                end_sec=tb.end_sec,
+                emphasis=tb.emphasis,
+                template_id=tb.template_id,
+                variant=tb.variant,
+                y_pos=tb.y_px,
+                promote_to_front=(tb.promote_to_front or tb.layer == "front"),
+            )
+            for tb in tl_cfg.depth_beats
+            if any(ln.strip() for ln in tb.lines)
+        ]
+    elif not effective_beats_for_front and manifest.depth_hero_beats:
+        effective_beats_for_front = list(manifest.depth_hero_beats)
+    elif not effective_beats_for_front and plan is not None and plan.depth_beats:
+        effective_beats_for_front = [
+            DepthHeroBeat(
+                text=b.text,
+                start_sec=b.start_sec,
+                end_sec=b.end_sec,
+                emphasis=b.emphasis,
+                template_id=b.template_id,
+                variant=b.variant,
+            )
+            for b in plan.depth_beats
+        ]
+
+    has_opening_depth = False
+    if effective_beats_for_front:
+        beats_to_render = (
+            effective_beats_for_front
+            if include_depth_hero
+            else [b for b in effective_beats_for_front if b.promote_to_front]
+        )
+        has_opening_depth = any(b.start_sec < 1.5 for b in effective_beats_for_front)
+        for beat in beats_to_render:
+            tl_b = tl_depth_by_span.get((int(round(beat.start_sec * 10)), int(round(beat.end_sec * 10))))
+            beat_tpl = (
+                resolve_template_for_clip(
+                    (tl_b.template_id if tl_b else beat.template_id),
+                    manifest.captions.preset,
+                    overrides,
+                )
+                if (beat.template_id or (tl_b and tl_b.template_id))
+                else template
+            )
+            eff_var = tl_b.variant if (tl_b and tl_b.variant) else beat.variant
+            d_style = "DepthHero"
+            if beat.template_id or eff_var or (tl_b and tl_b.template_id) or d_style not in subs.styles:
+                d_style = f"DepthHero_{beat_tpl.template_id}_{eff_var or 'default'}"
+                if d_style not in subs.styles:
+                    subs.styles[d_style] = _build_depth_ssa_style(
+                        beat_tpl,
+                        overrides,
+                        has_devanagari or contains_devanagari(beat.text),
+                        hero_scale,
+                        opacity=0.92,
+                        variant_override=eff_var,
+                    )
+            b_depth = beat_tpl.depth
+            slam = max(60, b_depth.slam_ms) if b_depth is not None else 180
+            default_y = ((b_depth.hero_y_min + b_depth.hero_y_max) // 2) if b_depth is not None else 550
+            hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
+            raw_lines = tl_b.lines if (tl_b and tl_b.lines) else [beat.text]
+            txt = r"\N".join(
+                _escape_ass_text(_apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform))
+                for ln in raw_lines
+                if ln.strip()
+            )
+            cx = int(tl_b.x_px) if tl_b is not None else 504
+            cy = (
+                max(160, min(1450, int(tl_b.y_px)))
+                if tl_b is not None
+                else max(160, min(1450, (beat.y_pos if beat.y_pos is not None else default_y) + hero_y_offset))
+            )
+            b_scale_pct = int(round(max(0.5, min(2.0, float(tl_b.scale if tl_b is not None else 1.0))) * 100))
+            b_start_pct = max(50, int(round(b_scale_pct * 0.90)))
+            b_rot = f"\\frz{-float(tl_b.rotation_deg):.1f}" if (tl_b is not None and abs(float(tl_b.rotation_deg)) > 0.05) else ""
+            fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
+            _add_event(
+                1,
+                beat.start_sec,
+                beat.end_sec,
+                d_style,
+                f"{{\\an5{fsp}{b_rot}\\pos({cx},{cy})\\fscx{b_start_pct}\\fscy{b_start_pct}\\t(0,{slam},\\fscx{b_scale_pct}\\fscy{b_scale_pct})}}{txt}",
+            )
+    elif include_depth_hero and template.style.has_depth_hero and template.depth is not None:
+        has_opening_depth = True
+        slam = max(60, template.depth.slam_ms)
+        hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
+        default_hero_y = max(160, min(1450, ((template.depth.hero_y_min + template.depth.hero_y_max) // 2) + hero_y_offset))
+        headline = _pick_depth_headline(manifest, words)
+        if headline:
+            hero_text = _apply_case_transform(headline, template.case_transform)
+            hero_end = min(3.5, max([s.end for s in manifest.shots], default=3.5))
+            fsp = r"\fsp0" if contains_devanagari(hero_text) else ""
+            _add_event(
+                0,
+                0.0,
+                hero_end,
+                "DepthHero",
+                f"{{\\an5\\pos(504,{default_hero_y}){fsp}\\fscx90\\fscy90\\t(0,{slam},\\fscx100\\fscy100)}}{_escape_ass_text(hero_text)}",
+            )
+
+    # 3.5s Top Hook / Teaser Banner (suppressed if an opening depth hero occupies the upper safe zone)
+    if banner_text and not template.style.has_depth_hero and not has_opening_depth:
         clip_end = max([s.end for s in manifest.shots], default=3.5)
         banner_end = min(clip_end, 3.5)
         first_layout = manifest.shots[0].layout if manifest.shots else "TRACK"
-        # Position cleanly inside x: 120..888 (centered at x=504)
-        # SPLIT uses y=820 cleanly above the y=960 seam; others use y=310 inside top safe zone >=288
         banner_y = 820 if first_layout == "SPLIT" else 310
         banner_esc = _escape_ass_text(banner_text)
-        events.append(
-            f"Dialogue: 1,{_format_ass_time(0.0)},{_format_ass_time(banner_end)},"
-            f"HookBanner,,0,0,0,,{{\\an8\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}"
+        fsp = r"\fsp0" if contains_devanagari(banner_text) else ""
+        _add_event(
+            1,
+            0.0,
+            banner_end,
+            "HookBanner",
+            f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
         )
 
-    if manifest.captions.enabled and words:
-        lines = group_words_into_lines(words)
-        for line_idx, line in enumerate(lines):
-            line_start = line[0].start
-            next_line_start = (
-                lines[line_idx + 1][0].start if line_idx + 1 < len(lines) else line[-1].end + 0.15
-            )
-            line_end = min(max(line[-1].end, line_start + 0.2), max(line[-1].end + 0.15, next_line_start))
-            cap_y = _resolve_caption_y_for_time(manifest, (line_start + line_end) / 2.0)
+    # Foreground Karaoke / Pill-Box / Motion-Typography Captions
+    if manifest.captions.enabled and tl_cfg is not None and tl_cfg.foreground_cues:
+        # Canonical interactive text_layout execution path (exact x_px, y_px, scale, rotation_deg, lines \N)
+        global_word_idx = 0
+        for cue in tl_cfg.foreground_cues:
+            cue_ov = dict(overrides)
+            if cue.variant:
+                cue_ov["variant"] = cue.variant
+            seg_tpl = resolve_template_for_clip(cue.template_id, manifest.captions.preset, cue_ov)
+            k_style_name = f"Karaoke_{seg_tpl.template_id}_{cue.variant or 'std'}"
+            p_style_name = f"PillBox_{seg_tpl.template_id}_{cue.variant or 'std'}"
+            if k_style_name not in subs.styles:
+                _register_foreground_template_styles(
+                    subs,
+                    karaoke_style_name=k_style_name,
+                    pill_style_name=p_style_name,
+                    tpl=seg_tpl,
+                    has_devanagari=has_devanagari,
+                )
+            seg_font_layer = seg_tpl.devanagari if has_devanagari else seg_tpl.latin
+            seg_karaoke_font = seg_font_layer.font_name
+            seg_karaoke_size = seg_font_layer.font_size
+            if has_devanagari:
+                seg_karaoke_size = max(seg_karaoke_size, int(round(seg_tpl.latin.font_size * 1.10)))
+            seg_font_path = resolved_fonts_dir / seg_font_layer.font_file
 
-            k_tokens: list[str] = []
-            for w_idx, w in enumerate(line):
-                next_start = line[w_idx + 1].start if w_idx + 1 < len(line) else line_end
-                dur_sec = max(0.02, next_start - w.start)
-                cs = max(1, int(round(dur_sec * 100)))
-                # Only uppercase Latin text; Devanagari has no case and shouldn't be altered
-                token_text = w.word.upper() if (preset.uppercase and not contains_devanagari(w.word)) else w.word
-                escaped = _escape_ass_text(token_text)
-                if w.emphasis:
-                    k_tokens.append(f"{{\\k{cs}\\fscx110\\fscy110}}{escaped}{{\\fscx100\\fscy100}}")
-                else:
-                    k_tokens.append(f"{{\\k{cs}}}{escaped}")
+            cue_lines = [normalize_nfc(ln.strip()) for ln in (cue.lines or []) if ln.strip()]
+            if not cue_lines and cue.words:
+                cue_lines = [" ".join(normalize_nfc(w.text) for w in cue.words)]
+            if not cue_lines:
+                continue
 
-            body = " ".join(k_tokens)
-            events.append(
-                f"Dialogue: 0,{_format_ass_time(line_start)},{_format_ass_time(line_end)},"
-                f"Karaoke,,0,0,0,,{{\\an5\\pos(450,{cap_y})}}{body}"
-            )
+            cue_is_dev = any(contains_devanagari(ln) for ln in cue_lines) or has_devanagari
+            scale_mult = max(0.5, min(2.0, float(cue.scale or 1.0)))
+            eff_size = int(round(seg_karaoke_size * scale_mult))
+            pad_v = seg_font_layer.pill_pad_v if cue_is_dev else seg_tpl.style.pill_pad_v
+            if cue_is_dev:
+                pad_v = max(18, pad_v)
+            pad_h = seg_tpl.style.pill_pad_h
+
+            center_x = max(60, min(1020, int(cue.x_px)))
+            cap_y = max(180, min(1680, int(cue.y_px)))
+            text_layer = 1 if seg_tpl.style.has_pill_layer else 0
+
+            transformed_lines = [
+                " ".join(_apply_case_transform(tok, seg_tpl.case_transform) for tok in ln.split())
+                for ln in cue_lines
+            ]
+            max_w_px = 0.0
+            total_h_px = 0.0
+            for tln in transformed_lines:
+                lw, lh = measure_text_box_px(
+                    tln,
+                    eff_size,
+                    font_path=seg_font_path,
+                    is_upper=(seg_tpl.case_transform == "upper" and not cue_is_dev),
+                )
+                max_w_px = max(max_w_px, lw)
+                total_h_px += lh
+
+            if seg_tpl.style.has_pill_layer:
+                bg_abgr = hex_to_ass_abgr(
+                    seg_tpl.colors.pill_bg_hex or "#171614",
+                    seg_tpl.colors.pill_bg_opacity or 0.78,
+                )
+                if seg_tpl.style.animation == "pill_box":
+                    palette = seg_tpl.colors.pill_palette_hex or ["#E54826", "#7C3AED", "#2563EB", "#168457"]
+                    bg_abgr = hex_to_ass_abgr(palette[global_word_idx % len(palette)], 0.92)
+                x0 = max(40, int(round(center_x - max_w_px / 2.0 - pad_h)))
+                x1 = min(1040, int(round(center_x + max_w_px / 2.0 + pad_h)))
+                y0 = int(round(cap_y - total_h_px / 2.0 - pad_v))
+                y1 = int(round(cap_y + total_h_px / 2.0 + pad_v))
+                draw_cmd = _ass_rounded_rect_drawing(x0, y0, x1, y1, seg_tpl.style.pill_radius_px or 16)
+                _add_event(
+                    0,
+                    cue.start_sec,
+                    cue.end_sec,
+                    p_style_name,
+                    f"{{\\p1\\an7\\pos(0,0)\\bord0\\shad0\\1c{bg_abgr}}}{draw_cmd}",
+                )
+
+            # Distribute karaoke word timestamps across explicit lines
+            words_queue = list(cue.words or [])
+            w_cursor = 0
+            ass_line_strs: list[str] = []
+            for tln in transformed_lines:
+                tokens = [t for t in tln.split() if t]
+                line_tokens: list[str] = []
+                for tok in tokens:
+                    w_obj = words_queue[w_cursor] if w_cursor < len(words_queue) else None
+                    next_w = words_queue[w_cursor + 1] if (w_cursor + 1) < len(words_queue) else None
+                    if w_obj is not None:
+                        dur_s = max(0.02, (next_w.start_sec if next_w else cue.end_sec) - w_obj.start_sec)
+                        cs = max(1, int(round(dur_s * 100)))
+                        is_emph = w_obj.emphasis
+                    else:
+                        cs = max(5, int(round(((cue.end_sec - cue.start_sec) / max(1, len(tokens))) * 100)))
+                        is_emph = False
+                    esc_tok = _escape_ass_text(tok)
+                    scale_pct_word = seg_tpl.style.active_scale_pct
+                    if seg_tpl.style.animation == "serif_rise" and is_emph and seg_font_layer.emphasis_font_name:
+                        emph_fn = seg_font_layer.emphasis_font_name
+                        emph_fs = seg_font_layer.emphasis_font_size or int(round(seg_karaoke_size * 1.45))
+                        accent_abgr = hex_to_ass_abgr(seg_tpl.colors.active_hex, 1.0)
+                        line_tokens.append(
+                            f"{{\\k{cs}\\fn{emph_fn}\\fs{emph_fs}\\1c{accent_abgr}}}{esc_tok}"
+                            f"{{\\fn{seg_karaoke_font}\\fs{seg_karaoke_size}\\1c{hex_to_ass_abgr(seg_tpl.colors.active_hex, 1.0)}}}"
+                        )
+                    elif seg_tpl.style.animation == "weight_shift" and is_emph and seg_font_layer.emphasis_font_name:
+                        emph_fn = seg_font_layer.emphasis_font_name
+                        emph_fs = seg_font_layer.emphasis_font_size or (seg_karaoke_size + 2)
+                        line_tokens.append(
+                            f"{{\\k{cs}\\fn{emph_fn}\\fs{emph_fs}\\b1}}{esc_tok}"
+                            f"{{\\fn{seg_karaoke_font}\\fs{seg_karaoke_size}\\b0}}"
+                        )
+                    elif seg_tpl.style.animation != "none" and is_emph and scale_pct_word > 100:
+                        line_tokens.append(
+                            f"{{\\k{cs}\\fscx{scale_pct_word}\\fscy{scale_pct_word}}}{esc_tok}{{\\fscx100\\fscy100}}"
+                        )
+                    else:
+                        line_tokens.append(f"{{\\k{cs}}}{esc_tok}")
+                    w_cursor += 1
+                    global_word_idx += 1
+                ass_line_strs.append(" ".join(line_tokens))
+
+            scale_pct = int(round(scale_mult * 100))
+            prefix_tags = ["\\an5", f"\\pos({center_x},{cap_y})"]
+            if cue_is_dev:
+                prefix_tags.append("\\fsp0")
+            if abs(float(cue.rotation_deg)) > 0.05:
+                prefix_tags.append(f"\\frz{-float(cue.rotation_deg):.1f}")
+            if scale_pct != 100:
+                prefix_tags.append(f"\\fscx{scale_pct}\\fscy{scale_pct}")
+            if seg_tpl.style.blur > 0:
+                prefix_tags.append(f"\\blur{seg_tpl.style.blur:g}")
+            if seg_tpl.style.animation == "pop_in" and seg_tpl.style.animation_ms > 0 and scale_pct == 100:
+                ms = seg_tpl.style.animation_ms
+                prefix_tags.append(f"\\fscx92\\fscy92\\t(0,{ms},\\fscx100\\fscy100)")
+            elif seg_tpl.style.animation in ("glow_float", "serif_rise") and seg_tpl.style.animation_ms > 0:
+                prefix_tags.append(f"\\fad({seg_tpl.style.animation_ms},0)")
+
+            prefix = "{" + "".join(prefix_tags) + "}"
+            joined_ass = r"\N".join(ass_line_strs)
+            _add_event(text_layer, cue.start_sec, cue.end_sec, k_style_name, f"{prefix}{joined_ass}")
+
+    elif manifest.captions.enabled and words:
+        fg_segments = list(plan.foreground_segments) if (plan is not None and plan.foreground_segments) else []
+        segment_batches: list[tuple[CaptionTemplateSpec, str, str, list[CaptionWord]]] = []
+
+        if len(fg_segments) > 1:
+            # Partition words by foreground segment so no line crosses a template boundary
+            seg_word_lists: list[list[CaptionWord]] = [[] for _ in fg_segments]
+            for w in words:
+                w_mid = (w.start + w.end) / 2.0
+                matched_idx = len(fg_segments) - 1
+                for idx, seg in enumerate(fg_segments):
+                    if seg.start_sec <= w_mid <= seg.end_sec:
+                        matched_idx = idx
+                        break
+                    if w_mid < seg.start_sec:
+                        matched_idx = idx
+                        break
+                seg_word_lists[matched_idx].append(w)
+
+            for seg, seg_words in zip(fg_segments, seg_word_lists):
+                if not seg_words:
+                    continue
+                seg_ov = dict(overrides)
+                if seg.variant:
+                    seg_ov["variant"] = seg.variant
+                seg_tpl = resolve_template_for_clip(seg.template_id, manifest.captions.preset, seg_ov)
+                k_name = f"Karaoke_{seg_tpl.template_id}_{seg.variant or 'std'}"
+                p_name = f"PillBox_{seg_tpl.template_id}_{seg.variant or 'std'}"
+                if k_name not in subs.styles:
+                    _register_foreground_template_styles(
+                        subs,
+                        karaoke_style_name=k_name,
+                        pill_style_name=p_name,
+                        tpl=seg_tpl,
+                        has_devanagari=has_devanagari,
+                    )
+                segment_batches.append((seg_tpl, k_name, p_name, seg_words))
+        else:
+            single_tpl = template
+            if len(fg_segments) == 1:
+                s0 = fg_segments[0]
+                s_ov = dict(overrides)
+                if s0.variant:
+                    s_ov["variant"] = s0.variant
+                single_tpl = resolve_template_for_clip(s0.template_id, manifest.captions.preset, s_ov)
+                _register_foreground_template_styles(
+                    subs,
+                    karaoke_style_name="Karaoke",
+                    pill_style_name="PillBox",
+                    tpl=single_tpl,
+                    has_devanagari=has_devanagari,
+                )
+            segment_batches.append((single_tpl, "Karaoke", "PillBox", words))
+
+        global_word_idx = 0
+        for seg_tpl, k_style_name, p_style_name, seg_words in segment_batches:
+            seg_font_layer = seg_tpl.devanagari if has_devanagari else seg_tpl.latin
+            seg_karaoke_font = seg_font_layer.font_name
+            seg_karaoke_size = seg_font_layer.font_size
+            if has_devanagari:
+                seg_karaoke_size = max(seg_karaoke_size, int(round(seg_tpl.latin.font_size * 1.10)))
+            seg_font_path = resolved_fonts_dir / seg_font_layer.font_file
+
+            lines = group_words_into_lines(seg_words, max_words_per_line=seg_tpl.max_words_per_line)
+            text_layer = 1 if seg_tpl.style.has_pill_layer else 0
+
+            for line_idx, line in enumerate(lines):
+                line_start = line[0].start
+                next_line_start = (
+                    lines[line_idx + 1][0].start if line_idx + 1 < len(lines) else line[-1].end + 0.15
+                )
+                line_end = min(
+                    max(line[-1].end, line_start + 0.2),
+                    max(line[-1].end + 0.15, next_line_start),
+                )
+                cap_y = _resolve_caption_y_for_time(manifest, (line_start + line_end) / 2.0, template=seg_tpl)
+
+                line_is_dev = any(contains_devanagari(w.word) for w in line)
+                pad_v = seg_font_layer.pill_pad_v if line_is_dev else seg_tpl.style.pill_pad_v
+                if line_is_dev:
+                    pad_v = max(18, pad_v)
+                pad_h = seg_tpl.style.pill_pad_h
+
+                rendered_words = [
+                    _apply_case_transform(w.word, seg_tpl.case_transform) for w in line
+                ]
+                line_plain = " ".join(rendered_words)
+                line_w_px, line_h_px = measure_text_box_px(
+                    line_plain,
+                    seg_karaoke_size,
+                    font_path=seg_font_path,
+                    is_upper=(seg_tpl.case_transform == "upper" and not line_is_dev),
+                )
+                center_x = 450
+
+                # Layer 0: Rounded Pill Boxes (\p1 vector drawings) behind Layer 1 text
+                if seg_tpl.style.has_pill_layer:
+                    if seg_tpl.style.animation == "capsule_slide":
+                        bg_abgr = hex_to_ass_abgr(
+                            seg_tpl.colors.pill_bg_hex or "#171614",
+                            seg_tpl.colors.pill_bg_opacity or 0.78,
+                        )
+                        x0 = max(60, int(round(center_x - line_w_px / 2.0 - pad_h)))
+                        x1 = min(1020, int(round(center_x + line_w_px / 2.0 + pad_h)))
+                        y0 = int(round(cap_y - line_h_px / 2.0 - pad_v))
+                        y1 = int(round(cap_y + line_h_px / 2.0 + pad_v))
+                        draw_cmd = _ass_rounded_rect_drawing(x0, y0, x1, y1, seg_tpl.style.pill_radius_px or 18)
+                        _add_event(
+                            0,
+                            line_start,
+                            line_end,
+                            p_style_name,
+                            f"{{\\p1\\an7\\pos(0,0)\\bord0\\shad0\\1c{bg_abgr}}}{draw_cmd}",
+                        )
+                    elif seg_tpl.style.animation == "pill_box":
+                        word_widths = [
+                            measure_text_box_px(
+                                rw,
+                                seg_karaoke_size,
+                                font_path=seg_font_path,
+                                is_upper=(seg_tpl.case_transform == "upper" and not line_is_dev),
+                            )[0]
+                            for rw in rendered_words
+                        ]
+                        space_w = seg_karaoke_size * 0.28
+                        total_w = sum(word_widths) + space_w * max(0, len(word_widths) - 1)
+                        cursor_x = center_x - total_w / 2.0
+                        palette = seg_tpl.colors.pill_palette_hex or ["#E54826", "#7C3AED", "#2563EB", "#168457"]
+                        for w_idx, w in enumerate(line):
+                            next_start = line[w_idx + 1].start if w_idx + 1 < len(line) else line_end
+                            ww = word_widths[w_idx]
+                            pill_hex = palette[(global_word_idx + w_idx) % len(palette)]
+                            pill_abgr = hex_to_ass_abgr(pill_hex, 0.96)
+                            x0 = max(60, int(round(cursor_x - pad_h * 0.65)))
+                            x1 = min(1020, int(round(cursor_x + ww + pad_h * 0.65)))
+                            y0 = int(round(cap_y - line_h_px / 2.0 - pad_v))
+                            y1 = int(round(cap_y + line_h_px / 2.0 + pad_v))
+                            draw_cmd = _ass_rounded_rect_drawing(
+                                x0, y0, x1, y1, seg_tpl.style.pill_radius_px or 14
+                            )
+                            _add_event(
+                                0,
+                                w.start,
+                                next_start,
+                                p_style_name,
+                                f"{{\\p1\\an7\\pos(0,0)\\bord0\\shad0\\1c{pill_abgr}}}{draw_cmd}",
+                            )
+                            cursor_x += ww + space_w
+
+                # Layer 0 (or Layer 1 when pill box is present): Text tokens with word-boundary tags ONLY
+                k_tokens: list[str] = []
+                for w_idx, w in enumerate(line):
+                    next_start = line[w_idx + 1].start if w_idx + 1 < len(line) else line_end
+                    dur_sec = max(0.02, next_start - w.start)
+                    cs = max(1, int(round(dur_sec * 100)))
+                    token_text = rendered_words[w_idx]
+                    escaped = _escape_ass_text(token_text)
+                    scale_pct = seg_tpl.style.active_scale_pct
+
+                    if seg_tpl.style.animation == "serif_rise" and w.emphasis and seg_font_layer.emphasis_font_name:
+                        emph_fn = seg_font_layer.emphasis_font_name
+                        emph_fs = seg_font_layer.emphasis_font_size or int(round(seg_karaoke_size * 1.45))
+                        accent_abgr = hex_to_ass_abgr(seg_tpl.colors.active_hex, 1.0)
+                        k_tokens.append(
+                            f"{{\\k{cs}\\fn{emph_fn}\\fs{emph_fs}\\1c{accent_abgr}}}{escaped}"
+                            f"{{\\fn{seg_karaoke_font}\\fs{seg_karaoke_size}\\1c{hex_to_ass_abgr(seg_tpl.colors.active_hex, 1.0)}}}"
+                        )
+                    elif seg_tpl.style.animation == "weight_shift" and w.emphasis and seg_font_layer.emphasis_font_name:
+                        emph_fn = seg_font_layer.emphasis_font_name
+                        emph_fs = seg_font_layer.emphasis_font_size or (seg_karaoke_size + 2)
+                        k_tokens.append(
+                            f"{{\\k{cs}\\fn{emph_fn}\\fs{emph_fs}\\b1}}{escaped}"
+                            f"{{\\fn{seg_karaoke_font}\\fs{seg_karaoke_size}\\b0}}"
+                        )
+                    elif seg_tpl.style.animation == "none":
+                        k_tokens.append(f"{{\\k{cs}}}{escaped}")
+                    elif w.emphasis and scale_pct > 100:
+                        k_tokens.append(
+                            f"{{\\k{cs}\\fscx{scale_pct}\\fscy{scale_pct}}}{escaped}{{\\fscx100\\fscy100}}"
+                        )
+                    else:
+                        k_tokens.append(f"{{\\k{cs}}}{escaped}")
+
+                global_word_idx += len(line)
+
+                prefix_tags = ["\\an5", f"\\pos({center_x},{cap_y})"]
+                if line_is_dev or has_devanagari:
+                    prefix_tags.append("\\fsp0")
+                if seg_tpl.style.blur > 0:
+                    prefix_tags.append(f"\\blur{seg_tpl.style.blur:g}")
+                if seg_tpl.style.animation == "pop_in" and seg_tpl.style.animation_ms > 0:
+                    ms = seg_tpl.style.animation_ms
+                    prefix_tags.append(f"\\fscx92\\fscy92\\t(0,{ms},\\fscx100\\fscy100)")
+                elif seg_tpl.style.animation in ("glow_float", "serif_rise") and seg_tpl.style.animation_ms > 0:
+                    prefix_tags.append(f"\\fad({seg_tpl.style.animation_ms},0)")
+
+                prefix = "{" + "".join(prefix_tags) + "}"
+                body = " ".join(k_tokens)
+                _add_event(text_layer, line_start, line_end, k_style_name, f"{prefix}{body}")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    ass_str = subs.to_string("ass")
+    output_path.write_text(ass_str, encoding="utf-8")
     return output_path

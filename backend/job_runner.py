@@ -14,11 +14,12 @@ from sqlalchemy import select
 from backend.billing.credits import refund_job_credits
 from backend.config import CaptionScript, PacingMode, STTMode, get_settings
 from backend.database import ClipRecord, JobRecord, get_session_factory
+from backend.models.saas import UserRecord
 from backend.storage.manager import get_storage_backend
 from worker.compute_adapter import get_compute_profile
 from worker.hardware import log_hardware_profile_once
 from worker.manifest import CaptionPreset
-from worker.pipeline import rerender_clip, run_full_pipeline
+from worker.pipeline import bake_clip, rerender_clip, run_full_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -248,6 +249,17 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             pacing_mode = cast(PacingMode, job.pacing_mode)
             stt_mode = cast(STTMode, job.stt_mode)
             caption_preset = cast(CaptionPreset, job.caption_preset)
+            template_id = getattr(job, "template_id", "hormozi_punch") or "hormozi_punch"
+            template_mode = getattr(job, "template_mode", "single") or "single"
+            raw_pref = getattr(job, "preferred_template_ids_json", None)
+            preferred_template_ids = json.loads(raw_pref) if raw_pref else []
+            user_row = await session.get(UserRecord, user_id) if user_id else None
+            plan_tier = user_row.plan_tier if user_row else "free"
+            raw_overrides = getattr(job, "template_overrides_json", None)
+            template_overrides = json.loads(raw_overrides) if raw_overrides else None
+            brand_kit_id = getattr(job, "brand_kit_id", None)
+            depth_mode = getattr(job, "depth_mode", "selective_burst") or "selective_burst"
+            include_nle_kit = bool(getattr(job, "include_nle_kit", False))
             caption_script = cast(CaptionScript, job.caption_script)
             show_hook_banner = getattr(job, "show_hook_banner", True)
             watermark = getattr(job, "is_watermarked", True)
@@ -269,6 +281,14 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             pacing_mode=pacing_mode,
             stt_mode=stt_mode,
             caption_preset=caption_preset,
+            template_id=template_id,
+            template_mode=template_mode,
+            preferred_template_ids=preferred_template_ids,
+            plan_tier=plan_tier,
+            template_overrides=template_overrides,
+            brand_kit_id=brand_kit_id,
+            depth_mode=depth_mode,
+            include_nle_kit=include_nle_kit,
             caption_script=caption_script,
             show_hook_banner=show_hook_banner,
             watermark=watermark,
@@ -296,22 +316,28 @@ class LocalSequentialJobRunner(JobQueueAdapter):
         storage = get_storage_backend(settings)
         uploaded_keys_by_clip: dict[str, dict[str, str]] = {}
         for out in outputs:
-            if out.uploaded_keys:
-                uploaded_keys_by_clip[out.clip_id] = dict(out.uploaded_keys)
-                continue
-            clip_dir = out.rendered_path.parent
-            t_text = clip_dir / "thumbnail_text.jpg"
-            t_clean = clip_dir / "thumbnail_clean.jpg"
-            keys = await asyncio.to_thread(
-                storage.upload_clip_assets,
-                user_id,
-                job_id,
-                out.clip_id,
-                out.rendered_path,
-                t_text if t_text.exists() else None,
-                t_clean if t_clean.exists() else None,
-            )
-            uploaded_keys_by_clip[out.clip_id] = keys
+            merged_keys = dict(out.uploaded_keys or {})
+            if not merged_keys.get("video_object_key"):
+                clip_dir = out.rendered_path.parent
+                t_text = clip_dir / "thumbnail_text.jpg"
+                t_clean = clip_dir / "thumbnail_clean.jpg"
+                d_proxy = clip_dir / "stacked_depth_proxy.mp4"
+                c_plate = clip_dir / "clean_reframed.mp4"
+                d_matte = clip_dir / "depth_matte.mp4"
+                keys = await asyncio.to_thread(
+                    storage.upload_clip_assets,
+                    user_id,
+                    job_id,
+                    out.clip_id,
+                    out.rendered_path,
+                    t_text if t_text.exists() else None,
+                    t_clean if t_clean.exists() else None,
+                    d_proxy if d_proxy.exists() else None,
+                    c_plate if c_plate.exists() else None,
+                    d_matte if d_matte.exists() else None,
+                )
+                merged_keys.update(keys)
+            uploaded_keys_by_clip[out.clip_id] = merged_keys
 
         async with factory() as session:
             job = await session.get(JobRecord, job_id)
@@ -363,8 +389,54 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                         source_clip_path=str(out.source_clip_path),
                         rendered_path=str(out.rendered_path),
                         video_object_key=keys.get("video_object_key", ""),
+                        clean_object_key=keys.get("clean_object_key") or None,
                         thumb_text_object_key=keys.get("thumb_text_object_key", ""),
                         thumb_clean_object_key=keys.get("thumb_clean_object_key", ""),
+                        depth_proxy_object_key=keys.get("depth_proxy_object_key", ""),
+                        depth_matte_object_key=keys.get("depth_matte_object_key") or None,
+                        depth_matte_intervals_json=(
+                            json.dumps(out.manifest.depth_matte_intervals)
+                            if out.manifest.depth_matte_intervals
+                            else None
+                        ),
+                        scene_layout_map_json=(
+                            out.manifest.scene_layout_map.model_dump_json()
+                            if out.manifest.scene_layout_map is not None
+                            else None
+                        ),
+                        text_layout_json=(
+                            out.manifest.text_layout.model_dump_json()
+                            if out.manifest.text_layout is not None
+                            else None
+                        ),
+                        nle_clean_object_key=keys.get("nle_clean_object_key", ""),
+                        nle_matte_object_key=keys.get("nle_matte_object_key", ""),
+                        nle_srt_object_key=keys.get("nle_srt_object_key", ""),
+                        nle_ass_object_key=keys.get("nle_ass_object_key", ""),
+                        nle_depth_ass_object_key=keys.get("nle_depth_ass_object_key", ""),
+                        nle_unlocked=bool(keys.get("nle_unlocked")),
+                        include_nle_kit=include_nle_kit,
+                        depth_mode=depth_mode,
+                        depth_applied=bool(out.manifest.depth_applied),
+                        depth_fallback_reason=out.manifest.depth_fallback_reason,
+                        brand_kit_id=brand_kit_id,
+                        template_id=out.manifest.captions.template_id,
+                        template_mode=out.manifest.captions.template_mode,
+                        preferred_template_ids_json=(
+                            json.dumps(out.manifest.captions.preferred_template_ids)
+                            if out.manifest.captions.preferred_template_ids
+                            else None
+                        ),
+                        template_plan_json=(
+                            out.manifest.captions.template_plan.model_dump_json()
+                            if out.manifest.captions.template_plan is not None
+                            else None
+                        ),
+                        template_overrides_json=(
+                            json.dumps(out.manifest.captions.template_overrides)
+                            if out.manifest.captions.template_overrides
+                            else raw_overrides
+                        ),
                         render_version=1,
                     )
                 )
@@ -419,6 +491,9 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
     storage = get_storage_backend(settings)
     t_text = clip_dir / "thumbnail_text.jpg"
     t_clean = clip_dir / "thumbnail_clean.jpg"
+    d_proxy = clip_dir / "stacked_depth_proxy.mp4"
+    c_plate = clip_dir / "clean_reframed.mp4"
+    d_matte = clip_dir / "depth_matte.mp4"
     keys = await asyncio.to_thread(
         storage.upload_clip_assets,
         user_id or "default",
@@ -427,6 +502,9 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
         rendered_path,
         t_text if t_text.exists() else None,
         t_clean if t_clean.exists() else None,
+        d_proxy if d_proxy.exists() else None,
+        c_plate if c_plate.exists() else None,
+        d_matte if d_matte.exists() else None,
     )
 
     async with factory() as session:
@@ -445,11 +523,121 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
             clip.social_caption = manifest.social_caption
             if keys.get("video_object_key"):
                 clip.video_object_key = keys["video_object_key"]
+            if keys.get("clean_object_key"):
+                clip.clean_object_key = keys["clean_object_key"]
             if keys.get("thumb_text_object_key"):
                 clip.thumb_text_object_key = keys["thumb_text_object_key"]
             if keys.get("thumb_clean_object_key"):
                 clip.thumb_clean_object_key = keys["thumb_clean_object_key"]
+            if keys.get("depth_proxy_object_key"):
+                clip.depth_proxy_object_key = keys["depth_proxy_object_key"]
+            if keys.get("depth_matte_object_key"):
+                clip.depth_matte_object_key = keys["depth_matte_object_key"]
+            clip.depth_matte_intervals_json = (
+                json.dumps(manifest.depth_matte_intervals)
+                if manifest.depth_matte_intervals
+                else None
+            )
+            clip.scene_layout_map_json = (
+                manifest.scene_layout_map.model_dump_json()
+                if manifest.scene_layout_map is not None
+                else clip.scene_layout_map_json
+            )
+            clip.text_layout_json = (
+                manifest.text_layout.model_dump_json()
+                if manifest.text_layout is not None
+                else clip.text_layout_json
+            )
+            clip.template_id = manifest.captions.template_id or clip.template_id
+            clip.template_mode = manifest.captions.template_mode or "single"
+            clip.preferred_template_ids_json = (
+                json.dumps(manifest.captions.preferred_template_ids)
+                if manifest.captions.preferred_template_ids
+                else None
+            )
+            clip.template_plan_json = (
+                manifest.captions.template_plan.model_dump_json()
+                if manifest.captions.template_plan is not None
+                else None
+            )
+            clip.depth_applied = bool(manifest.depth_applied)
+            clip.depth_fallback_reason = manifest.depth_fallback_reason or ""
+            clip.template_overrides_json = (
+                json.dumps(manifest.captions.template_overrides)
+                if manifest.captions.template_overrides
+                else None
+            )
             clip.render_version += 1
             await session.commit()
             return clip.render_version
     return 1
+
+
+async def run_deferred_bake(
+    job_id: str, clip_id: str, manifest
+) -> tuple[int, bool, list[list[float]]]:
+    """Deferred HD Bake directly over clean_reframed.mp4 (+ depth_matte.mp4), bumping render_version."""
+    settings = get_settings()
+    factory = get_session_factory()
+    user_id = ""
+    async with factory() as session:
+        job = await session.get(JobRecord, job_id)
+        if job:
+            user_id = job.user_id
+            manifest.watermark = bool(job.is_watermarked)
+
+    rendered_path, used_fast, rematted = await asyncio.to_thread(
+        bake_clip, job_id, clip_id, manifest, settings
+    )
+    clip_dir = rendered_path.parent
+    storage = get_storage_backend(settings)
+    d_proxy = clip_dir / "stacked_depth_proxy.mp4"
+    d_matte = clip_dir / "depth_matte.mp4"
+    c_plate = clip_dir / "clean_reframed.mp4"
+    keys = await asyncio.to_thread(
+        storage.upload_clip_assets,
+        user_id or "default",
+        job_id,
+        clip_id,
+        rendered_path,
+        None,
+        None,
+        d_proxy if d_proxy.exists() else None,
+        c_plate if c_plate.exists() else None,
+        d_matte if d_matte.exists() else None,
+    )
+
+    async with factory() as session:
+        clip = (
+            await session.execute(
+                select(ClipRecord).where(
+                    ClipRecord.job_id == job_id,
+                    ClipRecord.clip_id == clip_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if clip:
+            if keys.get("video_object_key"):
+                clip.video_object_key = keys["video_object_key"]
+            if keys.get("clean_object_key"):
+                clip.clean_object_key = keys["clean_object_key"]
+            if keys.get("depth_proxy_object_key"):
+                clip.depth_proxy_object_key = keys["depth_proxy_object_key"]
+            if keys.get("depth_matte_object_key"):
+                clip.depth_matte_object_key = keys["depth_matte_object_key"]
+            clip.depth_matte_intervals_json = (
+                json.dumps(manifest.depth_matte_intervals)
+                if manifest.depth_matte_intervals
+                else None
+            )
+            clip.text_layout_json = (
+                manifest.text_layout.model_dump_json()
+                if manifest.text_layout is not None
+                else clip.text_layout_json
+            )
+            clip.depth_applied = bool(manifest.depth_applied)
+            clip.depth_fallback_reason = manifest.depth_fallback_reason or ""
+            clip.render_version += 1
+            await session.commit()
+            return clip.render_version, used_fast, rematted
+    return 1, used_fast, rematted

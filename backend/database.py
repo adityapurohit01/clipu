@@ -42,6 +42,13 @@ class JobRecord(Base):
     pacing_mode: Mapped[str] = mapped_column(String(32), default="auto_complete", nullable=False)
     stt_mode: Mapped[str] = mapped_column(String(32), default="auto_cheap", nullable=False)
     caption_preset: Mapped[str] = mapped_column(String(32), default="hormozi_yellow", nullable=False)
+    template_id: Mapped[str] = mapped_column(String(48), default="hormozi_punch", nullable=False)
+    template_mode: Mapped[str] = mapped_column(String(24), default="single", nullable=False)
+    preferred_template_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_overrides_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    brand_kit_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    depth_mode: Mapped[str] = mapped_column(String(24), default="selective_burst", nullable=False)
+    include_nle_kit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     caption_script: Mapped[str] = mapped_column(String(16), default="original", nullable=False)
     show_hook_banner: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enable_hook_reordering: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -87,8 +94,30 @@ class ClipRecord(Base):
     source_clip_path: Mapped[str] = mapped_column(Text, nullable=False)
     rendered_path: Mapped[str] = mapped_column(Text, nullable=False)
     video_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    clean_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
     thumb_text_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     thumb_clean_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    depth_proxy_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    depth_matte_object_key: Mapped[str | None] = mapped_column(Text, nullable=True)
+    depth_matte_intervals_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    scene_layout_map_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    text_layout_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    nle_clean_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nle_matte_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nle_srt_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nle_ass_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nle_depth_ass_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    nle_unlocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    include_nle_kit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    depth_mode: Mapped[str] = mapped_column(String(24), default="selective_burst", nullable=False)
+    depth_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    depth_fallback_reason: Mapped[str] = mapped_column(String(128), default="", nullable=False)
+    brand_kit_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    template_id: Mapped[str] = mapped_column(String(48), default="hormozi_punch", nullable=False)
+    template_mode: Mapped[str] = mapped_column(String(24), default="single", nullable=False)
+    preferred_template_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_plan_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    template_overrides_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     render_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -178,6 +207,13 @@ async def _migrate_sqlite_schema(conn) -> None:
         "pacing_mode": "VARCHAR(32) NOT NULL DEFAULT 'auto_complete'",
         "stt_mode": "VARCHAR(32) NOT NULL DEFAULT 'auto_cheap'",
         "caption_preset": "VARCHAR(32) NOT NULL DEFAULT 'hormozi_yellow'",
+        "template_id": "VARCHAR(48) NOT NULL DEFAULT 'hormozi_punch'",
+        "template_mode": "VARCHAR(24) NOT NULL DEFAULT 'single'",
+        "preferred_template_ids_json": "TEXT",
+        "template_overrides_json": "TEXT",
+        "brand_kit_id": "VARCHAR(64)",
+        "depth_mode": "VARCHAR(24) NOT NULL DEFAULT 'selective_burst'",
+        "include_nle_kit": "BOOLEAN NOT NULL DEFAULT 0",
         "caption_script": "VARCHAR(16) NOT NULL DEFAULT 'original'",
         "show_hook_banner": "BOOLEAN NOT NULL DEFAULT 1",
         "enable_hook_reordering": "BOOLEAN NOT NULL DEFAULT 0",
@@ -213,8 +249,30 @@ async def _migrate_sqlite_schema(conn) -> None:
         "payoff_summary": "TEXT NOT NULL DEFAULT ''",
         "duration_sec": "FLOAT NOT NULL DEFAULT 0.0",
         "video_object_key": "TEXT NOT NULL DEFAULT ''",
+        "clean_object_key": "TEXT",
         "thumb_text_object_key": "TEXT NOT NULL DEFAULT ''",
         "thumb_clean_object_key": "TEXT NOT NULL DEFAULT ''",
+        "depth_proxy_object_key": "TEXT NOT NULL DEFAULT ''",
+        "depth_matte_object_key": "TEXT",
+        "depth_matte_intervals_json": "TEXT",
+        "scene_layout_map_json": "TEXT",
+        "text_layout_json": "TEXT",
+        "nle_clean_object_key": "TEXT NOT NULL DEFAULT ''",
+        "nle_matte_object_key": "TEXT NOT NULL DEFAULT ''",
+        "nle_srt_object_key": "TEXT NOT NULL DEFAULT ''",
+        "nle_ass_object_key": "TEXT NOT NULL DEFAULT ''",
+        "nle_depth_ass_object_key": "TEXT NOT NULL DEFAULT ''",
+        "nle_unlocked": "BOOLEAN NOT NULL DEFAULT 0",
+        "include_nle_kit": "BOOLEAN NOT NULL DEFAULT 0",
+        "depth_mode": "VARCHAR(24) NOT NULL DEFAULT 'selective_burst'",
+        "depth_applied": "BOOLEAN NOT NULL DEFAULT 0",
+        "depth_fallback_reason": "VARCHAR(128) NOT NULL DEFAULT ''",
+        "brand_kit_id": "VARCHAR(64)",
+        "template_id": "VARCHAR(48) NOT NULL DEFAULT 'hormozi_punch'",
+        "template_mode": "VARCHAR(24) NOT NULL DEFAULT 'single'",
+        "preferred_template_ids_json": "TEXT",
+        "template_plan_json": "TEXT",
+        "template_overrides_json": "TEXT",
         "updated_at": "DATETIME",
     }
     for col_name, col_def in clip_migrations.items():
@@ -229,9 +287,9 @@ async def init_db() -> None:
         DiscoveredVideoRecord,
         WatchedChannelRecord,
     )
-    from backend.models.saas import CreditTransactionRecord, PaymentOrderRecord, UserRecord
+    from backend.models.saas import BrandKitRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord
 
-    _ = (DiscoveredVideoRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord)
+    _ = (BrandKitRecord, DiscoveredVideoRecord, CreditTransactionRecord, PaymentOrderRecord, UserRecord)
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)

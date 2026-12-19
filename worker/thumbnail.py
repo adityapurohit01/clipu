@@ -227,7 +227,7 @@ def render_thumbnail_overlay(
             "-i",
             str(output_clean_jpg),
             "-vf",
-            f"ass={esc_ass}:fontsdir={esc_fonts}",
+            f"ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex",
             "-frames:v",
             "1",
             "-q:v",

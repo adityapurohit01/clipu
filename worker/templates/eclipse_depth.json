@@ -1,0 +1,79 @@
+{
+  "schema_version": "2.0",
+  "template_id": "eclipse_depth",
+  "name": "Eclipse Depth",
+  "tagline": "240px headline slammed behind the speaker + clean front subtitles.",
+  "tier": "paid",
+  "category": "depth",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "upper",
+  "max_words_per_line": 4,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Inter",
+    "font_file": "Inter-Bold.ttf",
+    "font_size": 68,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.24,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Noto Sans Devanagari",
+    "font_file": "NotoSansDevanagari-Bold.ttf",
+    "font_size": 76,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 18
+  },
+  "colors": {
+    "primary_hex": "#FFFFFF",
+    "active_hex": "#FEF08A",
+    "accent_hex": "#FEF08A",
+    "outline_hex": "#171614",
+    "shadow_hex": "#000000",
+    "base_opacity": 0.85,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 3,
+    "shadow": 2,
+    "blur": 0.0,
+    "active_scale_pct": 100,
+    "animation": "depth_slam",
+    "animation_ms": 180,
+    "pill_radius_px": 0,
+    "pill_pad_h": 20,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": true,
+    "has_top_teaser": false,
+    "default_y": 1160,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": {
+    "hero_y_min": 320,
+    "hero_y_max": 780,
+    "latin_hero_font": "Anton",
+    "latin_hero_size": 240,
+    "devanagari_hero_font": "Teko",
+    "devanagari_hero_size": 250,
+    "hero_colors_hex": [
+      "#FFFFFF",
+      "#FEF08A"
+    ],
+    "slam_ms": 180,
+    "variants": {}
+  },
+  "director_role": "Cinematic behind-speaker hero headline bursts for high-retention hooks and numeric reveals."
+}

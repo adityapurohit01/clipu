@@ -31,6 +31,7 @@ import {
   updateClipManifestAndRerender,
   updateClipThumbnail,
 } from "@/lib/api";
+import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
 import {
   CaptionPreset,
   ClipManifest,
@@ -740,28 +741,36 @@ export default function ClipEditorPage() {
                   />
                 </div>
 
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-[#181715]">Caption Preset</label>
-                  <select
-                    value={manifest.captions.preset}
-                    onChange={(e) =>
-                      setManifest({
-                        ...manifest,
-                        captions: {
-                          ...manifest.captions,
-                          preset: e.target.value as CaptionPreset,
+                <TemplatePickerGrid
+                  compact
+                  selectedTemplateId={manifest.captions.template_id || "hormozi_punch"}
+                  onSelectTemplate={(tid) =>
+                    setManifest({
+                      ...manifest,
+                      captions: {
+                        ...manifest.captions,
+                        template_id: tid,
+                      },
+                    })
+                  }
+                  selectedVariant={
+                    manifest.captions.template_overrides?.variant === "kumar"
+                      ? "kumar"
+                      : "monument"
+                  }
+                  onSelectVariant={(v) =>
+                    setManifest({
+                      ...manifest,
+                      captions: {
+                        ...manifest.captions,
+                        template_overrides: {
+                          ...(manifest.captions.template_overrides || {}),
+                          variant: v,
                         },
-                      })
-                    }
-                    className="w-full rounded-lg border border-[#181715]/15 bg-[#EAE5DC]/70 px-3 py-2 text-xs text-[#181715]"
-                  >
-                    {CAPTION_PRESETS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                      },
+                    })
+                  }
+                />
 
                 <div className="space-y-2 rounded-xl border border-[#181715]/10 bg-[#F5F2EB]/70 p-3">
                   <div className="flex items-center justify-between">

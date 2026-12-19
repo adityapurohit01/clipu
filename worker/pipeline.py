@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import gc
 import logging
 import threading
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from backend.config import (
     HARD_MAX_CLIP_DURATION_SEC,
     SAFE_RENDER_CEILING_SEC,
     CaptionScript,
+    DepthMode,
     PacingMode,
     STTMode,
     Settings,
@@ -24,10 +26,11 @@ from backend.config import (
 from worker.aligner import align_clip_words
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
+from worker.director import plan_clip_templates
 from worker.hardware import HardwareProfile, detect_hardware_profile, log_hardware_profile_once
 from worker.highlights import HighlightCandidate, curate_highlights, slice_winning_clips
 from worker.ingest import MediaMetadata, MediaSourceAdapter, ingest_media, probe_media
-from worker.layout_router import route_shot_layouts
+from worker.layout_router import assess_clip_headroom_portrait, route_shot_layouts
 from worker.manifest import (
     AudioConfig,
     CaptionPreset,
@@ -37,8 +40,9 @@ from worker.manifest import (
     ThumbnailConfig,
     VideoDimensions,
 )
-from worker.renderer import render_clip_from_manifest
+from worker.renderer import bake_clip_from_clean_plate, render_clip_from_manifest
 from worker.shots import detect_shots
+from worker.spatial_layout import build_scene_layout_map, compute_smart_text_layout
 from worker.tracker import track_shot_speakers
 from worker.transcribe import TranscriptResult, transcribe_and_analyze_audio
 
@@ -84,6 +88,15 @@ def _process_single_clip_sync(
     source_clip_path: Path,
     transcript: TranscriptResult,
     caption_preset: CaptionPreset,
+    template_id: str,
+    template_mode: str,
+    preferred_template_ids: list[str],
+    plan_tier: str,
+    source_category: str,
+    template_overrides: dict[str, Any] | None,
+    brand_kit_id: str | None,
+    depth_mode: DepthMode,
+    include_nle_kit: bool,
     caption_script: CaptionScript,
     show_hook_banner: bool,
     watermark: bool,
@@ -92,6 +105,7 @@ def _process_single_clip_sync(
     hw: HardwareProfile,
     vlm_transport: httpx.AsyncBaseTransport | None,
     llm_transport: httpx.AsyncBaseTransport | None,
+    matting_backend: Any | None,
     cost_lock: threading.Lock,
     costs: list[float],
     thread_progress: Callable[[str, int, str], None],
@@ -136,6 +150,11 @@ def _process_single_clip_sync(
         models_dir=settings.models_dir,
         hw=hw,
     )
+    has_headroom_portrait = assess_clip_headroom_portrait(
+        layout_decisions=layout_decisions,
+        tracks_by_shot=tracks_by_shot,
+        src_h=clip_meta.height,
+    )
 
     # Stage 6b: Language-Aware Per-Clip Alignment + Optional Hinglish Transliteration
     aligned_words, align_engine = align_clip_words(
@@ -176,8 +195,13 @@ def _process_single_clip_sync(
     thread_progress(
         "rendering",
         min(96, base_pct + int(22 / max(1, total_clips))),
-        f"Rendering clip {idx + 1}/{total_clips} ({cand.clip_id})",
+        f"Masking & Rendering clip {idx + 1}/{total_clips} ({cand.clip_id})",
     )
+
+    ov_dict = dict(template_overrides or {})
+    d_render_mode = str(ov_dict.get("depth_render_mode") or "hero_only")
+    if d_render_mode not in ("hero_only", "full_behind", "front_only"):
+        d_render_mode = "hero_only"
 
     manifest = ClipManifest(
         schema_version="1.0",
@@ -198,6 +222,11 @@ def _process_single_clip_sync(
         hook_title_enabled=False,
         on_screen_hook=cand.on_screen_hook,
         show_hook_banner=show_hook_banner,
+        has_headroom_portrait=has_headroom_portrait,
+        depth_mode=depth_mode,
+        depth_render_mode=d_render_mode,  # type: ignore[arg-type]
+        brand_kit_id=brand_kit_id,
+        depth_hero_beats=list(cand.depth_hero_beats),
         watermark=watermark,
         social_caption=cand.social_caption,
         one_line_caption=cand.one_line_caption,
@@ -221,6 +250,10 @@ def _process_single_clip_sync(
         shots=shot_specs,
         captions=CaptionsConfig(
             preset=caption_preset,
+            template_id=template_id,
+            template_mode=template_mode,  # type: ignore[arg-type]
+            preferred_template_ids=list(preferred_template_ids),
+            template_overrides=dict(template_overrides or {}),
             script=caption_script,
             enabled=True,
             words=aligned_words,
@@ -235,39 +268,195 @@ def _process_single_clip_sync(
         ),
     )
 
+    if template_mode in ("auto", "auto_preferred"):
+        from worker.manifest import DepthHeroBeat
+        from worker.templates import get_allowed_template_pool
+
+        allowed_pool = get_allowed_template_pool(
+            template_mode=template_mode,
+            template_id=template_id,
+            preferred_template_ids=preferred_template_ids,
+            plan_tier=plan_tier,
+        )
+        primary_layout = (
+            layout_decisions[shots[0].shot_id].layout
+            if shots and shots[0].shot_id in layout_decisions
+            else "TRACK"
+        )
+        shot_cuts = [round(s.start, 3) for s in shots[1:]]
+        dir_costs: list[float] = []
+        plan = asyncio.run(
+            plan_clip_templates(
+                transcript_words=aligned_words,
+                clip_metadata={
+                    "language": transcript.language,
+                    "caption_script": caption_script,
+                    "arc_type": cand.arc_type,
+                    "source_category": source_category,
+                    "setup_summary": cand.setup_summary,
+                    "payoff_summary": cand.payoff_summary,
+                    "on_screen_hook": cand.on_screen_hook or cand.hook_title,
+                    "virality_reason": cand.virality_reason,
+                    "duration_sec": float(clip_meta.duration or cand.duration_sec),
+                },
+                shot_cuts=shot_cuts,
+                has_headroom_portrait=has_headroom_portrait,
+                layout_type=primary_layout,
+                allowed_template_ids=allowed_pool,
+                mode=template_mode,
+                settings=settings,
+                llm_transport=llm_transport,
+                cost_accumulator=dir_costs,
+                depth_mode=depth_mode,
+            )
+        )
+        if dir_costs:
+            with cost_lock:
+                costs.extend(dir_costs)
+        manifest.captions.template_plan = plan
+        manifest.captions.template_id = plan.body_template_id
+        if plan.depth_beats:
+            manifest.depth_hero_beats = [
+                DepthHeroBeat(
+                    text=b.text,
+                    start_sec=b.start_sec,
+                    end_sec=b.end_sec,
+                    emphasis=b.emphasis,
+                    template_id=b.template_id,
+                    variant=b.variant,
+                )
+                for b in plan.depth_beats
+            ]
+        else:
+            manifest.depth_hero_beats = []
+            if template_mode == "auto" and (plan_tier or "free").strip().lower() == "free":
+                manifest.depth_fallback_reason = "free_tier_pool"
+            elif not has_headroom_portrait or primary_layout == "SPLIT":
+                manifest.depth_fallback_reason = "non_portrait_layout"
+
     e100_lo = max(0, int(round(cand.source_start * 10)))
     e100_hi = min(len(transcript.energy_100ms), int(round(cand.source_end * 10)) + 1)
     clip_energy_100ms = transcript.energy_100ms[e100_lo:e100_hi] if transcript.energy_100ms else []
 
-    manifest_path = manifest.save(clip_dir / "manifest.json")
-    rendered_path = render_clip_from_manifest(
-        manifest=manifest,
-        source_clip_path=source_clip_path,
-        output_mp4_path=clip_dir / "rendered.mp4",
-        settings=settings,
-        generate_thumbnails=True,
+    # Stage 6d: Spatial Person Mapping (1-person & 2-frame split) + AI Smart Text Placement
+    manifest.scene_layout_map = build_scene_layout_map(
+        shots=shot_specs,
         tracks_by_shot=tracks_by_shot,
-        energy_100ms=clip_energy_100ms,
-        watermark=watermark,
-        ffmpeg_threads=hw.ffmpeg_threads_per_worker,
+        src_w=clip_meta.width,
+        src_h=clip_meta.height,
+        out_w=manifest.output_video.width,
+        out_h=manifest.output_video.height,
     )
-    manifest.save(manifest_path)
+    manifest.text_layout = compute_smart_text_layout(
+        manifest=manifest,
+        scene_layout_map=manifest.scene_layout_map,
+    )
 
+    manifest_path = manifest.save(clip_dir / "manifest.json")
     uploaded_keys: dict[str, str] = {}
-    from backend.storage.manager import get_storage_backend
-
-    storage = get_storage_backend(settings)
-    if storage.backend_name == "r2":
-        t_text = clip_dir / "thumbnail_text.jpg"
-        t_clean = clip_dir / "thumbnail_clean.jpg"
-        uploaded_keys = storage.upload_clip_assets(
-            user_id or "default",
-            job_id,
-            cand.clip_id,
-            rendered_path,
-            t_text if t_text.exists() else None,
-            t_clean if t_clean.exists() else None,
+    try:
+        extra_render_kwargs = {"matting_backend": matting_backend} if matting_backend is not None else {}
+        rendered_path = render_clip_from_manifest(
+            manifest=manifest,
+            source_clip_path=source_clip_path,
+            output_mp4_path=clip_dir / "rendered.mp4",
+            settings=settings,
+            generate_thumbnails=True,
+            tracks_by_shot=tracks_by_shot,
+            energy_100ms=clip_energy_100ms,
+            watermark=watermark,
+            ffmpeg_threads=hw.ffmpeg_threads_per_worker,
+            **extra_render_kwargs,
         )
+        manifest.save(manifest_path)
+
+        from backend.storage.manager import get_storage_backend
+
+        storage = get_storage_backend(settings)
+        d_proxy = clip_dir / "stacked_depth_proxy.mp4"
+        clean_plate = clip_dir / "clean_reframed.mp4"
+        d_matte = clip_dir / "depth_matte.mp4"
+
+        if include_nle_kit:
+            try:
+                import re as _re
+
+                from worker.nle_export import generate_nle_kit_for_clip
+
+                slug = _re.sub(r"[^a-zA-Z0-9]+", "_", (manifest.hook_title or cand.clip_id).lower()).strip("_")[:48] or cand.clip_id
+                nle_art = generate_nle_kit_for_clip(
+                    manifest=manifest,
+                    source_clip_path=source_clip_path,
+                    clip_dir=clip_dir,
+                    slug=slug,
+                    settings=settings,
+                    matting_backend=matting_backend,
+                    hw=hw,
+                )
+                uid_eff = user_id or "default"
+                uploaded_keys["nle_clean_object_key"] = storage.upload_clip_file(
+                    uid_eff, job_id, cand.clip_id, nle_art.clean_mp4.name, nle_art.clean_mp4, "video/mp4"
+                )
+                uploaded_keys["nle_matte_object_key"] = storage.upload_clip_file(
+                    uid_eff, job_id, cand.clip_id, nle_art.luma_matte_mp4.name, nle_art.luma_matte_mp4, "video/mp4"
+                )
+                uploaded_keys["nle_srt_object_key"] = storage.upload_clip_file(
+                    uid_eff, job_id, cand.clip_id, nle_art.captions_srt.name, nle_art.captions_srt, "text/plain"
+                )
+                uploaded_keys["nle_ass_object_key"] = storage.upload_clip_file(
+                    uid_eff, job_id, cand.clip_id, nle_art.captions_ass.name, nle_art.captions_ass, "text/plain"
+                )
+                uploaded_keys["nle_depth_ass_object_key"] = storage.upload_clip_file(
+                    uid_eff, job_id, cand.clip_id, nle_art.depth_hero_ass.name, nle_art.depth_hero_ass, "text/plain"
+                )
+                uploaded_keys["nle_unlocked"] = "1"
+            except Exception as exc:
+                logger.warning("Batch NLE generation failed for %s (%s)", cand.clip_id, exc)
+
+        if storage.backend_name == "r2":
+            t_text = clip_dir / "thumbnail_text.jpg"
+            t_clean = clip_dir / "thumbnail_clean.jpg"
+            asset_keys = storage.upload_clip_assets(
+                user_id or "default",
+                job_id,
+                cand.clip_id,
+                rendered_path,
+                t_text if t_text.exists() else None,
+                t_clean if t_clean.exists() else None,
+                depth_proxy=d_proxy if d_proxy.exists() else None,
+                clean_video=clean_plate if clean_plate.exists() else None,
+                depth_matte=d_matte if d_matte.exists() else None,
+            )
+            uploaded_keys.update(asset_keys)
+        else:
+            if d_proxy.exists():
+                uploaded_keys["depth_proxy_object_key"] = str(d_proxy)
+            if clean_plate.exists():
+                uploaded_keys["clean_object_key"] = str(clean_plate)
+            if d_matte.exists():
+                uploaded_keys["depth_matte_object_key"] = str(d_matte)
+    finally:
+        # Immediate per-clip RAM & temp cleanup so 8-clip YouTube jobs never accumulate gigabytes
+        for tmp_name in (
+            "matte_temp.mp4",
+            "reframed_clip.mp4",
+            "reframed_filter.txt",
+            "depth_hero.ass",
+            "foreground_captions.ass",
+        ):
+            try:
+                (clip_dir / tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        gc.collect()
+        if hw.cuda_available:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     return ProcessedClipOutput(
         clip_id=cand.clip_id,
@@ -288,6 +477,14 @@ async def run_full_pipeline(
     pacing_mode: PacingMode = "auto_complete",
     stt_mode: STTMode = "auto_cheap",
     caption_preset: CaptionPreset = "hormozi_yellow",
+    template_id: str | None = None,
+    template_mode: str | None = None,
+    preferred_template_ids: list[str] | None = None,
+    plan_tier: str = "free",
+    template_overrides: dict[str, Any] | None = None,
+    brand_kit_id: str | None = None,
+    depth_mode: DepthMode | None = None,
+    include_nle_kit: bool = False,
     caption_script: CaptionScript = "original",
     show_hook_banner: bool = True,
     watermark: bool = False,
@@ -299,6 +496,7 @@ async def run_full_pipeline(
     stt_transport: httpx.AsyncBaseTransport | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     vlm_transport: httpx.AsyncBaseTransport | None = None,
+    matting_backend: Any | None = None,
     user_id: str = "",
 ) -> tuple[MediaMetadata, TranscriptResult, list[ProcessedClipOutput], float]:
     """Execute Stages 1-3 sequentially and fan out Stages 4-7 across bounded clip workers."""
@@ -316,7 +514,7 @@ async def run_full_pipeline(
             return round(sum(costs), 6)
 
     # Stage 1: Sequential Ingestion (extract 16 kHz mono MP3 + YouTube heatmap peaks)
-    await _emit(progress_cb, "ingesting", 10, "Ingesting media & extracting 16 kHz mono MP3", 0.0)
+    await _emit(progress_cb, "ingesting", 10, "Downloading media & extracting 16 kHz mono MP3", 0.0)
     video_path, meta, audio_mp3 = ingest_media(
         source_type=source_type,
         source_value=source_value,
@@ -338,7 +536,7 @@ async def run_full_pipeline(
             costs.append(transcript.cost_usd)
 
     # Stage 3: Story/Scene-Complete Highlight Curation & ±5s Scene-Snapped Clip-First Slicing
-    await _emit(progress_cb, "finding_hooks", 42, "Finding complete story arcs & slicing clips", _total_cost())
+    await _emit(progress_cb, "finding_hooks", 42, "Curating highlights & story arcs", _total_cost())
     candidates: list[HighlightCandidate] = await curate_highlights(
         transcript=transcript,
         total_duration=meta.duration,
@@ -357,6 +555,7 @@ async def run_full_pipeline(
         source_category=meta.source_category,
         scraped_description_hashtags=meta.scraped_description_hashtags,
         scraped_video_tags=meta.scraped_video_tags,
+        source_slice_offset_sec=meta.source_slice_offset_sec,
     )
     sliced = slice_winning_clips(
         source_video=video_path,
@@ -367,6 +566,7 @@ async def run_full_pipeline(
         models_dir=settings.models_dir,
         total_duration=meta.duration,
         max_duration_sec=effective_max_dur,
+        source_slice_offset_sec=meta.source_slice_offset_sec,
     )
 
     if not sliced:
@@ -390,6 +590,14 @@ async def run_full_pipeline(
         except Exception as exc:
             logger.debug("Progress dispatch skipped (%s)", exc)
 
+    from worker.templates import normalize_template_selection
+
+    eff_mode, effective_template_id, eff_preferred = normalize_template_selection(
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=preferred_template_ids,
+        caption_preset=caption_preset,
+    )
     worker_count = min(max(1, hw.clip_render_workers), total_clips)
 
     def _execute_clip_fanout() -> list[ProcessedClipOutput]:
@@ -406,6 +614,15 @@ async def run_full_pipeline(
                     source_clip_path=source_clip_path,
                     transcript=transcript,
                     caption_preset=caption_preset,
+                    template_id=effective_template_id,
+                    template_mode=eff_mode,
+                    preferred_template_ids=eff_preferred,
+                    plan_tier=plan_tier,
+                    source_category=meta.source_category or "",
+                    template_overrides=template_overrides,
+                    brand_kit_id=brand_kit_id,
+                    depth_mode=depth_mode or settings.depth_mode,
+                    include_nle_kit=include_nle_kit,
                     caption_script=caption_script,
                     show_hook_banner=show_hook_banner,
                     watermark=watermark,
@@ -414,6 +631,7 @@ async def run_full_pipeline(
                     hw=hw,
                     vlm_transport=vlm_transport,
                     llm_transport=llm_transport,
+                    matting_backend=matting_backend,
                     cost_lock=cost_lock,
                     costs=costs,
                     thread_progress=_threadsafe_progress,
@@ -434,6 +652,7 @@ async def run_full_pipeline(
         return [indexed_outputs[i] for i in sorted(indexed_outputs.keys())]
 
     results = await asyncio.to_thread(_execute_clip_fanout)
+    await _emit(progress_cb, "packaging", 98, f"Packaging {len(results)} clips & deliverables", _total_cost())
     await _emit(progress_cb, "completed", 100, f"Generated {len(results)} vertical clips", _total_cost())
     return meta, transcript, results, _total_cost()
 
@@ -464,3 +683,23 @@ def rerender_clip(
     )
     updated_manifest.save(manifest_path)
     return rendered_path
+
+
+def bake_clip(
+    job_id: str,
+    clip_id: str,
+    updated_manifest: ClipManifest,
+    settings: Settings | None = None,
+) -> tuple[Path, bool, list[list[float]]]:
+    """Deferred HD Bake using retained clean_reframed.mp4 and cached depth_matte.mp4 when covered."""
+    settings = settings or get_settings()
+    clip_dir = settings.jobs_dir / job_id / "clips" / clip_id
+    manifest_path = clip_dir / "manifest.json"
+    updated_manifest.save(manifest_path)
+    rendered_path, used_fast, rematted = bake_clip_from_clean_plate(
+        manifest=updated_manifest,
+        clip_dir=clip_dir,
+        settings=settings,
+    )
+    updated_manifest.save(manifest_path)
+    return rendered_path, used_fast, rematted

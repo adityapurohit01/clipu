@@ -1,0 +1,66 @@
+{
+  "schema_version": "2.0",
+  "template_id": "desi_podcast_pill",
+  "name": "Desi Podcast Pill",
+  "tagline": "Warm charcoal translucent capsule tuned for Hindi matra headroom & Hinglish.",
+  "tier": "free",
+  "category": "hindi_hinglish",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "none",
+  "max_words_per_line": 3,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Poppins",
+    "font_file": "Poppins-Bold.ttf",
+    "font_size": 78,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.25,
+    "pill_pad_v": 18
+  },
+  "devanagari": {
+    "font_name": "Noto Sans Devanagari",
+    "font_file": "NotoSansDevanagari-Bold.ttf",
+    "font_size": 86,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 19
+  },
+  "colors": {
+    "primary_hex": "#FCFBF8",
+    "active_hex": "#FCC934",
+    "accent_hex": "#E54826",
+    "outline_hex": "#000000",
+    "shadow_hex": "#000000",
+    "base_opacity": 1.0,
+    "pill_palette_hex": [],
+    "pill_bg_hex": "#171614",
+    "pill_bg_opacity": 0.78
+  },
+  "style": {
+    "outline": 2,
+    "shadow": 1,
+    "blur": 0.0,
+    "active_scale_pct": 104,
+    "animation": "capsule_slide",
+    "animation_ms": 120,
+    "pill_radius_px": 18,
+    "pill_pad_h": 28,
+    "pill_pad_v": 19,
+    "has_pill_layer": true,
+    "has_depth_hero": false,
+    "has_top_teaser": false,
+    "default_y": 1150,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": null,
+  "director_role": "Hindi and Hinglish conversational podcasts, standup crowd-work, and relatable setups."
+}

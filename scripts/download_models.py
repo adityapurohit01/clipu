@@ -39,6 +39,11 @@ MODELS: dict[str, dict[str, str]] = {
         "url": "https://huggingface.co/datasets/clipforge/onnx-models/resolve/main/light_asd.onnx",
         "description": "Light-ASD ONNX active speaker detector (optional; MAR+energy fusion used as fallback)",
     },
+    "modnet": {
+        "filename": "modnet_photographic_portrait_matting.onnx",
+        "url": "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx",
+        "description": "Apache-2.0 MODNet photographic portrait matting ONNX (~25 MB)",
+    },
 }
 
 

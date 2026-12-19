@@ -24,12 +24,24 @@ from backend.utils.ytdlp_config import (
 logger = logging.getLogger(__name__)
 
 
+NLE_UPGRADE_CREDITS = 5
+
+
 @dataclass(frozen=True)
 class TierLimits:
     max_minutes: int
     max_active_jobs: int
     watermark: bool
     retention_days: int
+
+
+@dataclass(frozen=True)
+class JobPricingQuote:
+    multiplier: float
+    estimated_credits: int
+    tier_eligible: bool
+    ineligible_code: str = ""
+    ineligible_reason: str = ""
 
 
 def get_tier_limits(plan_tier: str) -> TierLimits:
@@ -50,10 +62,80 @@ def get_tier_limits(plan_tier: str) -> TierLimits:
     )
 
 
-def calculate_credit_cost(duration_sec: float) -> int:
-    """1 credit = 1 minute of source video, rounded up, minimum 1 credit."""
+def calculate_credit_cost(duration_sec: float, multiplier: float = 1.0) -> int:
+    """Compute credits from duration (1 credit/min * multiplier, rounded up, min 1)."""
     dur = max(0.1, float(duration_sec or 0.0))
-    return max(1, int(math.ceil(dur / 60.0)))
+    duration_min = dur / 60.0
+    return max(1, int(math.ceil(round(duration_min * float(multiplier), 6))))
+
+
+def compute_job_pricing(
+    *,
+    plan_tier: str,
+    duration_sec: float,
+    template_id: str | None = None,
+    template_mode: str = "single",
+    preferred_template_ids: list[str] | tuple[str, ...] | None = None,
+    has_depth_in_plan: bool = False,
+    depth_mode: str = "selective_burst",
+    include_nle_kit: bool = False,
+) -> JobPricingQuote:
+    """Authoritative server-side multiplier & tier eligibility calculation."""
+    from worker.templates import get_template
+
+    tier = (plan_tier or "free").strip().lower()
+    eff_mode = (template_mode or "single").strip().lower()
+    if eff_mode == "auto":
+        # Free Auto restricts planner pool to the 8 free templates (1.0x, zero depth matting);
+        # Paid Auto unlocks all 10 templates at 1.0x (or 1.5x/2.0x for Pro full_clip/NLE).
+        is_depth_template = bool(has_depth_in_plan and tier == "free")
+    elif eff_mode == "auto_preferred":
+        is_depth_template = bool(
+            has_depth_in_plan
+            or any(get_template(tid).style.has_depth_hero for tid in (preferred_template_ids or []))
+        )
+    else:
+        tpl = get_template(template_id)
+        is_depth_template = bool(tpl.style.has_depth_hero or has_depth_in_plan)
+    d_mode = (depth_mode or "selective_burst").strip().lower()
+
+    tier_eligible = True
+    ineligible_code = ""
+    ineligible_reason = ""
+    multiplier = 1.0
+
+    if include_nle_kit:
+        multiplier = 2.0
+        if tier != "pro":
+            tier_eligible = False
+            ineligible_code = "BATCH_NLE_REQUIRES_PRO"
+            ineligible_reason = (
+                "Batch Pro NLE Kits require the Pro plan (or upgrade individual clips for +5 credits)."
+            )
+    elif d_mode == "full_clip":
+        multiplier = 1.5
+        if tier != "pro":
+            tier_eligible = False
+            ineligible_code = "FULL_DEPTH_REQUIRES_PRO"
+            ineligible_reason = "Full-Clip Continuous Depth Mode requires the Pro plan."
+    elif is_depth_template:
+        multiplier = 1.0
+        if tier == "free":
+            tier_eligible = False
+            ineligible_code = "DEPTH_REQUIRES_PAID"
+            ineligible_reason = (
+                "Full 1080p Depth behind-speaker export requires a Starter, Creator, or Pro pack. "
+                "Preview 1 frame free before upgrading!"
+            )
+
+    est_credits = calculate_credit_cost(duration_sec, multiplier=multiplier)
+    return JobPricingQuote(
+        multiplier=multiplier,
+        estimated_credits=est_credits,
+        tier_eligible=tier_eligible,
+        ineligible_code=ineligible_code,
+        ineligible_reason=ineligible_reason,
+    )
 
 
 def compute_job_expiry(plan_tier: str) -> datetime:
@@ -221,6 +303,71 @@ async def refund_job_credits(
         await session.commit()
         logger.info("Refunded %d credits for job %s (%s)", refund_amt, job_id, note)
         return True
+
+
+async def debit_clip_nle_credits(
+    user_id: str,
+    job_id: str,
+    clip_id: str,
+    cost: int = NLE_UPGRADE_CREDITS,
+) -> int:
+    """Atomically deduct +5 credits for on-demand Pro NLE Round-Trip Kit generation."""
+    factory = get_session_factory()
+    async with factory() as session:
+        stmt = (
+            update(UserRecord)
+            .where(UserRecord.id == user_id, UserRecord.credit_balance >= cost)
+            .values(credit_balance=UserRecord.credit_balance - cost)
+        )
+        res = await session.execute(stmt)
+        if (res.rowcount or 0) == 0:
+            await session.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                detail={
+                    "code": "INSUFFICIENT_CREDITS",
+                    "message": f"Insufficient credits ({cost} credits required for Pro NLE Kit).",
+                },
+            )
+        session.add(
+            CreditTransactionRecord(
+                user_id=user_id,
+                delta=-cost,
+                reason="nle_kit_debit",
+                job_id=job_id,
+                metadata_json={"clip_id": clip_id},
+            )
+        )
+        await session.commit()
+        user = await session.get(UserRecord, user_id)
+        return int(user.credit_balance) if user else 0
+
+
+async def refund_clip_nle_credits(
+    user_id: str,
+    job_id: str,
+    clip_id: str,
+    cost: int = NLE_UPGRADE_CREDITS,
+    note: str = "Automatic refund on NLE matte generation failure",
+) -> None:
+    """Atomically refund NLE upgrade credits if matte or clean-plate generation fails."""
+    factory = get_session_factory()
+    async with factory() as session:
+        await session.execute(
+            update(UserRecord)
+            .where(UserRecord.id == user_id)
+            .values(credit_balance=UserRecord.credit_balance + cost)
+        )
+        session.add(
+            CreditTransactionRecord(
+                user_id=user_id,
+                delta=cost,
+                reason="nle_kit_refund",
+                job_id=job_id,
+                metadata_json={"clip_id": clip_id, "note": note},
+            )
+        )
+        await session.commit()
 
 
 async def recover_orphaned_jobs() -> list[str]:

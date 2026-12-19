@@ -103,3 +103,46 @@ def test_ass_karaoke_cumulative_tags_and_safe_zones(tmp_path):
     assert "&H0000D7FF" in text
     assert "{\\k30}WHY" in text
     assert "\\pos(450,1150)" in text
+
+
+def test_piecewise_crop_expr_collapses_constant_and_scales_to_180s_ffmpeg():
+    import subprocess
+    from worker.renderer import _build_piecewise_expr, _simplify_piecewise_points
+
+    # 1. Constant Y trajectory across 120 keyframes -> collapses to single scalar
+    const_pts = [(i * 0.5, 0.0) for i in range(120)]
+    assert _simplify_piecewise_points(const_pts) == [(0.0, 0.0)]
+    assert _build_piecewise_expr(const_pts) == "0.00"
+
+    # 2. Collinear ramp -> collapses to endpoints
+    ramp_pts = [(i * 0.5, 100.0 + i * 20.0) for i in range(20)]
+    simplified_ramp = _simplify_piecewise_points(ramp_pts)
+    assert len(simplified_ramp) == 2
+
+    # 3. Worst-case oscillating 360-keyframe trajectory (full 180s clip @ 0.5s intervals)
+    # Previously crashed FFmpeg around keyframe ~100 with "Missing ')' or too many args".
+    pan_pts = [(i * 0.5, 200.0 + ((i % 7) * 40.0)) for i in range(360)]
+    expr = _build_piecewise_expr(pan_pts)
+    assert "between(t," not in expr
+
+    proc = subprocess.run(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1280x720:d=0.2",
+            "-vf",
+            f"crop=w=300:h=300:x='{expr}':y='0'",
+            "-f",
+            "null",
+            "-",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"FFmpeg rejected balanced crop expr: {proc.stderr}"

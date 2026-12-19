@@ -1,0 +1,66 @@
+{
+  "schema_version": "2.0",
+  "template_id": "devin_glow",
+  "name": "Devin Glow",
+  "tagline": "Soft fluorescent halo glow with smooth 160ms fade-in float.",
+  "tier": "free",
+  "category": "classic",
+  "play_res_x": 1080,
+  "play_res_y": 1920,
+  "case_transform": "upper",
+  "max_words_per_line": 3,
+  "max_lines": 2,
+  "latin": {
+    "font_name": "Montserrat Black",
+    "font_file": "Montserrat-Black.ttf",
+    "font_size": 88,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.22,
+    "pill_pad_v": 14
+  },
+  "devanagari": {
+    "font_name": "Poppins",
+    "font_file": "Poppins-Bold.ttf",
+    "font_size": 96,
+    "bold": -1,
+    "italic": 0,
+    "line_spacing_mult": 1.4,
+    "pill_pad_v": 19
+  },
+  "colors": {
+    "primary_hex": "#FFFFFF",
+    "active_hex": "#38BDF8",
+    "accent_hex": "#38BDF8",
+    "outline_hex": "#0EA5E9",
+    "shadow_hex": "#0369A1",
+    "base_opacity": 1.0,
+    "pill_palette_hex": [],
+    "pill_bg_hex": null,
+    "pill_bg_opacity": 0.0
+  },
+  "style": {
+    "outline": 6,
+    "shadow": 0,
+    "blur": 12.0,
+    "active_scale_pct": 105,
+    "animation": "glow_float",
+    "animation_ms": 160,
+    "pill_radius_px": 0,
+    "pill_pad_h": 22,
+    "pill_pad_v": 14,
+    "has_pill_layer": false,
+    "has_depth_hero": false,
+    "has_top_teaser": false,
+    "default_y": 1150,
+    "split_y": 960,
+    "safe_box": {
+      "x_min": 120,
+      "x_max": 888,
+      "y_min": 288,
+      "y_max": 1248
+    }
+  },
+  "depth": null,
+  "director_role": "Punchy tech, AI, or high-intensity hype moments with neon cyan aura."
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -102,8 +102,54 @@ class CaptionWord(BaseModel):
     emphasis: bool = False
 
 
+class DirectorForegroundSegment(BaseModel):
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    template_id: str
+    variant: str | None = None
+    role: str = "body"
+    reason: str = ""
+
+    @model_validator(mode="after")
+    def validate_span(self) -> "DirectorForegroundSegment":
+        if self.end_sec <= self.start_sec:
+            raise ValueError("DirectorForegroundSegment end_sec must exceed start_sec")
+        return self
+
+
+class DirectorDepthBeat(BaseModel):
+    text: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    template_id: str = "eclipse_depth"
+    variant: str | None = None
+    emphasis: Literal["hook", "punchline", "number"] = "hook"
+
+    @model_validator(mode="after")
+    def validate_span(self) -> "DirectorDepthBeat":
+        if self.end_sec <= self.start_sec:
+            raise ValueError("DirectorDepthBeat end_sec must exceed start_sec")
+        return self
+
+
+class TemplateDirectorPlan(BaseModel):
+    schema_version: str = "1.0"
+    mode: Literal["auto", "auto_preferred", "single"] = "auto"
+    detected_category: str = "general"
+    detected_tone: str = "conversational"
+    reasoning_summary: str = ""
+    body_template_id: str = "hormozi_punch"
+    foreground_segments: list[DirectorForegroundSegment] = Field(default_factory=list)
+    depth_beats: list[DirectorDepthBeat] = Field(default_factory=list)
+
+
 class CaptionsConfig(BaseModel):
     preset: CaptionPreset = "hormozi_yellow"
+    template_id: str | None = None
+    template_mode: Literal["single", "auto", "auto_preferred"] = "single"
+    preferred_template_ids: list[str] = Field(default_factory=list)
+    template_plan: TemplateDirectorPlan | None = None
+    template_overrides: dict[str, Any] = Field(default_factory=dict)
     script: CaptionScript = "original"
     enabled: bool = True
     words: list[CaptionWord] = Field(default_factory=list)
@@ -128,7 +174,104 @@ class EngineMetadata(BaseModel):
     face_detector: str = "mediapipe"
     active_speaker_detector: str = "mar_audio_fusion"
     aligner: str = "whisper_verbose_json"
+    matting_backend: str = "none"
     encoder: str = "libx264"
+
+
+class DepthHeroBeat(BaseModel):
+    text: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    emphasis: Literal["hook", "punchline", "number"] = "hook"
+    template_id: str | None = None
+    variant: str | None = None
+    y_pos: int | None = None
+    promote_to_front: bool = False
+
+    @model_validator(mode="after")
+    def validate_beat_span(self) -> "DepthHeroBeat":
+        if self.end_sec <= self.start_sec:
+            raise ValueError(f"DepthHeroBeat {self.text!r} end_sec must exceed start_sec")
+        return self
+
+
+class ScenePersonZone(BaseModel):
+    slot: Literal["primary", "top", "bottom", "left", "right"] = "primary"
+    face_box: list[int] = Field(min_length=4, max_length=4, description="[x1, y1, x2, y2] in 1080x1920")
+    torso_box: list[int] = Field(min_length=4, max_length=4, description="[x1, y1, x2, y2] in 1080x1920")
+    track_id: int | None = None
+
+
+class SceneLayoutSegment(BaseModel):
+    shot_id: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    layout: LayoutType = "TRACK"
+    person_count: int = Field(default=1, ge=0)
+    zones: list[ScenePersonZone] = Field(default_factory=list)
+    clear_seam_band: list[int] | None = Field(
+        default=None, description="[y_min, y_max] clear seam band for 2-frame SPLIT"
+    )
+
+
+class SceneLayoutMap(BaseModel):
+    schema_version: str = "1.0"
+    canvas: dict[str, int] = Field(default_factory=lambda: {"width": 1080, "height": 1920})
+    segments: list[SceneLayoutSegment] = Field(default_factory=list)
+
+
+class TextLayoutWord(BaseModel):
+    text: str
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(ge=0.0)
+    emphasis: bool = False
+
+
+class TextLayoutForegroundCue(BaseModel):
+    id: str
+    segment_index: int = Field(default=0, ge=0)
+    template_id: str = "hormozi_punch"
+    variant: str | None = None
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    lines: list[str] = Field(default_factory=list)
+    words: list[TextLayoutWord] = Field(default_factory=list)
+    x_px: int = Field(default=540, ge=60, le=1020)
+    y_px: int = Field(default=1145, ge=180, le=1680)
+    ai_x_px: int = Field(default=540, ge=60, le=1020)
+    ai_y_px: int = Field(default=1145, ge=180, le=1680)
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
+    anchor: Literal["center"] = "center"
+    layer: Literal["front"] = "front"
+    is_user_overridden: bool = False
+
+
+class TextLayoutDepthBeat(BaseModel):
+    id: str
+    template_id: str = "eclipse_depth"
+    variant: str | None = None
+    start_sec: float = Field(ge=0.0)
+    end_sec: float = Field(gt=0.0)
+    emphasis: Literal["hook", "punchline", "number"] = "hook"
+    lines: list[str] = Field(default_factory=list)
+    x_px: int = Field(default=540, ge=60, le=1020)
+    y_px: int = Field(default=510, ge=160, le=1450)
+    ai_x_px: int = Field(default=540, ge=60, le=1020)
+    ai_y_px: int = Field(default=510, ge=160, le=1450)
+    scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
+    anchor: Literal["center"] = "center"
+    layer: Literal["behind", "front"] = "behind"
+    promote_to_front: bool = False
+    is_user_overridden: bool = False
+
+
+class TextLayoutConfig(BaseModel):
+    schema_version: str = "1.0"
+    canvas: dict[str, int] = Field(default_factory=lambda: {"width": 1080, "height": 1920})
+    foreground_cues: list[TextLayoutForegroundCue] = Field(default_factory=list)
+    depth_beats: list[TextLayoutDepthBeat] = Field(default_factory=list)
 
 
 class ThumbnailCandidate(BaseModel):
@@ -167,6 +310,20 @@ class ClipManifest(BaseModel):
     on_screen_hook: str = ""
     show_hook_banner: bool = True
     watermark: bool = False
+    has_headroom_portrait: bool = True
+    depth_mode: Literal["selective_burst", "full_clip"] = "selective_burst"
+    depth_render_mode: Literal["hero_only", "full_behind", "front_only"] = "hero_only"
+    depth_applied: bool = False
+    depth_fallback_reason: str = ""
+    depth_matte_intervals: list[list[float]] = Field(default_factory=list)
+    scene_layout_map: SceneLayoutMap | None = None
+    text_layout: TextLayoutConfig | None = None
+    brand_kit_id: str | None = None
+    hero_y_offset: int = Field(default=0, ge=-240, le=240)
+    hero_scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    matte_choke_px: int | None = Field(default=None, ge=-8, le=8)
+    matte_feather_px: float | None = Field(default=None, ge=0.0, le=10.0)
+    depth_hero_beats: list[DepthHeroBeat] = Field(default_factory=list)
     social_caption: str = ""
     one_line_caption: str = ""
     yt_shorts_title: str = ""

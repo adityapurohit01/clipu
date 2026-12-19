@@ -12,6 +12,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 STTMode = Literal["auto_cheap", "hindi_clean", "hinglish_pro", "chinese_mixed"]
 PacingMode = Literal["auto_complete", "punchy", "deep_dive"]
 CaptionScript = Literal["original", "hinglish"]
+DepthMode = Literal["selective_burst", "full_clip"]
 
 HARD_MAX_CLIP_DURATION_SEC = 180.0
 SAFE_RENDER_CEILING_SEC = 179.5
@@ -81,6 +82,10 @@ class Settings(BaseSettings):
     )
     assets_fonts_dir: Path = Field(default=Path("./assets/fonts"), alias="ASSETS_FONTS_DIR")
     models_dir: Path = Field(default=Path("./assets/models"), alias="MODELS_DIR")
+    model_cache_dir: Path = Field(default=Path("./assets/models/cache"), alias="MODEL_CACHE_DIR")
+    depth_mode: DepthMode = Field(default="selective_burst", alias="DEPTH_MODE")
+    matte_choke_px: int = Field(default=0, ge=-8, le=8, alias="MATTE_CHOKE_PX")
+    matte_feather_px: float = Field(default=1.5, ge=0.0, le=10.0, alias="MATTE_FEATHER_PX")
 
     # Server
     app_env: Literal["development", "staging", "production"] = Field(default="development", alias="APP_ENV")

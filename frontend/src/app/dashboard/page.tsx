@@ -31,20 +31,27 @@ import {
   estimateUrlJob,
   fetchTrendingTop5,
   getTrendingTop5Status,
+  listBrandKits,
   listJobs,
+  previewDepthSingleFrame,
   uploadFileViaPresignedR2,
   uploadVideoJob,
 } from "@/lib/api";
 import { useAuth } from "@/lib/supabase";
+import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
 import {
   AutopilotScanResult,
+  BrandKit,
   CaptionPreset,
   CaptionScript,
+  DepthMode,
+  DepthRenderMode,
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
   PacingMode,
   STTMode,
+  TemplateMode,
 } from "@/types/manifest";
 
 const STAGE_STEPS = [
@@ -106,6 +113,21 @@ export default function DashboardPage() {
   const [pacingMode, setPacingMode] = useState<PacingMode>("auto_complete");
   const [sttMode, setSttMode] = useState<STTMode>("auto_cheap");
   const [captionPreset, setCaptionPreset] = useState<CaptionPreset>("hormozi_yellow");
+  const [templateMode, setTemplateMode] = useState<TemplateMode>("auto");
+  const [templateId, setTemplateId] = useState<string>("hormozi_punch");
+  const [preferredTemplateIds, setPreferredTemplateIds] = useState<string[]>([
+    "desi_podcast_pill",
+    "shamani_serif",
+  ]);
+  const [templateVariant, setTemplateVariant] = useState<"monument" | "kumar">("monument");
+  const [depthRenderMode, setDepthRenderMode] = useState<DepthRenderMode>("hero_only");
+  const depthMode: DepthMode = depthRenderMode === "full_behind" ? "full_clip" : "selective_burst";
+  const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
+  const [selectedBrandKitId, setSelectedBrandKitId] = useState<string>("");
+  const [includeNleKit, setIncludeNleKit] = useState(false);
+  const [previewingDepthFrame, setPreviewingDepthFrame] = useState(false);
+  const [depthFramePreviewImg, setDepthFramePreviewImg] = useState<string | null>(null);
+  const [depthFramePreviewMsg, setDepthFramePreviewMsg] = useState<string | null>(null);
   const [captionScript, setCaptionScript] = useState<CaptionScript>("original");
   const [showHookBanner, setShowHookBanner] = useState(true);
   const [enableHookReordering, setEnableHookReordering] = useState(false);
@@ -186,6 +208,7 @@ export default function DashboardPage() {
     if (authenticated) {
       void fetchJobs();
       void syncTrendingStatus();
+      listBrandKits().then(setBrandKits).catch(() => {});
     }
   }, [authenticated, fetchJobs, syncTrendingStatus]);
 
@@ -226,7 +249,14 @@ export default function DashboardPage() {
       setEstimating(true);
       setEstimateError(null);
       try {
-        const res = await estimateUrlJob(trimmed);
+        const res = await estimateUrlJob(trimmed, {
+          template_id: templateMode === "auto" ? "auto" : templateId,
+          template_mode: templateMode,
+          preferred_template_ids:
+            templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+          depth_mode: depthMode,
+          include_nle_kit: includeNleKit,
+        });
         setEstimate(res);
       } catch (err) {
         setEstimate(null);
@@ -236,7 +266,7 @@ export default function DashboardPage() {
       }
     }, 650);
     return () => clearTimeout(timer);
-  }, [mode, urlInput]);
+  }, [mode, urlInput, templateId, templateMode, preferredTemplateIds, depthMode, includeNleKit]);
 
   async function handleFetchTrendingTop5() {
     setTrendingLoading(true);
@@ -277,7 +307,14 @@ export default function DashboardPage() {
 
     setEstimating(true);
     try {
-      const res = await estimateUrlJob(ytUrl);
+      const res = await estimateUrlJob(ytUrl, {
+        template_id: templateMode === "auto" ? "auto" : templateId,
+        template_mode: templateMode,
+        preferred_template_ids:
+          templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+        depth_mode: depthMode,
+        include_nle_kit: includeNleKit,
+      });
       setEstimate(res);
     } catch (err) {
       setEstimateError(err instanceof Error ? err.message : "Failed to probe YouTube URL");
@@ -304,7 +341,14 @@ export default function DashboardPage() {
     setSelectedFile(file);
     setEstimating(true);
     try {
-      const res = await estimateFileJob(file);
+      const res = await estimateFileJob(file, {
+        template_id: templateMode === "auto" ? "auto" : templateId,
+        template_mode: templateMode,
+        preferred_template_ids:
+          templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+        depth_mode: depthMode,
+        include_nle_kit: includeNleKit,
+      });
       setEstimate(res);
     } catch (err) {
       setEstimate(null);
@@ -314,10 +358,48 @@ export default function DashboardPage() {
     }
   }
 
+  async function handlePreviewDepthSingleFrame() {
+    setPreviewingDepthFrame(true);
+    setDepthFramePreviewMsg(null);
+    setSubmitError(null);
+    try {
+      const res = await previewDepthSingleFrame({
+        file: mode === "upload" ? selectedFile : null,
+        url: mode === "url" ? urlInput.trim() : "",
+        template_id: templateId,
+        hero_text: "8 MONTHS",
+        timestamp_sec: 2.0,
+      });
+      setDepthFramePreviewImg(res.image_base64);
+      setDepthFramePreviewMsg(res.message);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "Could not generate 1-frame preview");
+    } finally {
+      setPreviewingDepthFrame(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSubmitError(null);
     setInsufficientCreditsMsg(null);
+
+    const selectedKit = brandKits.find((k) => k.id === selectedBrandKitId);
+    const mergedOverrides: Record<string, unknown> = {
+      ...(selectedKit?.overrides || {}),
+      depth_render_mode: depthRenderMode,
+    };
+    if (templateId === "monument_kumar_depth") {
+      mergedOverrides.variant = templateVariant;
+    }
+
+    if (
+      templateMode === "auto_preferred" &&
+      (preferredTemplateIds.length < 2 || preferredTemplateIds.length > 4)
+    ) {
+      setSubmitError("Pick between 2 and 4 styles for Multi-Pick Auto mode.");
+      return;
+    }
 
     const opts = {
       target_clips: targetClips,
@@ -325,6 +407,14 @@ export default function DashboardPage() {
       pacing_mode: pacingMode,
       stt_mode: sttMode,
       caption_preset: captionPreset,
+      template_id: templateMode === "auto" ? "auto" : templateId,
+      template_mode: templateMode,
+      preferred_template_ids:
+        templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+      template_overrides: mergedOverrides,
+      brand_kit_id: selectedBrandKitId || undefined,
+      depth_mode: depthMode,
+      include_nle_kit: includeNleKit,
       caption_script: captionScript,
       show_hook_banner: showHookBanner,
       enable_hook_reordering: enableHookReordering,
@@ -387,8 +477,18 @@ export default function DashboardPage() {
   }
 
   const userCredits = billing?.user?.credit_balance ?? 0;
+  const planTier = (billing?.user?.plan_tier || "free").toLowerCase();
+  const isProTier = planTier === "pro";
+  const isDepthTemplate =
+    (templateMode === "single" &&
+      (templateId === "eclipse_depth" || templateId === "monument_kumar_depth")) ||
+    (templateMode === "auto_preferred" &&
+      (preferredTemplateIds.includes("eclipse_depth") ||
+        preferredTemplateIds.includes("monument_kumar_depth"))) ||
+    (templateMode === "auto" && planTier !== "free");
   const cantAfford = Boolean(estimate && !estimate.can_afford);
   const exceedsLimit = Boolean(estimate && estimate.exceeds_tier_limit);
+  const tierIneligible = Boolean(estimate && estimate.tier_eligible === false);
 
   if (authLoading) {
     return (
@@ -640,6 +740,139 @@ export default function DashboardPage() {
           </div>
         </div>
 
+        {/* Curated 10-Template Motion-Typography Picker (Auto Director / Multi-Pick / Single) */}
+        <TemplatePickerGrid
+          selectedTemplateId={templateId}
+          onSelectTemplate={setTemplateId}
+          templateMode={templateMode}
+          onChangeTemplateMode={setTemplateMode}
+          preferredTemplateIds={preferredTemplateIds}
+          onChangePreferredTemplateIds={setPreferredTemplateIds}
+          planTier={planTier}
+          selectedVariant={templateVariant}
+          onSelectVariant={setTemplateVariant}
+        />
+
+        {/* Brand Kit Selector & Depth / Pro NLE Controls (shared across Upload & YouTube URL) */}
+        {(isDepthTemplate || isProTier || brandKits.length > 0) && (
+          <div className="clay-well p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              {(isDepthTemplate || isProTier) && (
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-[#181715]">Depth Engine:</span>
+                  <button
+                    type="button"
+                    onClick={() => setDepthRenderMode("hero_only")}
+                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                      depthRenderMode === "hero_only"
+                        ? "bg-[#181715] text-[#FCFBF8]"
+                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                    }`}
+                  >
+                    Hero Words Only (1.0x)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDepthRenderMode("full_behind")}
+                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                      depthRenderMode === "full_behind"
+                        ? "bg-[#181715] text-[#FCFBF8]"
+                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                    }`}
+                  >
+                    Full Behind (1.5x Pro)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDepthRenderMode("front_only")}
+                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
+                      depthRenderMode === "front_only"
+                        ? "bg-[#181715] text-[#FCFBF8]"
+                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                    }`}
+                  >
+                    Front Only
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-3">
+                {brandKits.length > 0 && (
+                  <select
+                    value={selectedBrandKitId}
+                    onChange={(e) => setSelectedBrandKitId(e.target.value)}
+                    className="rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-xs text-[#181715]"
+                    aria-label="Brand Kit"
+                  >
+                    <option value="">Default Template Brand</option>
+                    {brandKits.map((bk) => (
+                      <option key={bk.id} value={bk.id}>
+                        Brand Kit: {bk.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {(isDepthTemplate || isProTier) && (
+                  <label className="flex items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeNleKit}
+                      onChange={(e) => setIncludeNleKit(e.target.checked)}
+                      className="accent-[#E54826]"
+                    />
+                    Batch Pro NLE Kits (2.0x Pro)
+                  </label>
+                )}
+              </div>
+            </div>
+
+            {planTier === "free" && isDepthTemplate && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D97706]/35 bg-[#D97706]/10 p-3 text-xs">
+                <div className="space-y-0.5">
+                  <p className="font-bold text-[#181715]">
+                    Depth templates require a Starter, Creator, or Pro pack for full 1080p MP4 export.
+                  </p>
+                  <p className="text-[#5E5A53]">
+                    Try a free 1-frame portrait depth preview on your video before upgrading.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={previewingDepthFrame || (!selectedFile && !urlInput.trim())}
+                    onClick={() => void handlePreviewDepthSingleFrame()}
+                    className="clay-button clay-button-paper px-3 py-1.5 text-[11px] disabled:opacity-50"
+                  >
+                    {previewingDepthFrame ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      "Preview 1 Frame Free"
+                    )}
+                  </button>
+                  <Link href="/billing" className="clay-button clay-button-rec px-3.5 py-1.5 text-[11px]">
+                    Upgrade Plan
+                  </Link>
+                </div>
+              </div>
+            )}
+
+            {depthFramePreviewImg && (
+              <div className="flex flex-wrap items-center gap-4 rounded-xl bg-[#171614] p-3 text-[#FCFBF8]">
+                <img
+                  src={depthFramePreviewImg}
+                  alt="1-frame depth preview"
+                  className="h-36 w-20 rounded-lg object-cover border border-white/15"
+                />
+                <div className="space-y-1 text-xs">
+                  <p className="font-display font-bold text-[#FEF08A]">1-Frame Depth Preview</p>
+                  <p className="text-[#FCFBF8]/80">{depthFramePreviewMsg}</p>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Collapsible Clip Settings */}
         {showAdvanced && (
           <div className="clay-well grid gap-4 p-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -772,6 +1005,11 @@ export default function DashboardPage() {
                     <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Credit Cost</p>
                     <p className="font-mono text-sm font-bold tabular-nums text-[#181715]">
                       {estimate.estimated_credits} credits
+                      {estimate.multiplier && estimate.multiplier > 1 ? (
+                        <span className="ml-1.5 rounded-full bg-[#E54826]/12 px-2 py-0.5 text-[10px] text-[#E54826]">
+                          {estimate.multiplier}x
+                        </span>
+                      ) : null}
                     </p>
                   </div>
                   <div>
@@ -787,6 +1025,12 @@ export default function DashboardPage() {
                     )}
                   </div>
                 </div>
+
+                {tierIneligible && estimate.ineligible_reason && (
+                  <p className="font-mono text-xs font-semibold text-[#D97706]">
+                    {estimate.ineligible_reason}
+                  </p>
+                )}
 
                 {exceedsLimit && (
                   <p className="font-mono text-xs font-semibold text-[#E54826]">
@@ -847,7 +1091,15 @@ export default function DashboardPage() {
             Credits are only consumed if at least 1 clip renders cleanly. Failed jobs
             auto-refund.
           </p>
-          {cantAfford ? (
+          {tierIneligible ? (
+            <Link
+              href="/billing"
+              className="clay-button clay-button-rec px-6 py-3 text-sm"
+            >
+              Upgrade to Unlock
+              <ArrowRight className="h-4 w-4" />
+            </Link>
+          ) : cantAfford ? (
             <Link
               href="/billing"
               className="clay-button clay-button-rec px-6 py-3 text-sm"

@@ -7,12 +7,22 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field
 
-from backend.config import HARD_MAX_CLIP_DURATION_SEC, CaptionScript, PacingMode, STTMode
-from worker.manifest import ArcType, BestPlatform, CaptionPreset, ClipManifest, ThumbnailConfig
+from backend.config import HARD_MAX_CLIP_DURATION_SEC, CaptionScript, DepthMode, PacingMode, STTMode
+from worker.manifest import (
+    ArcType,
+    BestPlatform,
+    CaptionPreset,
+    ClipManifest,
+    SceneLayoutMap,
+    TemplateDirectorPlan,
+    TextLayoutConfig,
+    ThumbnailConfig,
+)
 
 
 class CreateUrlJobRequest(BaseModel):
     url: Optional[str] = Field(default=None)
+    youtube_url: Optional[str] = Field(default=None)
     r2_object_key: Optional[str] = Field(default=None)
     original_filename: Optional[str] = Field(default=None)
     target_clips: int = Field(default=6, ge=1, le=20)
@@ -20,6 +30,13 @@ class CreateUrlJobRequest(BaseModel):
     pacing_mode: PacingMode = "auto_complete"
     stt_mode: STTMode = "auto_cheap"
     caption_preset: CaptionPreset = "hormozi_yellow"
+    template_id: Optional[str] = Field(default=None)
+    template_mode: Optional[str] = Field(default=None)
+    preferred_template_ids: Optional[list[str]] = Field(default=None)
+    template_overrides: dict[str, Any] | None = None
+    brand_kit_id: Optional[str] = Field(default=None)
+    depth_mode: DepthMode = "selective_burst"
+    include_nle_kit: bool = False
     caption_script: CaptionScript = "original"
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
@@ -49,6 +66,10 @@ class ClipSummary(BaseModel):
     yt_hashtags: list[str] = Field(default_factory=list)
     scraped_tags_used: list[str] = Field(default_factory=list)
     credit_line: str = ""
+    template_id: str = "hormozi_punch"
+    template_mode: str = "single"
+    preferred_template_ids: list[str] = Field(default_factory=list)
+    template_plan: TemplateDirectorPlan | None = None
     render_version: int
     video_url: str
     source_url: str
@@ -61,6 +82,18 @@ class ClipSummary(BaseModel):
     preview_thumb_text_url: str = ""
     preview_thumb_clean_url: str = ""
     preview_source_url: str = ""
+    preview_clean_video_url: str = ""
+    preview_depth_matte_url: str = ""
+    depth_proxy_url: str = ""
+    preview_depth_proxy_url: str = ""
+    nle_unlocked: bool = False
+    depth_mode: str = "selective_burst"
+    brand_kit_id: str | None = None
+    depth_applied: bool = False
+    depth_fallback_reason: str = ""
+    depth_matte_intervals: list[list[float]] = Field(default_factory=list)
+    scene_layout_map: SceneLayoutMap | None = None
+    text_layout: TextLayoutConfig | None = None
     assets_expired: bool = False
     thumbnail: ThumbnailConfig | None = None
     manifest: ClipManifest | None = None
@@ -82,6 +115,13 @@ class JobResponse(BaseModel):
     pacing_mode: str = "auto_complete"
     stt_mode: str = "auto_cheap"
     caption_preset: str = "hormozi_yellow"
+    template_id: str = "hormozi_punch"
+    template_mode: str = "single"
+    preferred_template_ids: list[str] = Field(default_factory=list)
+    template_overrides: dict[str, Any] | None = None
+    brand_kit_id: str | None = None
+    depth_mode: str = "selective_burst"
+    include_nle_kit: bool = False
     caption_script: str = "original"
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
@@ -100,18 +140,32 @@ class JobResponse(BaseModel):
 
 
 class EstimateUrlRequest(BaseModel):
-    url: str = Field(min_length=4)
+    url: Optional[str] = Field(default=None, min_length=4)
+    youtube_url: Optional[str] = Field(default=None, min_length=4)
+    template_id: Optional[str] = Field(default=None)
+    template_mode: Optional[str] = Field(default=None)
+    preferred_template_ids: Optional[list[str]] = Field(default=None)
+    depth_mode: DepthMode = "selective_burst"
+    include_nle_kit: bool = False
+
+    def resolved_url(self) -> str:
+        return (self.youtube_url or self.url or "").strip()
 
 
 class EstimateResponse(BaseModel):
     duration_sec: float
     estimated_credits: int
+    multiplier: float = 1.0
     user_credit_balance: int
     can_afford: bool
     will_watermark: bool
     max_allowed_minutes: int
     plan_tier: str
     exceeds_tier_limit: bool
+    tier_eligible: bool = True
+    ineligible_code: str = ""
+    ineligible_reason: str = ""
+    nle_upgrade_credits_per_clip: int = 5
     source_title: str = ""
 
 
@@ -131,7 +185,23 @@ class RerenderResponse(BaseModel):
     clip_id: str
     render_version: int
     video_url: str
+    used_fast_bake: bool = False
+    rematted_intervals: list[list[float]] = Field(default_factory=list)
     manifest: ClipManifest
+
+
+class UpdateTextLayoutRequest(BaseModel):
+    text_layout: TextLayoutConfig
+
+
+class TextLayoutResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    text_layout: TextLayoutConfig
+
+
+class BakeClipRequest(BaseModel):
+    text_layout: TextLayoutConfig | None = None
 
 
 class ThumbnailUpdateRequest(BaseModel):
@@ -176,6 +246,7 @@ class HardwareHealthInfo(BaseModel):
     cuda_vram_mb: int
     onnx_providers: list[str]
     cpu_count: int
+    matting_backend: str = "MODNetBackend"
     parallelism: HardwareParallelismInfo
 
 
@@ -187,6 +258,7 @@ class SystemHealthResponse(BaseModel):
     h264_amf_available: bool
     libass_available: bool
     cookies_file_status: str
+    matting_backend: str = "MODNetBackend"
     storage: StorageStatsInfo
     hardware: Optional[HardwareHealthInfo] = None
 
@@ -214,3 +286,39 @@ class PresignUploadResponse(BaseModel):
     expires_in: int = 900
     method: str = "PUT"
     headers: dict[str, str] = Field(default_factory=dict)
+
+
+class BrandKitCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    overrides: dict[str, Any] = Field(default_factory=dict)
+
+
+class BrandKitUpdateRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    overrides: Optional[dict[str, Any]] = None
+
+
+class BrandKitResponse(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    overrides: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+    updated_at: datetime
+
+
+class NleKitResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    nle_unlocked: bool
+    credits_charged: int = 0
+    bundle_url: str
+    files: list[str] = Field(default_factory=list)
+
+
+class DepthPreviewFrameResponse(BaseModel):
+    image_base64: str
+    template_id: str
+    hero_text: str
+    used_real_matte: bool = False
+    message: str = ""

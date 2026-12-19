@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
+import subprocess
 import tempfile
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -20,22 +22,26 @@ from sqlalchemy.orm import selectinload
 from backend.api.downloads import clip_to_summary, resolve_tenant_clip_and_job
 from backend.auth.supabase_auth import get_current_user
 from backend.billing.credits import (
+    NLE_UPGRADE_CREDITS,
     calculate_credit_cost,
     compute_job_expiry,
+    compute_job_pricing,
     count_user_active_jobs,
     get_tier_limits,
     inspect_youtube_url,
 )
 from backend.config import HARD_MAX_CLIP_DURATION_SEC, MAX_UPLOAD_BYTES, get_settings
 from backend.database import ClipRecord, JobRecord, get_db_session
-from backend.job_runner import get_job_runner, run_selective_rerender
-from backend.models.saas import CreditTransactionRecord, UserRecord
+from backend.job_runner import get_job_runner, run_deferred_bake, run_selective_rerender
+from backend.models.saas import BrandKitRecord, CreditTransactionRecord, UserRecord
 from backend.scheduler import run_scheduled_cleanup_sweep
 from backend.schemas import (
+    BakeClipRequest,
     CleanupRequest,
     CleanupResponse,
     ClipSummary,
     CreateUrlJobRequest,
+    DepthPreviewFrameResponse,
     EstimateResponse,
     EstimateUrlRequest,
     JobResponse,
@@ -43,15 +49,26 @@ from backend.schemas import (
     PresignUploadResponse,
     RerenderResponse,
     SystemHealthResponse,
+    TextLayoutResponse,
     ThumbnailResponse,
     ThumbnailUpdateRequest,
     UpdateManifestRequest,
+    UpdateTextLayoutRequest,
 )
 from backend.storage.manager import R2StorageBackend, get_storage_backend
 from backend.system.health import get_system_health
 from worker.compute_adapter import get_compute_profile
 from worker.ingest import IngestionError, probe_media, probe_media_url
 from worker.manifest import ClipManifest
+from worker.matting import render_single_depth_preview_frame
+from worker.spatial_layout import compute_smart_text_layout, sync_manifest_from_text_layout
+from worker.templates import (
+    DEFAULT_TEMPLATE_ID,
+    get_allowed_template_pool,
+    get_template,
+    list_templates,
+    normalize_template_selection,
+)
 from worker.thumbnail import regenerate_thumbnail_from_manifest
 
 router = APIRouter(prefix="/api", tags=["clipu"])
@@ -59,9 +76,64 @@ router = APIRouter(prefix="/api", tags=["clipu"])
 UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MB streaming chunks
 
 
+def _parse_preferred_template_ids_form(raw: Optional[str]) -> list[str] | None:
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return []
+    if text.startswith("["):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid preferred_template_ids JSON: {exc}") from exc
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def _resolve_template_selection_or_422(
+    *,
+    template_mode: Optional[str] = None,
+    template_id: Optional[str] = None,
+    preferred_template_ids: Optional[list[str]] = None,
+    caption_preset: Optional[str] = None,
+) -> tuple[str, str, list[str]]:
+    try:
+        return normalize_template_selection(
+            template_mode=template_mode,
+            template_id=template_id,
+            preferred_template_ids=preferred_template_ids,
+            caption_preset=caption_preset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+def _manifest_has_depth(manifest: ClipManifest) -> bool:
+    plan = getattr(manifest.captions, "template_plan", None)
+    if plan is not None:
+        if plan.depth_beats:
+            return True
+        if any(get_template(seg.template_id).style.has_depth_hero for seg in plan.foreground_segments):
+            return True
+    tpl_id = manifest.captions.template_id
+    if tpl_id and tpl_id != "auto" and get_template(tpl_id).style.has_depth_hero:
+        if getattr(manifest, "depth_render_mode", "hero_only") != "front_only":
+            return True
+    return False
+
+
 def _job_to_response(job: JobRecord, include_manifests: bool = False) -> JobResponse:
     meta = json.loads(job.source_metadata_json) if job.source_metadata_json else None
     expired = bool(getattr(job, "assets_expired", False))
+    raw_pref = getattr(job, "preferred_template_ids_json", None)
+    pref_ids: list[str] = []
+    if raw_pref:
+        try:
+            pref_ids = list(json.loads(raw_pref))
+        except Exception:
+            pref_ids = []
     return JobResponse(
         id=job.id,
         user_id=getattr(job, "user_id", ""),
@@ -78,6 +150,13 @@ def _job_to_response(job: JobRecord, include_manifests: bool = False) -> JobResp
         pacing_mode=job.pacing_mode,
         stt_mode=job.stt_mode,
         caption_preset=job.caption_preset,
+        template_id=getattr(job, "template_id", DEFAULT_TEMPLATE_ID) or DEFAULT_TEMPLATE_ID,
+        template_mode=getattr(job, "template_mode", "single") or "single",
+        preferred_template_ids=pref_ids,
+        template_overrides=json.loads(job.template_overrides_json) if getattr(job, "template_overrides_json", None) else None,
+        brand_kit_id=getattr(job, "brand_kit_id", None),
+        depth_mode=getattr(job, "depth_mode", "selective_burst") or "selective_burst",
+        include_nle_kit=bool(getattr(job, "include_nle_kit", False)),
         caption_script=job.caption_script,
         show_hook_banner=getattr(job, "show_hook_banner", True),
         enable_hook_reordering=job.enable_hook_reordering,
@@ -107,6 +186,12 @@ async def health() -> dict[str, str]:
         "encoder": profile.encoder.codec,
         "openrouter_configured": "yes" if bool(settings.openrouter_api_key) else "no",
     }
+
+
+@router.get("/templates")
+async def get_templates() -> list[dict[str, Any]]:
+    """Return all 10 curated motion-typography template specs (with tier tags, font families, and color tokens)."""
+    return [t.model_dump() for t in list_templates()]
 
 
 @router.get("/system/health", response_model=SystemHealthResponse)
@@ -221,13 +306,24 @@ async def estimate_job(
     request: Request,
     file: Optional[UploadFile] = File(default=None),
     url: Optional[str] = Form(default=None),
+    youtube_url: Optional[str] = Form(default=None),
+    template_id: Optional[str] = Form(default=None),
+    template_mode: Optional[str] = Form(default=None),
+    preferred_template_ids: Optional[str] = Form(default=None),
+    depth_mode: str = Form(default="selective_burst"),
+    include_nle_kit: bool = Form(default=False),
     current_user: UserRecord = Depends(get_current_user),
 ) -> EstimateResponse:
-    """Pre-flight credit & tier estimate for either YouTube URL or uploaded MP4/MOV."""
+    """Pre-flight credit, multiplier & tier estimate for YouTube URL or uploaded MP4/MOV."""
     settings = get_settings()
     limits = get_tier_limits(current_user.plan_tier)
     source_title = ""
     duration_sec = 0.0
+    eff_template_id = template_id
+    eff_template_mode = template_mode
+    eff_preferred_ids = _parse_preferred_template_ids_form(preferred_template_ids)
+    eff_depth_mode = depth_mode
+    eff_include_nle = include_nle_kit
 
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
@@ -235,10 +331,28 @@ async def estimate_job(
             body = EstimateUrlRequest.model_validate(await request.json())
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        info = await inspect_youtube_url(body.url.strip(), settings=settings)
+        resolved_u = body.resolved_url()
+        if not resolved_u:
+            raise HTTPException(status_code=422, detail="Provide either url or youtube_url")
+        eff_template_id = body.template_id
+        eff_template_mode = body.template_mode
+        eff_preferred_ids = body.preferred_template_ids
+        eff_depth_mode = body.depth_mode
+        eff_include_nle = body.include_nle_kit
+        norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+            template_mode=eff_template_mode,
+            template_id=eff_template_id,
+            preferred_template_ids=eff_preferred_ids,
+        )
+        info = await inspect_youtube_url(resolved_u, settings=settings)
         duration_sec = float(info["duration_sec"])
         source_title = str(info.get("title") or "")
     elif file is not None:
+        norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+            template_mode=eff_template_mode,
+            template_id=eff_template_id,
+            preferred_template_ids=eff_preferred_ids,
+        )
         _check_content_length_413(request, settings.max_upload_bytes)
         safe_suffix = Path(file.filename or "probe.mp4").suffix or ".mp4"
         fd, tmp_name = tempfile.mkstemp(prefix="clipu_est_", suffix=safe_suffix)
@@ -253,25 +367,181 @@ async def estimate_job(
             raise HTTPException(status_code=400, detail=f"Invalid media file: {exc}") from exc
         finally:
             tmp_path.unlink(missing_ok=True)
-    elif url and url.strip():
-        info = await inspect_youtube_url(url.strip(), settings=settings)
+    elif (youtube_url and youtube_url.strip()) or (url and url.strip()):
+        norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+            template_mode=eff_template_mode,
+            template_id=eff_template_id,
+            preferred_template_ids=eff_preferred_ids,
+        )
+        resolved_u = (youtube_url or url or "").strip()
+        info = await inspect_youtube_url(resolved_u, settings=settings)
         duration_sec = float(info["duration_sec"])
         source_title = str(info.get("title") or "")
     else:
         raise HTTPException(status_code=422, detail="Provide either a video file or a url")
 
-    est_credits = calculate_credit_cost(duration_sec)
+    quote = compute_job_pricing(
+        plan_tier=current_user.plan_tier,
+        duration_sec=duration_sec,
+        template_id=norm_tid,
+        template_mode=norm_mode,
+        preferred_template_ids=norm_pref,
+        depth_mode=eff_depth_mode,
+        include_nle_kit=eff_include_nle,
+    )
     exceeds = duration_sec > (limits.max_minutes * 60.0 + 1.0)
     return EstimateResponse(
         duration_sec=round(duration_sec, 2),
-        estimated_credits=est_credits,
+        estimated_credits=quote.estimated_credits,
+        multiplier=quote.multiplier,
         user_credit_balance=current_user.credit_balance,
-        can_afford=current_user.credit_balance >= est_credits,
+        can_afford=current_user.credit_balance >= quote.estimated_credits,
         will_watermark=limits.watermark,
         max_allowed_minutes=limits.max_minutes,
         plan_tier=current_user.plan_tier,
         exceeds_tier_limit=exceeds,
+        tier_eligible=quote.tier_eligible,
+        ineligible_code=quote.ineligible_code,
+        ineligible_reason=quote.ineligible_reason,
+        nle_upgrade_credits_per_clip=NLE_UPGRADE_CREDITS,
         source_title=source_title,
+    )
+
+
+def _extract_single_frame_bgr(video_path: Path, timestamp_sec: float) -> Any:
+    import cv2
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise IngestionError(f"Could not open video for depth preview: {video_path}")
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
+        idx = max(0, min(max(0, total - 1), int(round(max(0.0, timestamp_sec) * fps))))
+        cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+        ok, frame = cap.read()
+        if not ok or frame is None:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ok, frame = cap.read()
+        if not ok or frame is None:
+            raise IngestionError("Failed to decode preview frame")
+        return frame
+    finally:
+        cap.release()
+
+
+@router.post("/jobs/depth-preview-frame", response_model=DepthPreviewFrameResponse)
+async def depth_preview_single_frame(
+    request: Request,
+    file: Optional[UploadFile] = File(default=None),
+    url: Optional[str] = Form(default=None),
+    template_id: str = Form(default="eclipse_depth"),
+    hero_text: str = Form(default="8 MONTHS"),
+    timestamp_sec: float = Form(default=2.0),
+    _current_user: UserRecord = Depends(get_current_user),
+) -> DepthPreviewFrameResponse:
+    """Free 1-frame depth behind-speaker preview on the user's own video before upgrading."""
+    import cv2
+
+    settings = get_settings()
+    eff_url = url
+    eff_tpl = template_id
+    eff_text = hero_text
+    eff_ts = timestamp_sec
+
+    content_type = request.headers.get("content-type", "")
+    if "application/json" in content_type:
+        body = await request.json()
+        eff_url = str(body.get("url") or "")
+        eff_tpl = str(body.get("template_id") or "eclipse_depth")
+        eff_text = str(body.get("hero_text") or "8 MONTHS")
+        eff_ts = float(body.get("timestamp_sec") or 2.0)
+
+    resolved_tpl = get_template(eff_tpl)
+    frame_bgr = None
+
+    if file is not None:
+        safe_suffix = Path(file.filename or "preview.mp4").suffix or ".mp4"
+        fd, tmp_name = tempfile.mkstemp(prefix="clipu_dprev_", suffix=safe_suffix)
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            await _stream_upload_to_disk(file, tmp_path, max_bytes=settings.max_upload_bytes)
+            frame_bgr = await asyncio.to_thread(_extract_single_frame_bgr, tmp_path, eff_ts)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+    elif eff_url and eff_url.strip():
+        from backend.utils.ytdlp_config import build_ytdlp_opts
+
+        def _fetch_url_frame(target_url: str, ts: float):
+            import yt_dlp
+
+            opts = build_ytdlp_opts(
+                settings=settings,
+                base_opts={"quiet": True, "no_warnings": True, "noplaylist": True, "format": "b[height<=720]/b"},
+            )
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(target_url, download=False)
+            stream_url = str((info or {}).get("url") or "")
+            if not stream_url:
+                raise IngestionError("No direct stream URL available for single-frame preview.")
+            fd, jpg_name = tempfile.mkstemp(prefix="clipu_uf_", suffix=".jpg")
+            os.close(fd)
+            jpg_path = Path(jpg_name)
+            try:
+                proc = subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-ss",
+                        f"{max(0.0, ts):.2f}",
+                        "-i",
+                        stream_url,
+                        "-vframes",
+                        "1",
+                        str(jpg_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                if proc.returncode != 0 or not jpg_path.exists():
+                    raise IngestionError(proc.stderr.strip() or "Single-frame URL seek failed")
+                img = cv2.imread(str(jpg_path))
+                if img is None:
+                    raise IngestionError("Failed to decode extracted URL frame")
+                return img
+            finally:
+                jpg_path.unlink(missing_ok=True)
+
+        try:
+            frame_bgr = await asyncio.to_thread(_fetch_url_frame, eff_url.strip(), eff_ts)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Depth frame preview failed: {exc}") from exc
+    else:
+        raise HTTPException(status_code=422, detail="Provide either a video file or a url")
+
+    jpg_bytes, used_real = await asyncio.to_thread(
+        render_single_depth_preview_frame,
+        frame_bgr,
+        hero_text=eff_text,
+        template_id=resolved_tpl.template_id,
+        settings=settings,
+    )
+    b64 = base64.b64encode(jpg_bytes).decode("ascii")
+    return DepthPreviewFrameResponse(
+        image_base64=f"data:image/jpeg;base64,{b64}",
+        template_id=resolved_tpl.template_id,
+        hero_text=(eff_text or "8 MONTHS").strip().upper()[:24],
+        used_real_matte=used_real,
+        message=(
+            "1-frame depth preview ready. Upgrade to Starter/Creator to export full 1080p Depth clips."
+            if used_real
+            else "1-frame layout preview ready (portrait weights not cached locally)."
+        ),
     )
 
 
@@ -292,8 +562,21 @@ async def _atomic_create_and_debit_job(
     enable_hook_reordering: bool,
     enable_silence_trimming: bool,
     source_duration_sec: float,
+    template_id: str | None = None,
+    template_mode: str | None = None,
+    preferred_template_ids: list[str] | None = None,
+    template_overrides: dict[str, Any] | None = None,
+    brand_kit_id: str | None = None,
+    depth_mode: str = "selective_burst",
+    include_nle_kit: bool = False,
 ) -> JobRecord:
-    """Enforce tier limits, active job caps, & atomic conditional credit deduction in one transaction."""
+    """Enforce tier gating, multipliers, active job caps, & atomic conditional credit deduction."""
+    norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=preferred_template_ids,
+        caption_preset=caption_preset,
+    )
     limits = get_tier_limits(current_user.plan_tier)
     if source_duration_sec > (limits.max_minutes * 60.0 + 1.0):
         raise HTTPException(
@@ -302,6 +585,50 @@ async def _atomic_create_and_debit_job(
                 f"Video duration ({source_duration_sec / 60.0:.1f} min) exceeds your "
                 f"{current_user.plan_tier} plan cap of {limits.max_minutes} minutes."
             ),
+        )
+
+    raw_dmode = (depth_mode or "selective_burst").strip().lower()
+    merged_overrides = dict(template_overrides or {})
+    if raw_dmode == "front_only":
+        merged_overrides["depth_render_mode"] = "front_only"
+        norm_depth_mode = "selective_burst"
+    elif raw_dmode == "hero_only":
+        norm_depth_mode = "selective_burst"
+    elif raw_dmode == "full_clip":
+        norm_depth_mode = "full_clip"
+    else:
+        norm_depth_mode = "selective_burst"
+
+    resolved_brand_kit_id = (brand_kit_id or "").strip() or None
+    if resolved_brand_kit_id:
+        kit = (
+            await session.execute(
+                select(BrandKitRecord).where(
+                    BrandKitRecord.id == resolved_brand_kit_id,
+                    BrandKitRecord.user_id == current_user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not kit:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Brand kit not found")
+        merged_overrides = {**(kit.overrides_json or {}), **merged_overrides}
+
+    quote = compute_job_pricing(
+        plan_tier=current_user.plan_tier,
+        duration_sec=source_duration_sec,
+        template_id=norm_tid,
+        template_mode=norm_mode,
+        preferred_template_ids=norm_pref,
+        depth_mode=norm_depth_mode,
+        include_nle_kit=include_nle_kit,
+    )
+    if not quote.tier_eligible:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": quote.ineligible_code,
+                "message": quote.ineligible_reason,
+            },
         )
 
     active_count = await count_user_active_jobs(current_user.id)
@@ -314,7 +641,7 @@ async def _atomic_create_and_debit_job(
             ),
         )
 
-    cost = calculate_credit_cost(source_duration_sec)
+    cost = quote.estimated_credits
     upd = await session.execute(
         update(UserRecord)
         .where(UserRecord.id == current_user.id, UserRecord.credit_balance >= cost)
@@ -338,6 +665,13 @@ async def _atomic_create_and_debit_job(
         pacing_mode=pacing_mode,
         stt_mode=stt_mode,
         caption_preset=caption_preset,
+        template_id=norm_tid,
+        template_mode=norm_mode,
+        preferred_template_ids_json=json.dumps(norm_pref) if norm_pref else None,
+        template_overrides_json=json.dumps(merged_overrides) if merged_overrides else None,
+        brand_kit_id=resolved_brand_kit_id,
+        depth_mode=norm_depth_mode,
+        include_nle_kit=bool(include_nle_kit),
         caption_script=caption_script,
         show_hook_banner=show_hook_banner,
         enable_hook_reordering=enable_hook_reordering,
@@ -357,7 +691,13 @@ async def _atomic_create_and_debit_job(
             delta=-cost,
             reason="job_debit",
             job_id=job_id,
-            metadata_json={"source_type": source_type, "duration_sec": round(source_duration_sec, 2)},
+            metadata_json={
+                "source_type": source_type,
+                "duration_sec": round(source_duration_sec, 2),
+                "multiplier": quote.multiplier,
+                "depth_mode": job.depth_mode,
+                "include_nle_kit": job.include_nle_kit,
+            },
         )
     )
     await session.commit()
@@ -375,6 +715,13 @@ async def create_unified_job(
     pacing_mode: str = Form(default="auto_complete"),
     stt_mode: str = Form(default="auto_cheap"),
     caption_preset: str = Form(default="hormozi_yellow"),
+    template_id: Optional[str] = Form(default=None),
+    template_mode: Optional[str] = Form(default=None),
+    preferred_template_ids: Optional[str] = Form(default=None),
+    brand_kit_id: Optional[str] = Form(default=None),
+    template_overrides_json: Optional[str] = Form(default=None),
+    depth_mode: str = Form(default="selective_burst"),
+    include_nle_kit: bool = Form(default=False),
     caption_script: str = Form(default="original"),
     show_hook_banner: bool = Form(default=True),
     enable_hook_reordering: bool = Form(default=False),
@@ -398,6 +745,15 @@ async def create_unified_job(
             detail=f"max_duration_sec must be between 10 and {HARD_MAX_CLIP_DURATION_SEC:.0f} seconds",
         )
 
+    parsed_overrides = json.loads(template_overrides_json) if template_overrides_json else None
+    parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
+    # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
+    _resolve_template_selection_or_422(
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=parsed_preferred,
+        caption_preset=caption_preset,
+    )
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     if file is not None:
         _check_content_length_413(request, settings.max_upload_bytes)
@@ -424,6 +780,13 @@ async def create_unified_job(
                 pacing_mode=pacing_mode,
                 stt_mode=stt_mode,
                 caption_preset=caption_preset,
+                template_id=template_id,
+                template_mode=template_mode,
+                preferred_template_ids=parsed_preferred,
+                template_overrides=parsed_overrides,
+                brand_kit_id=brand_kit_id,
+                depth_mode=depth_mode,
+                include_nle_kit=include_nle_kit,
                 caption_script=caption_script,
                 show_hook_banner=show_hook_banner,
                 enable_hook_reordering=enable_hook_reordering,
@@ -448,6 +811,13 @@ async def create_unified_job(
             pacing_mode=pacing_mode,
             stt_mode=stt_mode,
             caption_preset=caption_preset,
+            template_id=template_id,
+            template_mode=template_mode,
+            preferred_template_ids=parsed_preferred,
+            template_overrides=parsed_overrides,
+            brand_kit_id=brand_kit_id,
+            depth_mode=depth_mode,
+            include_nle_kit=include_nle_kit,
             caption_script=caption_script,
             show_hook_banner=show_hook_banner,
             enable_hook_reordering=enable_hook_reordering,
@@ -470,6 +840,13 @@ async def create_upload_job(
     pacing_mode: str = Form(default="auto_complete"),
     stt_mode: str = Form(default="auto_cheap"),
     caption_preset: str = Form(default="hormozi_yellow"),
+    template_id: Optional[str] = Form(default=None),
+    template_mode: Optional[str] = Form(default=None),
+    preferred_template_ids: Optional[str] = Form(default=None),
+    brand_kit_id: Optional[str] = Form(default=None),
+    template_overrides_json: Optional[str] = Form(default=None),
+    depth_mode: str = Form(default="selective_burst"),
+    include_nle_kit: bool = Form(default=False),
     caption_script: str = Form(default="original"),
     show_hook_banner: bool = Form(default=True),
     enable_hook_reordering: bool = Form(default=False),
@@ -484,6 +861,15 @@ async def create_upload_job(
         )
     settings = get_settings()
     _check_content_length_413(request, settings.max_upload_bytes)
+    parsed_overrides = json.loads(template_overrides_json) if template_overrides_json else None
+    parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
+    # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
+    _resolve_template_selection_or_422(
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=parsed_preferred,
+        caption_preset=caption_preset,
+    )
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     safe_name = Path(file.filename or "upload.mp4").name
     upload_path = settings.uploads_dir / f"{job_id}_{safe_name}"
@@ -508,6 +894,13 @@ async def create_upload_job(
             pacing_mode=pacing_mode,
             stt_mode=stt_mode,
             caption_preset=caption_preset,
+            template_id=template_id,
+            template_mode=template_mode,
+            preferred_template_ids=parsed_preferred,
+            template_overrides=parsed_overrides,
+            brand_kit_id=brand_kit_id,
+            depth_mode=depth_mode,
+            include_nle_kit=include_nle_kit,
             caption_script=caption_script,
             show_hook_banner=show_hook_banner,
             enable_hook_reordering=enable_hook_reordering,
@@ -535,14 +928,15 @@ async def create_url_job(
         )
     settings = get_settings()
     job_id = f"job_{uuid.uuid4().hex[:10]}"
+    raw_url = (payload.youtube_url or payload.url or "").strip()
     if payload.r2_object_key and payload.r2_object_key.strip():
         r2_key = payload.r2_object_key.strip()
         src_dur = await _probe_r2_upload_duration(r2_key, current_user=current_user, settings=settings)
         source_type = "r2"
         source_value = r2_key
         orig_name = Path(payload.original_filename or r2_key).name[:250]
-    elif payload.url and payload.url.strip():
-        clean_url = payload.url.strip()
+    elif raw_url:
+        clean_url = raw_url
         info = await inspect_youtube_url(clean_url, settings=settings)
         src_dur = float(info["duration_sec"])
         source_type = "url"
@@ -563,6 +957,13 @@ async def create_url_job(
         pacing_mode=payload.pacing_mode,
         stt_mode=payload.stt_mode,
         caption_preset=payload.caption_preset,
+        template_id=payload.template_id,
+        template_mode=payload.template_mode,
+        preferred_template_ids=payload.preferred_template_ids,
+        template_overrides=payload.template_overrides,
+        brand_kit_id=payload.brand_kit_id,
+        depth_mode=payload.depth_mode,
+        include_nle_kit=payload.include_nle_kit,
         caption_script=payload.caption_script,
         show_hook_banner=payload.show_hook_banner,
         enable_hook_reordering=payload.enable_hook_reordering,
@@ -690,6 +1091,57 @@ async def update_clip_manifest(
     manifest.job_id = job_id
     manifest.clip_id = clip_id
     manifest.watermark = bool(job.is_watermarked)
+    norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+        template_mode=manifest.captions.template_mode,
+        template_id=manifest.captions.template_id,
+        preferred_template_ids=manifest.captions.preferred_template_ids,
+        caption_preset=manifest.captions.preset,
+    )
+    manifest.captions.template_mode = norm_mode  # type: ignore[assignment]
+    manifest.captions.preferred_template_ids = norm_pref
+    if norm_mode == "single":
+        manifest.captions.template_id = norm_tid
+    elif manifest.captions.template_plan is not None:
+        manifest.captions.template_id = manifest.captions.template_plan.body_template_id
+    else:
+        manifest.captions.template_id = norm_tid
+
+    eff_dmode = (
+        "full_clip"
+        if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
+        else manifest.depth_mode
+    )
+    rerender_quote = compute_job_pricing(
+        plan_tier=current_user.plan_tier,
+        duration_sec=60.0,
+        template_id=manifest.captions.template_id,
+        template_mode=norm_mode,
+        preferred_template_ids=norm_pref,
+        has_depth_in_plan=_manifest_has_depth(manifest),
+        depth_mode=eff_dmode,
+    )
+    if not rerender_quote.tier_eligible:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": rerender_quote.ineligible_code,
+                "message": rerender_quote.ineligible_reason,
+            },
+        )
+    clip.template_id = manifest.captions.template_id
+    clip.template_mode = norm_mode
+    clip.preferred_template_ids_json = json.dumps(norm_pref) if norm_pref else None
+    clip.template_plan_json = (
+        manifest.captions.template_plan.model_dump_json()
+        if manifest.captions.template_plan is not None
+        else None
+    )
+    clip.template_overrides_json = (
+        json.dumps(manifest.captions.template_overrides)
+        if manifest.captions.template_overrides
+        else None
+    )
+    await session.commit()
 
     if payload.rerender:
         version = await run_selective_rerender(job_id, clip_id, manifest)
@@ -720,10 +1172,18 @@ async def patch_clip_manifest_shortcut(
     return await update_clip_manifest(clip.job_id, clip.clip_id, payload, current_user, session)
 
 
+class RerenderBody(BaseModel):
+    template_id: Optional[str] = None
+    template_mode: Optional[str] = None
+    preferred_template_ids: Optional[list[str]] = None
+    template_overrides: Optional[dict[str, Any]] = None
+
+
 @router.post("/jobs/{job_id}/clips/{clip_id}/rerender", response_model=RerenderResponse)
 async def trigger_rerender(
     job_id: str,
     clip_id: str,
+    payload: Optional[RerenderBody] = Body(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> RerenderResponse:
@@ -732,6 +1192,99 @@ async def trigger_rerender(
         raise HTTPException(status_code=410, detail="Clip assets have expired")
     manifest = ClipManifest.load(clip.manifest_path)
     manifest.watermark = bool(job.is_watermarked)
+    if payload is not None:
+        if payload.template_overrides is not None:
+            manifest.captions.template_overrides = dict(payload.template_overrides)
+            clip.template_overrides_json = json.dumps(manifest.captions.template_overrides)
+
+        has_tpl_change = (
+            payload.template_mode is not None
+            or payload.preferred_template_ids is not None
+            or payload.template_id is not None
+        )
+        if has_tpl_change:
+            norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
+                template_mode=payload.template_mode,
+                template_id=payload.template_id,
+                preferred_template_ids=payload.preferred_template_ids,
+                caption_preset=manifest.captions.preset,
+            )
+            rerender_quote = compute_job_pricing(
+                plan_tier=current_user.plan_tier,
+                duration_sec=60.0,
+                template_id=norm_tid,
+                template_mode=norm_mode,
+                preferred_template_ids=norm_pref,
+                depth_mode=(
+                    "full_clip"
+                    if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
+                    else manifest.depth_mode
+                ),
+            )
+            if not rerender_quote.tier_eligible:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": rerender_quote.ineligible_code,
+                        "message": rerender_quote.ineligible_reason,
+                    },
+                )
+            manifest.captions.template_mode = norm_mode  # type: ignore[assignment]
+            manifest.captions.preferred_template_ids = norm_pref
+            clip.template_mode = norm_mode
+            clip.preferred_template_ids_json = json.dumps(norm_pref) if norm_pref else None
+
+            if norm_mode in ("auto", "auto_preferred"):
+                from worker.director import apply_director_plan_to_manifest
+
+                pool = get_allowed_template_pool(
+                    template_mode=norm_mode,
+                    template_id=norm_tid,
+                    preferred_template_ids=norm_pref,
+                    plan_tier=current_user.plan_tier,
+                )
+                await apply_director_plan_to_manifest(
+                    manifest=manifest,
+                    mode=norm_mode,
+                    allowed_template_ids=pool,
+                    settings=get_settings(),
+                )
+                clip.template_id = manifest.captions.template_id
+                clip.template_plan_json = (
+                    manifest.captions.template_plan.model_dump_json()
+                    if manifest.captions.template_plan is not None
+                    else None
+                )
+            else:
+                manifest.captions.template_plan = None
+                manifest.captions.template_id = norm_tid
+                clip.template_id = norm_tid
+                clip.template_plan_json = None
+            manifest.text_layout = compute_smart_text_layout(manifest=manifest)
+            clip.text_layout_json = manifest.text_layout.model_dump_json()
+        else:
+            rerender_quote = compute_job_pricing(
+                plan_tier=current_user.plan_tier,
+                duration_sec=60.0,
+                template_id=manifest.captions.template_id,
+                template_mode=manifest.captions.template_mode,
+                preferred_template_ids=manifest.captions.preferred_template_ids,
+                has_depth_in_plan=_manifest_has_depth(manifest),
+                depth_mode=(
+                    "full_clip"
+                    if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
+                    else manifest.depth_mode
+                ),
+            )
+            if not rerender_quote.tier_eligible:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail={
+                        "code": rerender_quote.ineligible_code,
+                        "message": rerender_quote.ineligible_reason,
+                    },
+                )
+        await session.commit()
     version = await run_selective_rerender(job_id, clip_id, manifest)
     return RerenderResponse(
         job_id=job_id,
@@ -746,11 +1299,120 @@ async def trigger_rerender(
 async def trigger_rerender_shortcut(
     clip_id: str,
     job_id: Optional[str] = Query(default=None),
+    payload: Optional[RerenderBody] = Body(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> RerenderResponse:
     clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id)
-    return await trigger_rerender(clip.job_id, clip.clip_id, current_user, session)
+    return await trigger_rerender(clip.job_id, clip.clip_id, payload, current_user, session)
+
+
+@router.patch("/jobs/{job_id}/clips/{clip_id}/text-layout", response_model=TextLayoutResponse)
+async def patch_clip_text_layout(
+    job_id: str,
+    clip_id: str,
+    payload: UpdateTextLayoutRequest,
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> TextLayoutResponse:
+    """Instant non-rendering save of dragged/scaled/rotated text_layout coordinates & lines."""
+    clip, job = await _get_tenant_clip_and_job_or_404(session, current_user.id, job_id, clip_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="Clip assets have expired")
+
+    tl = payload.text_layout
+    has_behind_depth = any(
+        b.layer == "behind" and not b.promote_to_front
+        for b in (tl.depth_beats or [])
+    )
+    if has_behind_depth and (current_user.plan_tier or "free").strip().lower() == "free":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "DEPTH_REQUIRES_PAID",
+                "message": "Depth behind-speaker placement requires a Starter, Creator, or Pro plan.",
+            },
+        )
+
+    manifest = ClipManifest.load(clip.manifest_path) if Path(clip.manifest_path).exists() else None
+    if manifest is not None:
+        manifest.text_layout = tl
+        sync_manifest_from_text_layout(manifest)
+        manifest.save(clip.manifest_path)
+
+    clip.text_layout_json = tl.model_dump_json()
+    await session.commit()
+    return TextLayoutResponse(job_id=job_id, clip_id=clip_id, text_layout=tl)
+
+
+@router.patch("/clips/{clip_id}/text-layout", response_model=TextLayoutResponse)
+async def patch_clip_text_layout_shortcut(
+    clip_id: str,
+    payload: UpdateTextLayoutRequest,
+    job_id: Optional[str] = Query(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> TextLayoutResponse:
+    clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id)
+    return await patch_clip_text_layout(clip.job_id, clip.clip_id, payload, current_user, session)
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/bake", response_model=RerenderResponse)
+async def bake_clip_endpoint(
+    job_id: str,
+    clip_id: str,
+    payload: Optional[BakeClipRequest] = Body(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> RerenderResponse:
+    """Fast Deferred HD Bake over retained clean_reframed.mp4 (and cached depth_matte.mp4)."""
+    clip, job = await _get_tenant_clip_and_job_or_404(session, current_user.id, job_id, clip_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="Clip assets have expired")
+
+    manifest = ClipManifest.load(clip.manifest_path)
+    manifest.watermark = bool(job.is_watermarked)
+    if payload is not None and payload.text_layout is not None:
+        manifest.text_layout = payload.text_layout
+        sync_manifest_from_text_layout(manifest)
+        clip.text_layout_json = payload.text_layout.model_dump_json()
+
+    has_behind = any(
+        (not b.promote_to_front)
+        for b in (manifest.depth_hero_beats or [])
+    )
+    if has_behind and (current_user.plan_tier or "free").strip().lower() == "free":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "code": "DEPTH_REQUIRES_PAID",
+                "message": "Full 1080p Depth behind-speaker export requires a Starter, Creator, or Pro pack.",
+            },
+        )
+    await session.commit()
+
+    version, used_fast, rematted = await run_deferred_bake(job_id, clip_id, manifest)
+    return RerenderResponse(
+        job_id=job_id,
+        clip_id=clip_id,
+        render_version=version,
+        video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video?v={version}",
+        used_fast_bake=used_fast,
+        rematted_intervals=rematted,
+        manifest=ClipManifest.load(clip.manifest_path),
+    )
+
+
+@router.post("/clips/{clip_id}/bake", response_model=RerenderResponse)
+async def bake_clip_shortcut(
+    clip_id: str,
+    job_id: Optional[str] = Query(default=None),
+    payload: Optional[BakeClipRequest] = Body(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> RerenderResponse:
+    clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id)
+    return await bake_clip_endpoint(clip.job_id, clip.clip_id, payload, current_user, session)
 
 
 @router.get("/jobs/{job_id}/clips/{clip_id}/video")
