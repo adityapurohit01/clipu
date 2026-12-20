@@ -13,6 +13,9 @@ from worker.manifest import DepthHeroBeat, ShotSpec
 
 logger = logging.getLogger(__name__)
 
+FLOW_DOWNSCALE_WIDTH = 540
+FLOW_DOWNSCALE_HEIGHT = 960
+
 
 @dataclass
 class StabilizerResult:
@@ -90,20 +93,82 @@ def is_hard_shot_cut(
     return bhatt >= hist_thresh
 
 
+def resolve_dis_flow_size(frame_w: int, frame_h: int) -> tuple[int, int]:
+    """Return bounded 540x960 target resolution for CPU DIS optical flow."""
+    if frame_w <= 0 or frame_h <= 0:
+        return (FLOW_DOWNSCALE_WIDTH, FLOW_DOWNSCALE_HEIGHT)
+    scale = min(
+        1.0,
+        FLOW_DOWNSCALE_WIDTH / float(frame_w),
+        FLOW_DOWNSCALE_HEIGHT / float(frame_h),
+    )
+    if frame_w >= 1080 and frame_h >= 1920:
+        return (FLOW_DOWNSCALE_WIDTH, FLOW_DOWNSCALE_HEIGHT)
+    return (max(16, int(round(frame_w * scale))), max(16, int(round(frame_h * scale))))
+
+
+def compute_scaled_dis_flow(
+    prev_frame: np.ndarray,
+    curr_frame: np.ndarray,
+    flow_engine: Any,
+    flow_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Compute DIS optical flow at reduced (540x960) resolution and scale vectors back to input resolution."""
+    prev_gray = (
+        cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
+        if prev_frame.ndim == 3
+        else prev_frame
+    )
+    curr_gray = (
+        cv2.cvtColor(curr_frame, cv2.COLOR_BGR2GRAY)
+        if curr_frame.ndim == 3
+        else curr_frame
+    )
+    full_h, full_w = prev_gray.shape[:2]
+    target_w, target_h = flow_size or resolve_dis_flow_size(full_w, full_h)
+    if (full_w, full_h) != (target_w, target_h):
+        prev_small = cv2.resize(prev_gray, (target_w, target_h), interpolation=cv2.INTER_AREA)
+        curr_small = cv2.resize(curr_gray, (target_w, target_h), interpolation=cv2.INTER_AREA)
+    else:
+        prev_small = prev_gray
+        curr_small = curr_gray
+
+    small_h, small_w = prev_small.shape[:2]
+    flow_small = flow_engine.calc(prev_small, curr_small, None)
+    if (small_w, small_h) == (full_w, full_h):
+        return flow_small.astype(np.float32)
+
+    flow_full = cv2.resize(flow_small, (full_w, full_h), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    flow_full[..., 0] *= float(full_w) / max(1, small_w)
+    flow_full[..., 1] *= float(full_h) / max(1, small_h)
+    return flow_full
+
+
 def _warp_alpha_by_flow(
     prev_alpha: np.ndarray,
     prev_gray_small: np.ndarray,
     curr_gray_small: np.ndarray,
     flow_engine: Any,
+    flow_size: tuple[int, int] = (FLOW_DOWNSCALE_WIDTH, FLOW_DOWNSCALE_HEIGHT),
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Warp prev_alpha using DISOpticalFlow and return (warped_alpha, normalized_motion_weight)."""
-    flow_small = flow_engine.calc(prev_gray_small, curr_gray_small, None)
-    mh, mw = prev_alpha.shape[:2]
+    """Warp prev_alpha using 540x960 DISOpticalFlow and return (warped_alpha, normalized_motion_weight)."""
     sh, sw = prev_gray_small.shape[:2]
+    tw = min(sw, max(16, int(flow_size[0])))
+    th = min(sh, max(16, int(flow_size[1])))
+    if (sw, sh) != (tw, th):
+        prev_in = cv2.resize(prev_gray_small, (tw, th), interpolation=cv2.INTER_AREA)
+        curr_in = cv2.resize(curr_gray_small, (tw, th), interpolation=cv2.INTER_AREA)
+    else:
+        prev_in = prev_gray_small
+        curr_in = curr_gray_small
 
-    flow_full = cv2.resize(flow_small, (mw, mh), interpolation=cv2.INTER_LINEAR)
-    flow_full[..., 0] *= float(mw) / max(1, sw)
-    flow_full[..., 1] *= float(mh) / max(1, sh)
+    flow_small = flow_engine.calc(prev_in, curr_in, None)
+    mh, mw = prev_alpha.shape[:2]
+    esh, esw = prev_in.shape[:2]
+
+    flow_full = cv2.resize(flow_small, (mw, mh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    flow_full[..., 0] *= float(mw) / max(1, esw)
+    flow_full[..., 1] *= float(mh) / max(1, esh)
 
     grid_x, grid_y = np.meshgrid(
         np.arange(mw, dtype=np.float32),
@@ -243,6 +308,7 @@ def stabilize_matte_sequence(
         return StabilizerResult(mattes_uint8=[], shot_cut_resets=0, adjusted_beats=list(beats))
 
     out_h, out_w = frames_bgr[0].shape[:2]
+    flow_w, flow_h = resolve_dis_flow_size(out_w, out_h)
     dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
     shot_cut_frames: set[int] = set()
     if shots:
@@ -251,7 +317,7 @@ def stabilize_matte_sequence(
 
     mattes_uint8: list[np.ndarray] = []
     prev_small_bgr: np.ndarray | None = None
-    prev_small_gray: np.ndarray | None = None
+    prev_flow_gray: np.ndarray | None = None
     prev_alpha_model: np.ndarray | None = None
     prev_idx = -2
     resets = 0
@@ -264,12 +330,14 @@ def stabilize_matte_sequence(
             mattes_uint8.append(np.full((out_h, out_w), 255, dtype=np.uint8))
             prev_alpha_model = None
             prev_small_bgr = None
-            prev_small_gray = None
+            prev_flow_gray = None
             continue
 
-        mh, mw = raw.shape[:2]
         small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
-        small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+        flow_gray = cv2.cvtColor(
+            cv2.resize(frame, (flow_w, flow_h), interpolation=cv2.INTER_AREA),
+            cv2.COLOR_BGR2GRAY,
+        )
 
         # Stage 1: Shot-Cut Hard Reset (or gap between selective bursts)
         cut_detected = False
@@ -283,14 +351,15 @@ def stabilize_matte_sequence(
             prev_alpha_model = None
             resets += 1
 
-        # Stage 2: Optical-Flow-Warped Adaptive EMA
+        # Stage 2: Optical-Flow-Warped Adaptive EMA (540x960 DIS flow)
         raw_f = np.clip(raw.astype(np.float32), 0.0, 1.0)
-        if prev_alpha_model is not None and prev_small_gray is not None and prev_alpha_model.shape == raw_f.shape:
+        if prev_alpha_model is not None and prev_flow_gray is not None and prev_alpha_model.shape == raw_f.shape:
             warped_prev, blend_w = _warp_alpha_by_flow(
                 prev_alpha_model,
-                prev_small_gray,
-                small_gray,
+                prev_flow_gray,
+                flow_gray,
                 dis_flow,
+                flow_size=(flow_w, flow_h),
             )
             stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
         else:
@@ -298,7 +367,7 @@ def stabilize_matte_sequence(
 
         prev_alpha_model = stab_model
         prev_small_bgr = small_bgr
-        prev_small_gray = small_gray
+        prev_flow_gray = flow_gray
         prev_idx = idx
 
         # Stage 3: Edge-Aware Upsampling via Fast Guided Filter

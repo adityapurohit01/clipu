@@ -1594,12 +1594,117 @@ def format_episode_notes_txt(episode_pack: dict[str, Any], source_title: str = "
     )
 
 
+@dataclass(frozen=True)
+class VfrInspection:
+    is_vfr: bool
+    r_fps: float
+    avg_fps: float
+    target_cfr_fps: int
+
+
+def _parse_rate_ratio(rate_str: str | None) -> float:
+    raw = (rate_str or "").strip()
+    if not raw or raw == "0/0":
+        return 0.0
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        try:
+            n_val = float(num)
+            d_val = float(den)
+            return n_val / d_val if d_val > 0 else 0.0
+        except ValueError:
+            return 0.0
+    try:
+        return float(raw)
+    except ValueError:
+        return 0.0
+
+
+def inspect_video_vfr_and_cfr_target(video_path: Path) -> VfrInspection:
+    """Detect Variable Frame Rate (VFR) or abnormal timebase via ffprobe and pick CFR target (30/60)."""
+    cmd = [
+        "ffprobe",
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-select_streams",
+        "v:0",
+        "-show_streams",
+        str(video_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    r_fps = 30.0
+    avg_fps = 30.0
+    if proc.returncode == 0 and proc.stdout:
+        try:
+            payload = json.loads(proc.stdout)
+            v_stream = (payload.get("streams") or [{}])[0]
+            r_fps = _parse_rate_ratio(v_stream.get("r_frame_rate"))
+            avg_fps = _parse_rate_ratio(v_stream.get("avg_frame_rate"))
+        except Exception:
+            pass
+
+    if avg_fps <= 0.0 and r_fps > 0.0 and r_fps <= 240.0:
+        avg_fps = r_fps
+    if r_fps <= 0.0 and avg_fps > 0.0:
+        r_fps = avg_fps
+
+    is_vfr = False
+    if r_fps > 120.0 or r_fps <= 0.0 or avg_fps <= 0.0:
+        is_vfr = True
+    elif abs(r_fps - avg_fps) / max(r_fps, avg_fps, 1e-6) > 0.01:
+        is_vfr = True
+    else:
+        # Check early frame duration variance in case header averages mask VFR jitter
+        f_cmd = [
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            "%+3",
+            "-show_entries",
+            "frame=pkt_duration_time",
+            "-of",
+            "csv=p=0",
+            str(video_path),
+        ]
+        f_proc = subprocess.run(f_cmd, capture_output=True, text=True, timeout=15)
+        if f_proc.returncode == 0 and f_proc.stdout:
+            durs = []
+            for ln in f_proc.stdout.splitlines():
+                ln_s = ln.strip().rstrip(",")
+                if not ln_s or ln_s == "N/A":
+                    continue
+                try:
+                    val = float(ln_s)
+                    if val > 0:
+                        durs.append(val)
+                except ValueError:
+                    continue
+            if len(durs) >= 5:
+                mean_d = sum(durs) / len(durs)
+                if mean_d > 0 and ((max(durs) - min(durs)) / mean_d) > 0.15:
+                    is_vfr = True
+
+    target_fps = 60 if (avg_fps >= 50.0 and avg_fps <= 240.0) else 30
+    return VfrInspection(
+        is_vfr=is_vfr,
+        r_fps=round(r_fps, 4),
+        avg_fps=round(avg_fps, 4),
+        target_cfr_fps=target_fps,
+    )
+
+
 def _extract_segment_mp4(
     source_video: Path,
     start_sec: float,
     dur_sec: float,
     out_path: Path,
     has_audio: bool,
+    cfr_target_fps: int | None = None,
 ) -> None:
     cmd = [
         "ffmpeg",
@@ -1617,6 +1722,10 @@ def _extract_segment_mp4(
     if not has_audio:
         cmd.extend(["-f", "lavfi", "-t", f"{dur_sec:.3f}", "-i", "anullsrc=r=48000:cl=stereo"])
         cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+    if cfr_target_fps is not None:
+        cmd.extend(["-vf", f"setpts=PTS-STARTPTS,fps={int(cfr_target_fps)}", "-fps_mode", "cfr"])
+        if has_audio:
+            cmd.extend(["-af", "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"])
     cmd.extend(
         [
             "-c:v",
@@ -1657,6 +1766,15 @@ def slice_winning_clips(
     """Clip-First Slicing: extract ±5.0s buffer, snap boundaries to scene cuts, enforce <=179.5s, slice ONCE."""
     src_dur = total_duration or transcript.duration or 3600.0
     effective_max = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
+    vfr_info = inspect_video_vfr_and_cfr_target(source_video)
+    cfr_fps: int | None = vfr_info.target_cfr_fps if vfr_info.is_vfr else None
+    if vfr_info.is_vfr:
+        logger.info(
+            "VFR source detected: cfr_normalized=True orig_r_fps=%.3f orig_avg_fps=%.3f target_fps=%d",
+            vfr_info.r_fps,
+            vfr_info.avg_fps,
+            vfr_info.target_cfr_fps,
+        )
     sliced: list[tuple[HighlightCandidate, Path]] = []
 
     for cand in candidates:
@@ -1672,7 +1790,14 @@ def slice_winning_clips(
             buf_dur = max(1.0, buf_end - buf_start)
             buf_path = clip_dir / "_buffered.mp4"
 
-            _extract_segment_mp4(source_video, buf_start, buf_dur, buf_path, has_audio)
+            _extract_segment_mp4(
+                source_video,
+                buf_start,
+                buf_dur,
+                buf_path,
+                has_audio,
+                cfr_target_fps=cfr_fps,
+            )
 
             # Build buffer-relative words for scene-cut snapping guard
             buf_words = [
@@ -1719,6 +1844,12 @@ def slice_winning_clips(
 
             # Trim buffered file ONCE into final source_clip.mp4 with reset PTS
             final_dur = min(effective_max, max(0.5, final_end - final_start))
+            vf_trim = f"setpts=PTS-STARTPTS,fps={cfr_fps}" if cfr_fps is not None else "setpts=PTS-STARTPTS"
+            af_trim = (
+                "asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0"
+                if (cfr_fps is not None and has_audio)
+                else "asetpts=PTS-STARTPTS"
+            )
             trim_cmd = [
                 "ffmpeg",
                 "-y",
@@ -1732,9 +1863,10 @@ def slice_winning_clips(
                 "-i",
                 str(buf_path),
                 "-vf",
-                "setpts=PTS-STARTPTS",
+                vf_trim,
+                *(["-fps_mode", "cfr"] if cfr_fps is not None else []),
                 "-af",
-                "asetpts=PTS-STARTPTS",
+                af_trim,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -1805,7 +1937,14 @@ def slice_winning_clips(
         for seg_idx, seg in enumerate(cand.segments):
             seg_dur = max(0.5, seg.source_end - seg.source_start)
             seg_path = clip_dir / f"_seg_{seg_idx:02d}.mp4"
-            _extract_segment_mp4(source_video, seg.source_start, seg_dur, seg_path, has_audio)
+            _extract_segment_mp4(
+                source_video,
+                seg.source_start,
+                seg_dur,
+                seg_path,
+                has_audio,
+                cfr_target_fps=cfr_fps,
+            )
             seg_files.append(seg_path)
 
             for w in transcript.words:

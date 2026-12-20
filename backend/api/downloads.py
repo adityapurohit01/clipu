@@ -121,7 +121,7 @@ def clip_to_summary(
     if include_manifest:
         manifest_obj = loaded_manifest
 
-    dur_sec = clip.duration_sec
+    dur_sec = float(clip.duration_sec or 0.0)
     if dur_sec <= 0.0 and loaded_manifest and loaded_manifest.shots:
         dur_sec = round(max(s.end for s in loaded_manifest.shots), 2)
 
@@ -200,6 +200,17 @@ def clip_to_summary(
     ai_limit = max(1, int(get_settings().max_ai_thumbs_per_clip))
     conf_avail = bool(getattr(loaded_manifest.captions, "confidence_available", False)) if loaded_manifest else False
 
+    r_state = getattr(clip, "render_state", "preview_ready") or "preview_ready"
+    rendered_ready = r_state != "preview_ready"
+    rendered_url = (
+        signed["preview_video_url"]
+        or (
+            f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/video?v={clip.render_version}"
+            if not assets_expired
+            else None
+        )
+    ) if rendered_ready else None
+
     return ClipSummary(
         clip_id=clip.clip_id,
         job_id=clip.job_id,
@@ -235,11 +246,13 @@ def clip_to_summary(
         ),
         preferred_template_ids=pref_ids,
         template_plan=parsed_plan,
-        render_state=getattr(clip, "render_state", "preview_ready") or "preview_ready",
+        render_state=r_state,
         layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
         baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
         render_version=clip.render_version,
         video_url=signed["preview_video_url"] or f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/video?v={clip.render_version}",
+        rendered_url=rendered_url,
+        clean_video_url=signed["preview_clean_video_url"],
         source_url=f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/source",
         download_url=f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/download?v={clip.render_version}",
         thumbnail_url=signed["preview_thumb_text_url"]

@@ -260,6 +260,7 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             brand_kit_id = getattr(job, "brand_kit_id", None)
             depth_mode = getattr(job, "depth_mode", "selective_burst") or "selective_burst"
             include_nle_kit = bool(getattr(job, "include_nle_kit", False))
+            bake_upfront = bool(getattr(job, "bake_upfront", False))
             caption_script = cast(CaptionScript, job.caption_script)
             show_hook_banner = getattr(job, "show_hook_banner", True)
             watermark = getattr(job, "is_watermarked", True)
@@ -314,6 +315,7 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             enable_broll=enable_broll,
             custom_prompt=custom_prompt,
             generate_episode_pack_flag=generate_ep_pack,
+            bake_upfront=bake_upfront,
             settings=settings,
             progress_cb=_progress_cb,
             user_id=user_id,
@@ -463,9 +465,9 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                             else raw_overrides
                         ),
                         render_version=1,
-                        render_state="preview_ready",
+                        render_state=("baked_current" if (bake_upfront or out.rendered_path.exists()) else "preview_ready"),
                         layout_revision=1,
-                        baked_revision=0,
+                        baked_revision=(1 if (bake_upfront or out.rendered_path.exists()) else 0),
                         nle_built_revision=(1 if keys.get("nle_clean_object_key") else 0),
                     )
                 )

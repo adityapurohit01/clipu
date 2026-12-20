@@ -7,6 +7,7 @@ import logging
 import re
 import shutil
 import subprocess
+import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -257,6 +258,182 @@ def pre_slice_peak_windows(
         seg_files[0].replace(output_path)
         return output_path
 
+
+def terminate_subprocess_safely(proc: subprocess.Popen[Any] | None) -> None:
+    """Terminate and reap a child subprocess cleanly on cancellation or upstream errors."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def acquire_url_audio_first(
+    source_url: str,
+    job_dir: Path,
+    concurrent_fragments: int = 8,
+) -> tuple[Path, Path, dict[str, Any], list[dict[str, Any]], float]:
+    """Phase 1a for remote URLs: download lightweight bestaudio + metadata/heatmap, then encode 16 kHz mono MP3."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise IngestionError("yt-dlp is not installed") from exc
+
+    source_dir = job_dir / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    audio_tmpl = str(source_dir / "%(id)s_audio.%(ext)s")
+    ydl_opts = build_ytdlp_opts(
+        base_opts={
+            "outtmpl": audio_tmpl,
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "concurrent_fragment_downloads": max(1, int(concurrent_fragments)),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+            if info is None:
+                raise IngestionError(f"yt-dlp returned empty metadata for URL: {source_url}")
+            raw_heatmap = info.get("heatmap")
+            heatmap = raw_heatmap if isinstance(raw_heatmap, list) and raw_heatmap else []
+            if heatmap:
+                (source_dir / "heatmap.json").write_text(json.dumps(heatmap), encoding="utf-8")
+            src_meta = extract_source_metadata_from_info(info)
+            (source_dir / "source_metadata.json").write_text(
+                json.dumps(src_meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            dur = float(info.get("duration") or 0.0)
+            audio_file = Path(ydl.prepare_filename(info))
+            if not audio_file.exists():
+                cand = sorted(source_dir.glob("*_audio.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if not cand:
+                    raise IngestionError(f"Audio-first download file missing in {source_dir}")
+                audio_file = cand[0]
+    except IngestionError:
+        raise
+    except Exception as exc:
+        err_str = str(exc)
+        if is_ytdlp_bot_or_runtime_error(err_str):
+            raise YtDlpBotCheckError(format_ytdlp_actionable_error(err_str)) from exc
+        raise IngestionError(f"Audio-first URL ingestion failed: {err_str}") from exc
+
+    audio_mp3 = extract_mono_audio(
+        audio_file,
+        job_dir / "audio_16k_mono.mp3",
+        duration_hint=dur or None,
+        has_audio=True,
+    )
+    if dur <= 0.0:
+        try:
+            p = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "quiet",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_mp3),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if p.returncode == 0 and p.stdout.strip():
+                dur = max(0.0, float(p.stdout.strip()))
+        except Exception:
+            pass
+    return audio_file, audio_mp3, src_meta, heatmap, dur
+
+
+def spawn_parallel_video_download(
+    source_url: str,
+    source_dir: Path,
+    concurrent_fragments: int = 8,
+    proxy_url: str = "",
+    cookies_path: str = "",
+) -> subprocess.Popen[bytes]:
+    """Launch full <=1080p yt-dlp -N N download as a cancellable background subprocess."""
+    source_dir.mkdir(parents=True, exist_ok=True)
+    out_tmpl = str(source_dir / "%(id)s_full.%(ext)s")
+    fmt = (
+        "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
+        "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+        "best[ext=mp4][height<=1080]/best[height<=1080]/best"
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "-N",
+        str(max(1, int(concurrent_fragments))),
+        "--no-playlist",
+        "--quiet",
+        "--no-warnings",
+        "-f",
+        fmt,
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_tmpl,
+    ]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    if cookies_path:
+        cmd.extend(["--cookies", cookies_path])
+    cmd.append(source_url)
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def resolve_parallel_video_download(
+    proc: subprocess.Popen[bytes],
+    source_dir: Path,
+    timeout_sec: float = 1800.0,
+) -> Path:
+    """Wait for background yt-dlp -N N video subprocess and return the downloaded MP4 path."""
+    try:
+        _, stderr_bytes = proc.communicate(timeout=timeout_sec)
+    except Exception:
+        terminate_subprocess_safely(proc)
+        raise
+
+    if proc.returncode != 0:
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() if stderr_bytes else "unknown error"
+        if is_ytdlp_bot_or_runtime_error(err_msg):
+            raise YtDlpBotCheckError(format_ytdlp_actionable_error(err_msg))
+        raise IngestionError(f"Parallel yt-dlp video download failed: {err_msg}")
+
+    candidates = sorted(
+        [p for p in source_dir.glob("*_full.*") if p.is_file() and "_audio." not in p.name],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        candidates = sorted(
+            [p for p in source_dir.glob("*.mp4") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    if not candidates:
+        raise IngestionError(f"Parallel downloaded video missing in {source_dir}")
+    mp4_cand = candidates[0].with_suffix(".mp4")
+    return mp4_cand if mp4_cand.exists() else candidates[0]
+
     concat_txt = work_dir / "_vod_concat.txt"
     concat_txt.write_text("\n".join(f"file '{p.name}'" for p in seg_files), encoding="utf-8")
     concat_cmd = [
@@ -282,6 +459,182 @@ def pre_slice_peak_windows(
     if proc.returncode != 0 or not output_path.exists():
         raise IngestionError(f"Failed concatenating long VOD peak windows: {proc.stderr.strip()}")
     return output_path
+
+
+def terminate_subprocess_safely(proc: subprocess.Popen[Any] | None) -> None:
+    """Terminate and reap a child subprocess cleanly on cancellation or upstream errors."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=4)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def acquire_url_audio_first(
+    source_url: str,
+    job_dir: Path,
+    concurrent_fragments: int = 8,
+) -> tuple[Path, Path, dict[str, Any], list[dict[str, Any]], float]:
+    """Phase 1a for remote URLs: download lightweight bestaudio + metadata/heatmap, then encode 16 kHz mono MP3."""
+    try:
+        import yt_dlp
+    except ImportError as exc:
+        raise IngestionError("yt-dlp is not installed") from exc
+
+    source_dir = job_dir / "source"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    audio_tmpl = str(source_dir / "%(id)s_audio.%(ext)s")
+    ydl_opts = build_ytdlp_opts(
+        base_opts={
+            "outtmpl": audio_tmpl,
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+            "concurrent_fragment_downloads": max(1, int(concurrent_fragments)),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+        }
+    )
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+            if info is None:
+                raise IngestionError(f"yt-dlp returned empty metadata for URL: {source_url}")
+            raw_heatmap = info.get("heatmap")
+            heatmap = raw_heatmap if isinstance(raw_heatmap, list) and raw_heatmap else []
+            if heatmap:
+                (source_dir / "heatmap.json").write_text(json.dumps(heatmap), encoding="utf-8")
+            src_meta = extract_source_metadata_from_info(info)
+            (source_dir / "source_metadata.json").write_text(
+                json.dumps(src_meta, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            dur = float(info.get("duration") or 0.0)
+            audio_file = Path(ydl.prepare_filename(info))
+            if not audio_file.exists():
+                cand = sorted(source_dir.glob("*_audio.*"), key=lambda p: p.stat().st_mtime, reverse=True)
+                if not cand:
+                    raise IngestionError(f"Audio-first download file missing in {source_dir}")
+                audio_file = cand[0]
+    except IngestionError:
+        raise
+    except Exception as exc:
+        err_str = str(exc)
+        if is_ytdlp_bot_or_runtime_error(err_str):
+            raise YtDlpBotCheckError(format_ytdlp_actionable_error(err_str)) from exc
+        raise IngestionError(f"Audio-first URL ingestion failed: {err_str}") from exc
+
+    audio_mp3 = extract_mono_audio(
+        audio_file,
+        job_dir / "audio_16k_mono.mp3",
+        duration_hint=dur or None,
+        has_audio=True,
+    )
+    if dur <= 0.0:
+        try:
+            p = subprocess.run(
+                [
+                    "ffprobe",
+                    "-v",
+                    "quiet",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(audio_mp3),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if p.returncode == 0 and p.stdout.strip():
+                dur = max(0.0, float(p.stdout.strip()))
+        except Exception:
+            pass
+    return audio_file, audio_mp3, src_meta, heatmap, dur
+
+
+def spawn_parallel_video_download(
+    source_url: str,
+    source_dir: Path,
+    concurrent_fragments: int = 8,
+    proxy_url: str = "",
+    cookies_path: str = "",
+) -> subprocess.Popen[bytes]:
+    """Launch full <=1080p yt-dlp -N N download as a cancellable background subprocess."""
+    source_dir.mkdir(parents=True, exist_ok=True)
+    out_tmpl = str(source_dir / "%(id)s_full.%(ext)s")
+    fmt = (
+        "bestvideo[ext=mp4][vcodec^=avc1][height<=1080]+bestaudio[ext=m4a]/"
+        "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
+        "best[ext=mp4][height<=1080]/best[height<=1080]/best"
+    )
+    cmd = [
+        sys.executable,
+        "-m",
+        "yt_dlp",
+        "-N",
+        str(max(1, int(concurrent_fragments))),
+        "--no-playlist",
+        "--quiet",
+        "--no-warnings",
+        "-f",
+        fmt,
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_tmpl,
+    ]
+    if proxy_url:
+        cmd.extend(["--proxy", proxy_url])
+    if cookies_path:
+        cmd.extend(["--cookies", cookies_path])
+    cmd.append(source_url)
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+def resolve_parallel_video_download(
+    proc: subprocess.Popen[bytes],
+    source_dir: Path,
+    timeout_sec: float = 1800.0,
+) -> Path:
+    """Wait for background yt-dlp -N N video subprocess and return the downloaded MP4 path."""
+    try:
+        _, stderr_bytes = proc.communicate(timeout=timeout_sec)
+    except Exception:
+        terminate_subprocess_safely(proc)
+        raise
+
+    if proc.returncode != 0:
+        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() if stderr_bytes else "unknown error"
+        if is_ytdlp_bot_or_runtime_error(err_msg):
+            raise YtDlpBotCheckError(format_ytdlp_actionable_error(err_msg))
+        raise IngestionError(f"Parallel yt-dlp video download failed: {err_msg}")
+
+    candidates = sorted(
+        [p for p in source_dir.glob("*_full.*") if p.is_file() and "_audio." not in p.name],
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    if not candidates:
+        candidates = sorted(
+            [p for p in source_dir.glob("*.mp4") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    if not candidates:
+        raise IngestionError(f"Parallel downloaded video missing in {source_dir}")
+    mp4_cand = candidates[0].with_suffix(".mp4")
+    return mp4_cand if mp4_cand.exists() else candidates[0]
 
 
 class MediaSourceAdapter(ABC):
@@ -362,6 +715,7 @@ class YtDlpMediaAdapter(MediaSourceAdapter):
                     "best[ext=mp4][height<=1080]/best[height<=1080]/best"
                 ),
                 "merge_output_format": "mp4",
+                "concurrent_fragment_downloads": 8,
                 "noplaylist": True,
                 "quiet": True,
                 "no_warnings": True,

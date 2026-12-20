@@ -20,14 +20,21 @@ from pathlib import Path
 
 MODELS: dict[str, dict[str, str]] = {
     "yunet": {
+        "filename": "face_detection_yunet_2026may.onnx",
+        "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2026may.onnx",
+        "license_filename": "face_detection_yunet.LICENSE.txt",
+        "license_url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/LICENSE",
+        "description": "MIT-licensed OpenCV YuNet 2026may ONNX face detector (~230 KB)",
+    },
+    "yunet_fallback": {
         "filename": "face_detection_yunet_2023mar.onnx",
         "url": "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
-        "description": "OpenCV YuNet fast ONNX face detector (~230 KB)",
+        "description": "MIT-licensed OpenCV YuNet 2023mar ONNX fallback face detector (~230 KB)",
     },
     "scrfd_2.5g": {
         "filename": "scrfd_2.5g_bnkps.onnx",
         "url": "https://huggingface.co/spaces/hantang/InsightFace-ONNX/resolve/main/scrfd_2.5g_bnkps.onnx",
-        "description": "SCRFD 2.5G ONNX face & landmark detector (~3.3 MB)",
+        "description": "[Non-commercial opt-in benchmark only] SCRFD 2.5G ONNX detector (~3.3 MB)",
     },
     "transnetv2": {
         "filename": "transnetv2.onnx",
@@ -107,6 +114,8 @@ def main() -> int:
         print(f"[DL] {key}: {info['description']} -> {dest}")
         if download_file(info["url"], dest):
             print(f"[OK] {key}: downloaded ({dest.stat().st_size // 1024} KB)")
+            if info.get("license_url") and info.get("license_filename"):
+                download_file(info["license_url"], models_dir / info["license_filename"])
             success += 1
         else:
             print(f"[SKIP] {key}: runtime will use zero-download fallback")

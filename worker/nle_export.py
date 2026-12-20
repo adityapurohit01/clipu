@@ -32,6 +32,7 @@ from worker.matte_stabilizer import (
     _warp_alpha_by_flow,
     fast_guided_filter,
     is_hard_shot_cut,
+    resolve_dis_flow_size,
 )
 from worker.matting import MattingBackend, get_matting_backend, select_matting_backend
 
@@ -157,6 +158,37 @@ def _count_video_frames_ffprobe(mp4_path: Path) -> int:
     return 0
 
 
+def _normalize_intervals(intervals: Sequence[Sequence[float]], total_dur: float) -> list[tuple[float, float]]:
+    cleaned: list[tuple[float, float]] = []
+    for iv in intervals or ():
+        if len(iv) < 2:
+            continue
+        s = max(0.0, min(total_dur, float(iv[0])))
+        e = max(0.0, min(total_dur, float(iv[1])))
+        if e > s + 0.02:
+            cleaned.append((s, e))
+    if not cleaned:
+        return []
+    cleaned.sort(key=lambda x: x[0])
+    merged: list[tuple[float, float]] = [cleaned[0]]
+    for s, e in cleaned[1:]:
+        if s <= merged[-1][1] + 0.08:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _is_full_coverage(covered: Sequence[tuple[float, float]], total_dur: float) -> bool:
+    if not covered or total_dur <= 0.2:
+        return False
+    return (
+        covered[0][0] <= 0.15
+        and covered[-1][1] >= (total_dur - 0.15)
+        and sum(e - s for s, e in covered) >= (total_dur - 0.25)
+    )
+
+
 def _stream_nle_luma_matte_mp4(
     *,
     clean_mp4: Path,
@@ -171,6 +203,8 @@ def _stream_nle_luma_matte_mp4(
     feather_px: float,
     batch_size: int = 16,
     progress_cb: Callable[[int, str], None] | None = None,
+    existing_matte_path: Path | None = None,
+    covered_intervals: Sequence[tuple[float, float]] = (),
 ) -> int:
     """Stream clean_mp4 in bounded batches (16-24 frames), stabilize matte, and pipe raw gray frames to FFmpeg."""
     cap = cv2.VideoCapture(str(clean_mp4))
@@ -225,19 +259,36 @@ def _stream_nle_luma_matte_mp4(
     )
 
     dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+    flow_w, flow_h = resolve_dis_flow_size(out_w, out_h)
     shot_cut_frames: set[int] = set()
     if manifest.shots:
         for s in manifest.shots[1:]:
             shot_cut_frames.add(max(0, int(round(s.start * max(1.0, fps)))))
 
     prev_small_bgr: np.ndarray | None = None
-    prev_small_gray: np.ndarray | None = None
+    prev_flow_gray: np.ndarray | None = None
     prev_alpha_model: np.ndarray | None = None
     frames_written = 0
     safe_batch = max(8, min(32, int(batch_size)))
+    safe_fps = max(1.0, float(fps or 30.0))
+    use_existing = bool(existing_matte_path and existing_matte_path.exists() and covered_intervals)
+    existing_cap = cv2.VideoCapture(str(existing_matte_path)) if use_existing else None
+
+    def _is_frame_covered(frame_idx: int) -> bool:
+        if not covered_intervals:
+            return False
+        t_sec = frame_idx / safe_fps
+        return any((s - 0.04) <= t_sec <= (e + 0.04) for s, e in covered_intervals)
+
+    def _write_matte_u8(u8: np.ndarray) -> None:
+        nonlocal frames_written
+        if proc.stdin is None:
+            raise RuntimeError("FFmpeg matte pipe closed unexpectedly")
+        proc.stdin.write(np.ascontiguousarray(u8, dtype=np.uint8).tobytes())
+        frames_written += 1
 
     def _process_batch(batch_bgr: list[np.ndarray]) -> None:
-        nonlocal prev_small_bgr, prev_small_gray, prev_alpha_model, frames_written
+        nonlocal prev_small_bgr, prev_flow_gray, prev_alpha_model
         if not batch_bgr:
             return
         alphas = (
@@ -253,7 +304,10 @@ def _stream_nle_luma_matte_mp4(
                 frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
 
             small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
-            small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+            flow_gray = cv2.cvtColor(
+                cv2.resize(frame, (flow_w, flow_h), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2GRAY,
+            )
 
             hard_reset = frames_written in shot_cut_frames
             if not hard_reset and prev_small_bgr is not None:
@@ -261,17 +315,23 @@ def _stream_nle_luma_matte_mp4(
 
             if hard_reset:
                 prev_alpha_model = None
-                prev_small_gray = None
+                prev_flow_gray = None
 
             alpha_raw = np.clip(raw_alpha.astype(np.float32), 0.0, 1.0)
-            if prev_alpha_model is not None and prev_small_gray is not None:
+            if prev_alpha_model is not None and prev_flow_gray is not None:
                 if prev_alpha_model.shape[:2] != alpha_raw.shape[:2]:
                     prev_alpha_model = cv2.resize(
                         prev_alpha_model,
                         (alpha_raw.shape[1], alpha_raw.shape[0]),
                         interpolation=cv2.INTER_LINEAR,
                     )
-                warped_prev, blend_w = _warp_alpha_by_flow(prev_alpha_model, prev_small_gray, small_gray, dis_flow)
+                warped_prev, blend_w = _warp_alpha_by_flow(
+                    prev_alpha_model,
+                    prev_flow_gray,
+                    flow_gray,
+                    dis_flow,
+                    flow_size=(flow_w, flow_h),
+                )
                 if blend_w.shape[:2] != alpha_raw.shape[:2]:
                     blend_w = cv2.resize(
                         blend_w,
@@ -284,7 +344,7 @@ def _stream_nle_luma_matte_mp4(
 
             prev_alpha_model = alpha_ema
             prev_small_bgr = small_bgr
-            prev_small_gray = small_gray
+            prev_flow_gray = flow_gray
 
             alpha_refined = fast_guided_filter(frame, alpha_ema, radius=4, eps=1e-4, subsample=2)
             matte_u8 = _apply_choke_feather_fullrange(
@@ -292,10 +352,7 @@ def _stream_nle_luma_matte_mp4(
                 choke_px=choke_px,
                 feather_px=feather_px,
             )
-            if proc.stdin is None:
-                raise RuntimeError("FFmpeg matte pipe closed unexpectedly")
-            proc.stdin.write(np.ascontiguousarray(matte_u8, dtype=np.uint8).tobytes())
-            frames_written += 1
+            _write_matte_u8(matte_u8)
 
         if progress_cb is not None:
             pct = min(88, 12 + int(round((frames_written / max(1, total_est)) * 74)))
@@ -303,14 +360,35 @@ def _stream_nle_luma_matte_mp4(
 
     try:
         batch: list[np.ndarray] = []
+        src_idx = 0
         while True:
             ok, frame = cap.read()
             if not ok or frame is None:
                 break
-            batch.append(frame)
-            if len(batch) >= safe_batch:
-                _process_batch(batch)
-                batch = []
+            reused_frame = False
+            if existing_cap is not None and existing_cap.isOpened():
+                ok_ex, ex_f = existing_cap.read()
+                if ok_ex and ex_f is not None and _is_frame_covered(src_idx):
+                    if batch:
+                        _process_batch(batch)
+                        batch = []
+                    gray_ex = cv2.cvtColor(ex_f, cv2.COLOR_BGR2GRAY)
+                    if gray_ex.shape[:2] != (out_h, out_w):
+                        gray_ex = cv2.resize(gray_ex, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+                    _write_matte_u8(gray_ex)
+                    prev_alpha_model = None
+                    prev_small_bgr = None
+                    prev_flow_gray = None
+                    reused_frame = True
+                    if progress_cb is not None and (frames_written % max(1, safe_batch) == 0):
+                        pct = min(88, 12 + int(round((frames_written / max(1, total_est)) * 74)))
+                        progress_cb(pct, "matting")
+            if not reused_frame:
+                batch.append(frame)
+                if len(batch) >= safe_batch:
+                    _process_batch(batch)
+                    batch = []
+            src_idx += 1
         if batch:
             _process_batch(batch)
             batch = []
@@ -338,6 +416,8 @@ def _stream_nle_luma_matte_mp4(
         raise
     finally:
         cap.release()
+        if existing_cap is not None:
+            existing_cap.release()
 
     return frames_written
 
@@ -406,7 +486,23 @@ def generate_nle_kit_for_clip(
     out_h = manifest.output_video.height
     out_fps = manifest.output_video.fps or clean_probe.fps or 30.0
 
-    # 2. Streaming full-clip full-range 8-bit luma matte matching _clean.mp4 frame-for-frame (< 600 MB RAM)
+    # 2. Zero-Re-Matting Matte Reuse when depth_matte.mp4 already covers 100% (or partial intervals)
+    clean_frames = _count_video_frames_ffprobe(clean_mp4)
+    existing_matte_path = clip_dir / "depth_matte.mp4"
+    covered_intervals = _normalize_intervals(manifest.depth_matte_intervals or [], total_dur)
+    if manifest.depth_mode == "full_clip" and existing_matte_path.exists() and not covered_intervals:
+        covered_intervals = [(0.0, total_dur)]
+
+    existing_matte_frames = (
+        _count_video_frames_ffprobe(existing_matte_path)
+        if existing_matte_path.exists() and existing_matte_path.stat().st_size > 1024
+        else 0
+    )
+    frame_parity_ok = (
+        existing_matte_frames > 0
+        and (clean_frames == 0 or existing_matte_frames == clean_frames)
+    )
+
     if matting_backend is not None:
         backend = matting_backend
     elif select_matting_backend is not _ORIG_SELECT_MATTING_BACKEND:
@@ -421,31 +517,42 @@ def generate_nle_kit_for_clip(
             settings=cfg,
             depth_mode="full_clip",
         )
-    if matting_backend is None and not backend.is_available():
-        raise RuntimeError(
-            f"Portrait matting weights unavailable for {backend.backend_name}; cannot generate NLE luma matte."
+
+    if frame_parity_ok and _is_full_coverage(covered_intervals, total_dur):
+        if progress_cb is not None:
+            progress_cb(65, "reusing_existing_matte")
+        if existing_matte_path.resolve() != luma_matte_mp4.resolve():
+            shutil.copy2(existing_matte_path, luma_matte_mp4)
+        frames_written = existing_matte_frames
+        logger.info("NLE Kit reused full depth_matte.mp4 (%d frames) with 0s re-matting", frames_written)
+    else:
+        if matting_backend is None and not backend.is_available():
+            raise RuntimeError(
+                f"Portrait matting weights unavailable for {backend.backend_name}; cannot generate NLE luma matte."
+            )
+
+        eff_choke = cfg.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
+        eff_feather = cfg.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
+        stream_batch = min(24, max(16, int(getattr(hw_prof, "vision_batch_size", 16) or 16)))
+
+        partial_reuse_intervals = covered_intervals if (frame_parity_ok and covered_intervals) else ()
+        frames_written = _stream_nle_luma_matte_mp4(
+            clean_mp4=clean_mp4,
+            luma_matte_mp4=luma_matte_mp4,
+            backend=backend,
+            manifest=manifest,
+            fps=out_fps,
+            out_w=out_w,
+            out_h=out_h,
+            threads=hw_prof.ffmpeg_threads_per_worker,
+            choke_px=eff_choke,
+            feather_px=eff_feather,
+            batch_size=stream_batch,
+            progress_cb=progress_cb,
+            existing_matte_path=existing_matte_path if partial_reuse_intervals else None,
+            covered_intervals=partial_reuse_intervals,
         )
 
-    eff_choke = cfg.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
-    eff_feather = cfg.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
-    stream_batch = min(24, max(16, int(getattr(hw_prof, "vision_batch_size", 16) or 16)))
-
-    frames_written = _stream_nle_luma_matte_mp4(
-        clean_mp4=clean_mp4,
-        luma_matte_mp4=luma_matte_mp4,
-        backend=backend,
-        manifest=manifest,
-        fps=out_fps,
-        out_w=out_w,
-        out_h=out_h,
-        threads=hw_prof.ffmpeg_threads_per_worker,
-        choke_px=eff_choke,
-        feather_px=eff_feather,
-        batch_size=stream_batch,
-        progress_cb=progress_cb,
-    )
-
-    clean_frames = _count_video_frames_ffprobe(clean_mp4)
     matte_frames = _count_video_frames_ffprobe(luma_matte_mp4)
     if clean_frames > 0 and matte_frames > 0 and clean_frames != matte_frames:
         raise RuntimeError(f"Matte frame count mismatch: {matte_frames} vs clean plate {clean_frames}")

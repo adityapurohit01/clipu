@@ -138,14 +138,24 @@ class Settings(BaseSettings):
 
     # Pipeline defaults
     default_target_clips: int = Field(default=6, alias="DEFAULT_TARGET_CLIPS")
+    default_bake_upfront: bool = Field(default=False, alias="DEFAULT_BAKE_UPFRONT")
     max_duration_sec: float = Field(default=HARD_MAX_CLIP_DURATION_SEC, ge=10.0, le=HARD_MAX_CLIP_DURATION_SEC, alias="MAX_CLIP_DURATION_SEC")
     max_upload_mb: int = Field(default=2048, ge=1, le=2048, alias="MAX_UPLOAD_MB")
     max_concurrent_renders: int = Field(default=1, ge=1, alias="MAX_CONCURRENT_RENDERS")
     stt_chunk_seconds: int = Field(default=360, alias="STT_CHUNK_SECONDS")
     stt_max_concurrency: int = Field(default=1, alias="STT_MAX_CONCURRENCY")
 
+    # Face Detection (Commercial-safe MIT OpenCV YuNet default; SCRFD disabled by default)
+    face_detector: Literal["yunet", "scrfd", "mediapipe", "haar"] = Field(
+        default="yunet", alias="FACE_DETECTOR"
+    )
+    allow_noncommercial_scrfd_benchmark: bool = Field(
+        default=False, alias="ALLOW_NONCOMMERCIAL_SCRFD_BENCHMARK"
+    )
+
     # yt-dlp resilience
     ytdlp_sleep_requests: float = Field(default=2.0, ge=0.0, alias="YTDLP_SLEEP_REQUESTS")
+    ytdlp_concurrent_fragments: int = Field(default=8, ge=1, le=16, alias="YTDLP_CONCURRENT_FRAGMENTS")
     ytdlp_js_runtime: Literal["auto", "deno", "node"] = Field(default="auto", alias="YTDLP_JS_RUNTIME")
     ytdlp_cookies_path: str = Field(default="", alias="YTDLP_COOKIES_PATH")
     ytdlp_proxy_url: str = Field(default="", alias="YTDLP_PROXY_URL")

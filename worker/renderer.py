@@ -21,6 +21,7 @@ from backend.config import (
     get_settings,
 )
 from worker.captions import generate_ass_subtitles, generate_depth_hero_ass
+from worker.audio_polish import build_single_pass_loudness_filter, measure_gain_db_bs1770
 from worker.compute_adapter import get_compute_profile
 from worker.hardware import HardwareProfile, detect_hardware_profile
 from worker.ingest import probe_media
@@ -30,6 +31,7 @@ from worker.matte_stabilizer import (
     _warp_alpha_by_flow,
     fast_guided_filter,
     is_hard_shot_cut,
+    resolve_dis_flow_size,
 )
 from worker.matting import (
     MattingBackend,
@@ -1108,13 +1110,17 @@ def _stream_depth_matte_to_mp4(
         "-preset",
         "ultrafast",
         "-crf",
-        "14",
+        "16",
+        "-g",
+        "15",
         "-bf",
         "0",
         "-pix_fmt",
         "yuv420p",
         "-color_range",
         "pc",
+        "-colorspace",
+        "bt709",
         "-an",
         str(tmp_matte_out),
     ]
@@ -1123,9 +1129,10 @@ def _stream_depth_matte_to_mp4(
     white_bytes = np.full((out_h, out_w), 255, dtype=np.uint8).tobytes()
 
     dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
-    shot_cut_frames = {max(0, int(round(s.start * safe_fps))) for s in shots[1:]}
+    flow_w, flow_h = resolve_dis_flow_size(out_w, out_h)
+    shot_cut_frames: set[int] = {max(0, int(round(s.start * safe_fps))) for s in shots[1:]}
     prev_small_bgr: np.ndarray | None = None
-    prev_small_gray: np.ndarray | None = None
+    prev_flow_gray: np.ndarray | None = None
     prev_alpha_model: np.ndarray | None = None
     prev_active_idx = -2
     frames_written = 0
@@ -1158,7 +1165,7 @@ def _stream_depth_matte_to_mp4(
                         proc.stdin.write(white_bytes)
                     prev_alpha_model = None
                     prev_small_bgr = None
-                    prev_small_gray = None
+                    prev_flow_gray = None
                     frames_written += 1
                     idx += 1
                     continue
@@ -1174,7 +1181,10 @@ def _stream_depth_matte_to_mp4(
 
                 raw_alpha = backend.predict_alpha(frame)
                 small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
-                small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+                flow_gray = cv2.cvtColor(
+                    cv2.resize(frame, (flow_w, flow_h), interpolation=cv2.INTER_AREA),
+                    cv2.COLOR_BGR2GRAY,
+                )
 
                 if prev_alpha_model is not None and (
                     idx != prev_active_idx + 1
@@ -1184,15 +1194,21 @@ def _stream_depth_matte_to_mp4(
                     prev_alpha_model = None
 
                 raw_f = np.clip(np.asarray(raw_alpha, dtype=np.float32), 0.0, 1.0)
-                if prev_alpha_model is not None and prev_small_gray is not None and prev_alpha_model.shape == raw_f.shape:
-                    warped_prev, blend_w = _warp_alpha_by_flow(prev_alpha_model, prev_small_gray, small_gray, dis_flow)
+                if prev_alpha_model is not None and prev_flow_gray is not None and prev_alpha_model.shape == raw_f.shape:
+                    warped_prev, blend_w = _warp_alpha_by_flow(
+                        prev_alpha_model,
+                        prev_flow_gray,
+                        flow_gray,
+                        dis_flow,
+                        flow_size=(flow_w, flow_h),
+                    )
                     stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
                 else:
                     stab_model = raw_f
 
                 prev_alpha_model = stab_model
                 prev_small_bgr = small_bgr
-                prev_small_gray = small_gray
+                prev_flow_gray = flow_gray
                 prev_active_idx = idx
 
                 guided = fast_guided_filter(frame, stab_model, radius=4, eps=1e-4, subsample=2)
@@ -1350,6 +1366,7 @@ def _try_depth_composited_render(
     generate_thumbnails: bool,
     thumbs_raw_dir: Path,
     matting_backend: MattingBackend | None,
+    bake_upfront: bool = True,
 ) -> tuple[bool, str | None]:
     """Attempt depth hero matting + single-pass split=3/alphamerge FFmpeg composite.
 
@@ -1361,9 +1378,13 @@ def _try_depth_composited_render(
         return False, None
 
     effective_depth_mode = (
-        "full_clip"
-        if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
-        else manifest.depth_mode
+        "selective_burst"
+        if not bake_upfront
+        else (
+            "full_clip"
+            if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
+            else manifest.depth_mode
+        )
     )
     backend = matting_backend or get_matting_backend(
         hw=hw,
@@ -1383,7 +1404,21 @@ def _try_depth_composited_render(
 
     clean_reframed_path = clip_dir / "clean_reframed.mp4"
     reframed_script = clip_dir / "reframed_filter.txt"
-    reframed_fc = list(base_fg_lines) + [f"[{a_pre_loud}]{loudnorm_filter}[aclean]"]
+    want_clean_thumbs = bool(generate_thumbnails and not bake_upfront)
+    if want_clean_thumbs:
+        if thumbs_raw_dir.exists():
+            for stale in thumbs_raw_dir.glob("*.jpg"):
+                stale.unlink(missing_ok=True)
+        thumbs_raw_dir.mkdir(parents=True, exist_ok=True)
+        reframed_fc = list(base_fg_lines) + [
+            f"[{v_pre_ass}]split=2[v_clean_out][v_thumb]",
+            "[v_thumb]fps=1,format=yuvj420p[v_thumb_out]",
+            f"[{a_pre_loud}]{loudnorm_filter}[aclean]",
+        ]
+        clean_v_map = "[v_clean_out]"
+    else:
+        reframed_fc = list(base_fg_lines) + [f"[{a_pre_loud}]{loudnorm_filter}[aclean]"]
+        clean_v_map = f"[{v_pre_ass}]"
     reframed_script.write_text(";\n".join(reframed_fc), encoding="utf-8")
     out_w = manifest.output_video.width
     out_h = manifest.output_video.height
@@ -1400,7 +1435,7 @@ def _try_depth_composited_render(
         "-filter_complex_script",
         str(reframed_script),
         "-map",
-        f"[{v_pre_ass}]",
+        clean_v_map,
         "-map",
         "[aclean]",
         "-t",
@@ -1427,6 +1462,21 @@ def _try_depth_composited_render(
         "+faststart",
         str(clean_reframed_path),
     ]
+    if want_clean_thumbs:
+        prep_cmd.extend(
+            [
+                "-map",
+                "[v_thumb_out]",
+                "-an",
+                "-t",
+                f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                "-q:v",
+                "4",
+                "-f",
+                "image2",
+                str(thumbs_raw_dir / "frame_%04d.jpg"),
+            ]
+        )
     prep_proc = subprocess.run(prep_cmd, capture_output=True, text=True, timeout=300)
     if prep_proc.returncode != 0 or not clean_reframed_path.exists():
         logger.warning(
@@ -1492,6 +1542,20 @@ def _try_depth_composited_render(
             include_depth_hero=False,
             promoted_beats=adjusted_beats,
         )
+
+        if not bake_upfront:
+            manifest.metadata.matting_backend = backend.backend_name
+            manifest.depth_applied = True
+            manifest.depth_fallback_reason = ""
+            proxy_path = clip_dir / "stacked_depth_proxy.mp4"
+            _encode_stacked_depth_proxy(
+                reframed_path=clean_reframed_path,
+                matte_path=matte_path,
+                proxy_path=proxy_path,
+                out_fps=out_fps,
+                threads=resolved_threads,
+            )
+            return True, "preview_ready"
 
         esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
         esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
@@ -1653,6 +1717,7 @@ def render_clip_from_manifest(
     watermark: bool | None = None,
     ffmpeg_threads: int | None = None,
     matting_backend: MattingBackend | None = None,
+    bake_upfront: bool = True,
 ) -> Path:
     """Single-pass FFmpeg compositor on source_clip.mp4 + karaoke burn-in + two-pass loudnorm + clean thumbnail tap."""
     settings = settings or get_settings()
@@ -1732,21 +1797,29 @@ def render_clip_from_manifest(
     manifest.watermark = is_wm
     render_manifest.watermark = is_wm
 
-    # Pass 1: Loudness measurement
-    loud_stats = _measure_loudnorm(
-        source_clip_path,
-        manifest.audio.target_lufs,
-        keep_intervals=keep_intervals if has_interval_trim else None,
-    )
-    if loud_stats:
-        loudnorm_filter = (
-            f"loudnorm=I={manifest.audio.target_lufs}:TP=-1.0:LRA=11:"
-            f"measured_I={loud_stats['input_i']}:measured_TP={loud_stats['input_tp']}:"
-            f"measured_LRA={loud_stats['input_lra']}:measured_thresh={loud_stats['input_thresh']}:"
-            f"offset={loud_stats['target_offset']}:linear=true"
+    # Pass 1: In-memory BS.1770 loudness gain + single-pass brickwall limiter (post-VAD / post-trim)
+    try:
+        gain_db = measure_gain_db_bs1770(
+            source_clip_path,
+            target_lufs=float(manifest.audio.target_lufs),
+            keep_intervals=keep_intervals if has_interval_trim else None,
         )
-    else:
-        loudnorm_filter = f"loudnorm=I={manifest.audio.target_lufs}:TP=-1.0:LRA=11"
+        loudnorm_filter = build_single_pass_loudness_filter(gain_db)
+    except ImportError:
+        loud_stats = _measure_loudnorm(
+            source_clip_path,
+            manifest.audio.target_lufs,
+            keep_intervals=keep_intervals if has_interval_trim else None,
+        )
+        if loud_stats:
+            loudnorm_filter = (
+                f"loudnorm=I={manifest.audio.target_lufs}:TP=-1.0:LRA=11:"
+                f"measured_I={loud_stats['input_i']}:measured_TP={loud_stats['input_tp']}:"
+                f"measured_LRA={loud_stats['input_lra']}:measured_thresh={loud_stats['input_thresh']}:"
+                f"offset={loud_stats['target_offset']}:linear=true"
+            )
+        else:
+            loudnorm_filter = f"loudnorm=I={manifest.audio.target_lufs}:TP=-1.0:LRA=11"
 
     # Build single-pass video & audio filtergraph per shot with setpts/asetpts=PTS-STARTPTS
     fg_lines: list[str] = []
@@ -1847,6 +1920,7 @@ def render_clip_from_manifest(
             generate_thumbnails=generate_thumbnails,
             thumbs_raw_dir=thumbs_raw_dir,
             matting_backend=matting_backend,
+            bake_upfront=bake_upfront,
         )
         if depth_ok:
             if render_manifest is not manifest:
@@ -1870,7 +1944,7 @@ def render_clip_from_manifest(
                     fonts_dir=settings.assets_fonts_dir,
                     sample_fps=1.0,
                 )
-            return output_mp4_path
+            return (output_mp4_path.parent / "clean_reframed.mp4") if not bake_upfront else output_mp4_path
     else:
         manifest.metadata.matting_backend = "none"
         manifest.depth_applied = False
@@ -1881,7 +1955,7 @@ def render_clip_from_manifest(
                 else "non_portrait_layout"
             )
 
-    # Standard single-pass foreground render (or graceful depth fallback)
+    # Standard single-pass foreground render (or deferred clean-plate preview)
     eff_fonts_dir = _prepare_effective_fonts_dir(render_manifest, output_mp4_path.parent, settings)
     emoji_items = _resolve_valid_emoji_overlays(render_manifest, settings, clip_dur=total_dur)
     ass_path = output_mp4_path.parent / "clip.ass"
@@ -1894,6 +1968,96 @@ def render_clip_from_manifest(
         include_depth_hero=True,
         promoted_beats=render_manifest.depth_hero_beats,
     )
+    if not bake_upfront:
+        clean_reframed_path = output_mp4_path.parent / "clean_reframed.mp4"
+        reframed_script = output_mp4_path.parent / "reframed_filter.txt"
+        preview_fc = list(fg_lines)
+        if generate_thumbnails:
+            if thumbs_raw_dir.exists():
+                for stale in thumbs_raw_dir.glob("*.jpg"):
+                    stale.unlink(missing_ok=True)
+            thumbs_raw_dir.mkdir(parents=True, exist_ok=True)
+            preview_fc.append(f"[{v_pre_ass}]split=2[v_clean_out][v_thumb]")
+            preview_fc.append("[v_thumb]fps=1,format=yuvj420p[v_thumb_out]")
+            clean_v_map = "[v_clean_out]"
+        else:
+            clean_v_map = f"[{v_pre_ass}]"
+        preview_fc.append(f"[{a_pre_loud}]{loudnorm_filter}[aclean]")
+        reframed_script.write_text(";\n".join(preview_fc), encoding="utf-8")
+        preview_cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(source_clip_path),
+            "-filter_complex_script",
+            str(reframed_script),
+            "-map",
+            clean_v_map,
+            "-map",
+            "[aclean]",
+            "-t",
+            f"{SAFE_RENDER_CEILING_SEC:.1f}",
+            "-r",
+            f"{manifest.output_video.fps:.3f}",
+            "-threads",
+            str(resolved_threads),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ar",
+            "48000",
+            "-movflags",
+            "+faststart",
+            str(clean_reframed_path),
+        ]
+        if generate_thumbnails:
+            preview_cmd.extend(
+                [
+                    "-map",
+                    "[v_thumb_out]",
+                    "-an",
+                    "-t",
+                    f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                    "-q:v",
+                    "4",
+                    "-f",
+                    "image2",
+                    str(thumbs_raw_dir / "frame_%04d.jpg"),
+                ]
+            )
+        p_prev = subprocess.run(preview_cmd, capture_output=True, text=True, timeout=300)
+        if p_prev.returncode != 0 or not clean_reframed_path.exists():
+            raise RuntimeError(f"Preview clean-plate FFmpeg pass failed: {p_prev.stderr.strip()}")
+        manifest.metadata.encoder = "preview_clean"
+        if generate_thumbnails:
+            thumb_text = (manifest.thumbnail.thumbnail_text or manifest.hook_title or "").strip()
+            manifest.thumbnail = generate_thumbnails_from_raw(
+                clip_dir=output_mp4_path.parent,
+                thumbs_raw_dir=thumbs_raw_dir,
+                thumbnail_text=thumb_text,
+                show_text_overlay=manifest.thumbnail.show_text_overlay,
+                fps=fps,
+                shots=shots,
+                tracks_by_shot=tracks_by_shot,
+                energy_100ms=energy_100ms,
+                src_w=src_w,
+                src_h=src_h,
+                fonts_dir=settings.assets_fonts_dir,
+                sample_fps=1.0,
+            )
+        return clean_reframed_path
 
     has_banner = (
         (manifest.show_hook_banner and bool((manifest.on_screen_hook or "").strip()))
@@ -2096,7 +2260,7 @@ def render_clip_from_manifest(
                     fonts_dir=settings.assets_fonts_dir,
                     sample_fps=1.0,
                 )
-            return output_mp4_path
+            return (output_mp4_path.parent / "clean_reframed.mp4") if not bake_upfront else output_mp4_path
         last_err = proc.stderr.strip()
         if output_mp4_path.exists() and output_mp4_path.stat().st_size == 0:
             output_mp4_path.unlink(missing_ok=True)

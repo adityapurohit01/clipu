@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import wave
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -51,6 +52,99 @@ def decode_audio_pcm(video_path: Path, sample_rate: int = 16000) -> np.ndarray:
     if proc.returncode != 0 or not proc.stdout:
         return np.zeros(0, dtype=np.float32)
     return np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _decode_audio_float_for_bs1770(
+    audio_path: Path,
+    sample_rate: int = 48000,
+) -> tuple[np.ndarray, int]:
+    """Decode mono/stereo float32 PCM cleanly in RAM via soundfile (WAV/FLAC) or fast FFmpeg pipe."""
+    suffix = audio_path.suffix.lower()
+    if suffix in (".wav", ".flac", ".ogg", ".aiff", ".aif"):
+        try:
+            import soundfile as sf  # type: ignore
+
+            data, sr = sf.read(str(audio_path), dtype="float32", always_2d=False)
+            if isinstance(data, np.ndarray) and data.size > 0 and sr > 0:
+                return np.ascontiguousarray(data, dtype=np.float32), int(sr)
+        except Exception:
+            pass
+
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(audio_path),
+        "-vn",
+        "-f",
+        "f32le",
+        "-acodec",
+        "pcm_f32le",
+        "-ac",
+        "2",
+        "-ar",
+        str(sample_rate),
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, capture_output=True, timeout=120)
+    if proc.returncode != 0 or not proc.stdout:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    usable_bytes = (len(proc.stdout) // 8) * 8
+    if usable_bytes <= 0:
+        return np.zeros(0, dtype=np.float32), sample_rate
+    pcm = np.frombuffer(proc.stdout[:usable_bytes], dtype=np.float32).reshape(-1, 2)
+    return np.ascontiguousarray(pcm, dtype=np.float32), sample_rate
+
+
+def build_single_pass_loudness_filter(gain_db: float) -> str:
+    """Single-pass BS.1770 gain + lookahead brickwall limiter (-1.0 dBTP = 0.891, level=false)."""
+    return f"volume={float(gain_db):.2f}dB,alimiter=limit=0.891:level=false:attack=5:release=50:latency=true"
+
+
+def measure_gain_db_bs1770(
+    audio_path_or_pcm: Path | str | np.ndarray,
+    target_lufs: float = -14.0,
+    sample_rate: int = 48000,
+    keep_intervals: Sequence[tuple[float, float]] | None = None,
+) -> float:
+    """Measure ITU-R BS.1770-4 integrated loudness via pyloudnorm and return clamped gain [-12, +16] dB."""
+    import pyloudnorm as pyln  # type: ignore
+
+    sr = max(8000, int(sample_rate))
+    if isinstance(audio_path_or_pcm, np.ndarray):
+        data = np.asarray(audio_path_or_pcm, dtype=np.float32)
+    else:
+        data, sr = _decode_audio_float_for_bs1770(Path(audio_path_or_pcm), sample_rate=sr)
+
+    if data.size == 0:
+        return 0.0
+
+    if keep_intervals:
+        n_total = data.shape[0]
+        slices = []
+        for s0, s1 in keep_intervals:
+            i0 = max(0, min(n_total, int(round(float(s0) * sr))))
+            i1 = max(0, min(n_total, int(round(float(s1) * sr))))
+            if i1 > i0:
+                slices.append(data[i0:i1])
+        data = np.concatenate(slices, axis=0) if slices else np.zeros(0, dtype=np.float32)
+
+    if data.size == 0 or data.shape[0] < int(0.4 * sr):
+        return 0.0
+
+    if float(np.max(np.abs(data))) < 1e-6:
+        return 0.0
+
+    meter = pyln.Meter(sr)
+    loudness = float(meter.integrated_loudness(data))
+    if not math.isfinite(loudness):
+        return 0.0
+
+    gain_db = float(target_lufs) - loudness
+    clamped = max(-12.0, min(16.0, gain_db))
+    return round(clamped, 3)
 
 
 def _write_wav_pcm16(path: Path, samples: np.ndarray, sample_rate: int = 48000) -> Path:
@@ -327,16 +421,20 @@ def polish_clip_audio(
             if not neural_ok:
                 filter_prefix = "afftdn=nf=-25:tn=1"
 
-        stats = _measure_loudnorm_pass1(audio_source, target_lufs=-14.0)
-        if stats:
-            loudnorm_filter = (
-                f"loudnorm=I=-14.0:TP=-1.0:LRA=11:"
-                f"measured_I={stats['input_i']}:measured_TP={stats['input_tp']}:"
-                f"measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}:"
-                f"offset={stats['target_offset']}:linear=true"
-            )
-        else:
-            loudnorm_filter = "loudnorm=I=-14.0:TP=-1.0:LRA=11"
+        try:
+            gain_db = measure_gain_db_bs1770(audio_source, target_lufs=-14.0)
+            loudnorm_filter = build_single_pass_loudness_filter(gain_db)
+        except ImportError:
+            stats = _measure_loudnorm_pass1(audio_source, target_lufs=-14.0)
+            if stats:
+                loudnorm_filter = (
+                    f"loudnorm=I=-14.0:TP=-1.0:LRA=11:"
+                    f"measured_I={stats['input_i']}:measured_TP={stats['input_tp']}:"
+                    f"measured_LRA={stats['input_lra']}:measured_thresh={stats['input_thresh']}:"
+                    f"offset={stats['target_offset']}:linear=true"
+                )
+            else:
+                loudnorm_filter = "loudnorm=I=-14.0:TP=-1.0:LRA=11"
 
         target_out = output_video_path
         in_place = input_video_path.resolve() == output_video_path.resolve()

@@ -49,6 +49,7 @@ class JobRecord(Base):
     brand_kit_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     depth_mode: Mapped[str] = mapped_column(String(24), default="selective_burst", nullable=False)
     include_nle_kit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    bake_upfront: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     caption_script: Mapped[str] = mapped_column(String(16), default="original", nullable=False)
     show_hook_banner: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     enable_hook_reordering: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -168,6 +169,7 @@ def get_engine():
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA journal_mode=WAL")
+                cursor.execute("PRAGMA busy_timeout=15000")
                 cursor.close()
 
     return _engine
@@ -230,6 +232,7 @@ async def _migrate_sqlite_schema(conn) -> None:
         "brand_kit_id": "VARCHAR(64)",
         "depth_mode": "VARCHAR(24) NOT NULL DEFAULT 'selective_burst'",
         "include_nle_kit": "BOOLEAN NOT NULL DEFAULT 0",
+        "bake_upfront": "BOOLEAN NOT NULL DEFAULT 0",
         "caption_script": "VARCHAR(16) NOT NULL DEFAULT 'original'",
         "show_hook_banner": "BOOLEAN NOT NULL DEFAULT 1",
         "enable_hook_reordering": "BOOLEAN NOT NULL DEFAULT 0",

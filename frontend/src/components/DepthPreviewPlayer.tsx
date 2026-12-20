@@ -169,7 +169,7 @@ export function DepthPreviewPlayer({
     depthProxyUrl && isDepthTemplate && webglReady && !showBakedDirectly
   );
   const activeStandardVideoUrl =
-    interactiveEditMode && cleanVideoUrl && !showBakedDirectly ? cleanVideoUrl : fallbackVideoUrl;
+    !showBakedDirectly && cleanVideoUrl ? cleanVideoUrl : fallbackVideoUrl || cleanVideoUrl;
 
   // Latest live shader & text parameters without tearing down GL context
   const liveRef = useRef({
@@ -588,8 +588,8 @@ export function DepthPreviewPlayer({
         ) : (
           <video
             ref={videoElRef}
-            key={activeStandardVideoUrl}
-            src={activeStandardVideoUrl}
+            key={activeStandardVideoUrl ?? "no-video"}
+            src={activeStandardVideoUrl ?? undefined}
             preload="auto"
             playsInline
             loop
@@ -614,7 +614,7 @@ export function DepthPreviewPlayer({
               currentTime={currentTime}
               duration={effectiveDuration}
               interactiveEditMode={Boolean(interactiveEditMode && textLayout)}
-              showLayoutPreview={useWebglComposite}
+              showLayoutPreview={useWebglComposite || (!showBakedDirectly && Boolean(cleanVideoUrl))}
               textLayout={textLayout}
               sceneLayoutMap={sceneLayoutMap}
               templates={templates}

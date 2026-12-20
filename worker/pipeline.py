@@ -7,6 +7,7 @@ import concurrent.futures
 import gc
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -35,7 +36,19 @@ from worker.highlights import (
     generate_episode_pack,
     slice_winning_clips,
 )
-from worker.ingest import MediaMetadata, MediaSourceAdapter, ingest_media, probe_media
+from worker.ingest import (
+    LONG_VOD_THRESHOLD_SEC,
+    MediaMetadata,
+    MediaSourceAdapter,
+    acquire_url_audio_first,
+    ingest_media,
+    probe_media,
+    resolve_parallel_video_download,
+    spawn_parallel_video_download,
+    terminate_subprocess_safely,
+)
+
+_ORIG_INGEST_MEDIA = ingest_media
 from worker.jumpcut import apply_jump_cuts, remap_time_through_keep_intervals
 from worker.layout_router import assess_clip_headroom_portrait, route_shot_layouts
 from worker.manifest import (
@@ -115,6 +128,7 @@ def _process_single_clip_sync(
     enable_sfx: bool,
     music_bed: str,
     enable_broll: bool,
+    bake_upfront: bool,
     settings: Settings,
     hw: HardwareProfile,
     vlm_transport: httpx.AsyncBaseTransport | None,
@@ -124,10 +138,11 @@ def _process_single_clip_sync(
     costs: list[float],
     thread_progress: Callable[[str, int, str], None],
 ) -> ProcessedClipOutput:
-    """Execute pre-CV audio polish & jump-cuts, then Stages 4-7 (+ parallel R2 upload) for one clip."""
+    """Execute pre-CV audio polish & jump-cuts, then overlapped Branch A/B DAG and Stage 7 for one clip."""
     clip_dir = source_clip_path.parent
+    t_clip_start = time.perf_counter()
 
-    # STRICT ORDER: Audio Polish & Silero VAD Jump-Cuts MUST run before SBD, VLM, Tracker, Director, Spatial Map & Matting.
+    # STRICT BARRIER: Audio Polish & Silero VAD Jump-Cuts MUST finish before DAG branches.
     working_words = list(cand.clip_words)
     working_beats = list(cand.depth_hero_beats)
     local_peaks = [
@@ -174,6 +189,7 @@ def _process_single_clip_sync(
             logger.warning("Silero VAD jump-cuts skipped for %s (%s)", cand.clip_id, exc)
 
     clip_meta = probe_media(source_clip_path)
+    t_after_barrier = time.perf_counter()
 
     base_pct = 50 + int((idx / max(1, total_clips)) * 45)
     thread_progress(
@@ -182,7 +198,7 @@ def _process_single_clip_sync(
         f"Analyzing layouts & speakers ({idx + 1}/{total_clips})",
     )
 
-    # Stage 4: Shot Boundary Detection on source_clip.mp4
+    # Stage 4: Shot Boundary Detection on canonical source_clip.mp4
     shots, sbd_engine = detect_shots(
         clip_path=source_clip_path,
         fps=clip_meta.fps,
@@ -192,48 +208,66 @@ def _process_single_clip_sync(
 
     clip_local_costs: list[float] = []
 
-    # Stage 5: Shot-by-Shot Qwen VLM Layout Routing (thread-local asyncio loop)
-    layout_decisions, vlm_engine = asyncio.run(
-        route_shot_layouts(
+    # Overlapped Per-Clip DAG: Branch A (Alignment + Hinglish) || Branch B (Qwen VLM + Face/ASD Tracking)
+    def _run_branch_a_audio_words():
+        aligned, align_eng = align_clip_words(
+            clip_path=source_clip_path,
+            clip_words=working_words,
+            language=transcript.language,
+            use_wav2vec2=(hw.stt_device == "cuda"),
+            device=hw.stt_device,
+        )
+        if caption_script == "hinglish":
+            aligned = asyncio.run(
+                transliterate_words_to_hinglish(
+                    aligned,
+                    settings=settings,
+                    transport=llm_transport,
+                    cost_accumulator=clip_local_costs,
+                )
+            )
+        return aligned, align_eng
+
+    async def _run_overlapped_branches():
+        branch_a_task = asyncio.to_thread(_run_branch_a_audio_words)
+        vlm_task = route_shot_layouts(
             clip_path=source_clip_path,
             shots=shots,
             settings=settings,
             vlm_transport=vlm_transport,
             cost_accumulator=clip_local_costs,
         )
-    )
+        track_task = asyncio.to_thread(
+            track_shot_speakers,
+            clip_path=source_clip_path,
+            shots=shots,
+            fps=clip_meta.fps,
+            models_dir=settings.models_dir,
+            hw=hw,
+        )
+        (aligned, align_eng), (layout_decs, vlm_eng), (tracks_shot, fd_eng, asd_eng) = await asyncio.gather(
+            branch_a_task,
+            vlm_task,
+            track_task,
+        )
+        return aligned, align_eng, layout_decs, vlm_eng, tracks_shot, fd_eng, asd_eng
 
-    # Stage 6a: Active Speaker Face Tracking (batched CUDA if hw.vision_batch_size > 1)
-    tracks_by_shot, fd_engine, asd_engine = track_shot_speakers(
-        clip_path=source_clip_path,
-        shots=shots,
-        fps=clip_meta.fps,
-        models_dir=settings.models_dir,
-        hw=hw,
-    )
+    (
+        aligned_words,
+        align_engine,
+        layout_decisions,
+        vlm_engine,
+        tracks_by_shot,
+        fd_engine,
+        asd_engine,
+    ) = asyncio.run(_run_overlapped_branches())
+
     has_headroom_portrait = assess_clip_headroom_portrait(
         layout_decisions=layout_decisions,
         tracks_by_shot=tracks_by_shot,
         src_h=clip_meta.height,
     )
-
-    # Stage 6b: Language-Aware Per-Clip Alignment + Optional Hinglish Transliteration
-    aligned_words, align_engine = align_clip_words(
-        clip_path=source_clip_path,
-        clip_words=working_words,
-        language=transcript.language,
-        use_wav2vec2=(hw.stt_device == "cuda"),
-        device=hw.stt_device,
-    )
-    if caption_script == "hinglish":
-        aligned_words = asyncio.run(
-            transliterate_words_to_hinglish(
-                aligned_words,
-                settings=settings,
-                transport=llm_transport,
-                cost_accumulator=clip_local_costs,
-            )
-        )
+    t_after_dag = time.perf_counter()
 
     if clip_local_costs:
         with cost_lock:
@@ -463,13 +497,17 @@ def _process_single_clip_sync(
             manifest.text_layout.broll_beats = []
 
     manifest_path = manifest.save(clip_dir / "manifest.json")
+    t_after_layout = time.perf_counter()
     uploaded_keys: dict[str, str] = {}
+    rendered_mp4_target = clip_dir / "rendered.mp4"
     try:
         extra_render_kwargs = {"matting_backend": matting_backend} if matting_backend is not None else {}
-        rendered_path = render_clip_from_manifest(
+        if not bake_upfront:
+            extra_render_kwargs["bake_upfront"] = False
+        render_clip_from_manifest(
             manifest=manifest,
             source_clip_path=source_clip_path,
-            output_mp4_path=clip_dir / "rendered.mp4",
+            output_mp4_path=rendered_mp4_target,
             settings=settings,
             generate_thumbnails=True,
             tracks_by_shot=tracks_by_shot,
@@ -487,7 +525,7 @@ def _process_single_clip_sync(
         clean_plate = clip_dir / "clean_reframed.mp4"
         d_matte = clip_dir / "depth_matte.mp4"
 
-        if include_nle_kit:
+        if include_nle_kit and bake_upfront:
             try:
                 import re as _re
 
@@ -542,7 +580,7 @@ def _process_single_clip_sync(
                 user_id or "default",
                 job_id,
                 cand.clip_id,
-                rendered_path,
+                rendered_mp4_target,
                 t_text if t_text.exists() else None,
                 t_clean if t_clean.exists() else None,
                 depth_proxy=d_proxy if d_proxy.exists() else None,
@@ -580,12 +618,24 @@ def _process_single_clip_sync(
             except Exception:
                 pass
 
+    t_clip_end = time.perf_counter()
+    logger.info(
+        "Clip %s DAG timings: barrier=%.2fs overlapped_dag=%.2fs director_layout=%.2fs stage7=%.2fs total=%.2fs bake_upfront=%s",
+        cand.clip_id,
+        t_after_barrier - t_clip_start,
+        t_after_dag - t_after_barrier,
+        t_after_layout - t_after_dag,
+        t_clip_end - t_after_layout,
+        t_clip_end - t_clip_start,
+        bake_upfront,
+    )
+
     return ProcessedClipOutput(
         clip_id=cand.clip_id,
         manifest=manifest,
         manifest_path=manifest_path,
         source_clip_path=source_clip_path,
-        rendered_path=rendered_path,
+        rendered_path=rendered_mp4_target,
         uploaded_keys=uploaded_keys,
     )
 
@@ -621,6 +671,7 @@ async def run_full_pipeline(
     enable_broll: bool = False,
     custom_prompt: str | None = None,
     generate_episode_pack_flag: bool = False,
+    bake_upfront: bool | None = None,
     settings: Settings | None = None,
     progress_cb: ProgressCallback | None = None,
     media_adapter: MediaSourceAdapter | None = None,
@@ -635,75 +686,173 @@ async def run_full_pipeline(
     settings.ensure_dirs()
     hw = log_hardware_profile_once(settings)
     effective_max_dur = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
+    eff_bake_upfront = True if bake_upfront is None else bool(bake_upfront)
     job_dir = settings.jobs_dir / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     costs: list[float] = []
     cost_lock = threading.Lock()
+    t_pipe_start = time.perf_counter()
 
     def _total_cost() -> float:
         with cost_lock:
             return round(sum(costs), 6)
 
-    # Stage 1: Sequential Ingestion (extract 16 kHz mono MP3 + YouTube heatmap peaks)
-    await _emit(progress_cb, "ingesting", 10, "Downloading media & extracting 16 kHz mono MP3", 0.0)
-    video_path, meta, audio_mp3 = await asyncio.to_thread(
-        ingest_media,
-        source_type=source_type,
-        source_value=source_value,
-        job_dir=job_dir,
-        adapter=media_adapter,
+    # Stage 1..3a: Audio-First Ingest + Parallel Video Download for URLs (unless long >90m VOD or mocked)
+    use_audio_first = (
+        source_type == "url"
+        and media_adapter is None
+        and ingest_media is _ORIG_INGEST_MEDIA
     )
+    ep_pack_task: asyncio.Task[dict[str, Any] | None] | None = None
 
-    # Stage 2: Audio STT (batched CUDA faster-whisper or chunked OpenRouter) + RMS curves
-    await _emit(progress_cb, "transcribing", 25, "Transcribing audio chunks & acoustic curves", _total_cost())
-    transcript = await transcribe_and_analyze_audio(
-        audio_mp3=audio_mp3,
-        job_dir=job_dir,
-        settings=settings,
-        stt_mode=stt_mode,
-        stt_transport=stt_transport,
-    )
-    if transcript.cost_usd > 0:
-        with cost_lock:
-            costs.append(transcript.cost_usd)
-
-    # Stage 3: Story/Scene-Complete Highlight Curation & ±5s Scene-Snapped Clip-First Slicing
-    await _emit(progress_cb, "finding_hooks", 42, "Curating highlights & story arcs", _total_cost())
-    candidates: list[HighlightCandidate] = await curate_highlights(
-        transcript=transcript,
-        total_duration=meta.duration,
-        target_clips=target_clips,
-        settings=settings,
-        llm_transport=llm_transport,
-        vlm_transport=vlm_transport,
-        pacing_mode=pacing_mode,
-        enable_hook_reordering=enable_hook_reordering,
-        heatmap_peaks=meta.heatmap_peaks,
-        source_video=video_path,
-        cost_accumulator=costs,
-        max_duration_sec=effective_max_dur,
-        caption_script=caption_script,
-        source_channel_name=meta.source_channel_name,
-        source_category=meta.source_category,
-        scraped_description_hashtags=meta.scraped_description_hashtags,
-        scraped_video_tags=meta.scraped_video_tags,
-        source_slice_offset_sec=meta.source_slice_offset_sec,
-        custom_prompt=custom_prompt,
-    )
-    if (meta.duration >= 120.0 or generate_episode_pack_flag) and transcript.words:
+    if use_audio_first:
+        await _emit(progress_cb, "ingesting", 10, "Downloading lightweight audio & metadata", 0.0)
         try:
-            transcript.episode_pack = await generate_episode_pack(
+            _audio_src, audio_mp3, src_meta_dict, raw_heatmap, est_dur = await asyncio.to_thread(
+                acquire_url_audio_first,
+                source_value,
+                job_dir,
+                settings.ytdlp_concurrent_fragments,
+            )
+        except Exception:
+            use_audio_first = False
+
+    if use_audio_first and est_dur > LONG_VOD_THRESHOLD_SEC:
+        logger.info("Long VOD (>90m) detected (%.1fs); using peak pre-slicing ingest", est_dur)
+        use_audio_first = False
+
+    if use_audio_first:
+        video_proc = spawn_parallel_video_download(
+            source_value,
+            job_dir / "source",
+            concurrent_fragments=settings.ytdlp_concurrent_fragments,
+            proxy_url=settings.ytdlp_proxy_url,
+            cookies_path=settings.ytdlp_cookies_path,
+        )
+        try:
+            await _emit(progress_cb, "transcribing", 25, "Transcribing audio while video downloads (-N 8)", _total_cost())
+            transcript = await transcribe_and_analyze_audio(
+                audio_mp3=audio_mp3,
+                job_dir=job_dir,
+                settings=settings,
+                stt_mode=stt_mode,
+                stt_transport=stt_transport,
+            )
+            if transcript.cost_usd > 0:
+                with cost_lock:
+                    costs.append(transcript.cost_usd)
+
+            ep_costs: list[float] = []
+            if (max(est_dur, transcript.duration) >= 120.0 or generate_episode_pack_flag) and transcript.words:
+                ep_pack_task = asyncio.create_task(
+                    generate_episode_pack(
+                        transcript=transcript,
+                        total_duration=max(est_dur, transcript.duration),
+                        source_title=src_meta_dict.get("source_title", ""),
+                        source_channel_name=src_meta_dict.get("source_channel_name", ""),
+                        custom_prompt=custom_prompt,
+                        settings=settings,
+                        llm_transport=llm_transport,
+                        cost_accumulator=ep_costs,
+                    )
+                )
+
+            await _emit(progress_cb, "finding_hooks", 42, "Curating highlights & downloading 1080p stream", _total_cost())
+            from worker.ingest import extract_heatmap_peaks
+
+            heatmap_peaks = extract_heatmap_peaks(raw_heatmap)
+            candidates = await curate_highlights(
                 transcript=transcript,
-                total_duration=meta.duration,
-                source_title=meta.source_title,
-                source_channel_name=meta.source_channel_name,
-                custom_prompt=custom_prompt,
+                total_duration=max(est_dur, transcript.duration),
+                target_clips=target_clips,
                 settings=settings,
                 llm_transport=llm_transport,
+                vlm_transport=vlm_transport,
+                pacing_mode=pacing_mode,
+                enable_hook_reordering=enable_hook_reordering,
+                heatmap_peaks=heatmap_peaks,
+                source_video=None,
                 cost_accumulator=costs,
+                max_duration_sec=effective_max_dur,
+                caption_script=caption_script,
+                source_channel_name=src_meta_dict.get("source_channel_name", ""),
+                source_category=src_meta_dict.get("source_category", ""),
+                scraped_description_hashtags=src_meta_dict.get("scraped_description_hashtags") or [],
+                scraped_video_tags=src_meta_dict.get("scraped_video_tags") or [],
+                source_slice_offset_sec=0.0,
+                custom_prompt=custom_prompt,
             )
-        except Exception as ep_exc:
-            logger.warning("Episode pack skipped (%s)", ep_exc)
+            video_path = await asyncio.to_thread(resolve_parallel_video_download, video_proc, job_dir / "source")
+            meta = await asyncio.to_thread(probe_media, video_path, heatmap_peaks, src_meta_dict)
+        except BaseException:
+            if ep_pack_task is not None and not ep_pack_task.done():
+                ep_pack_task.cancel()
+            terminate_subprocess_safely(video_proc)
+            raise
+    else:
+        # Stage 1: Sequential Ingestion (local upload / R2 / >90m VOD / custom adapter)
+        await _emit(progress_cb, "ingesting", 10, "Downloading media & extracting 16 kHz mono MP3", 0.0)
+        video_path, meta, audio_mp3 = await asyncio.to_thread(
+            ingest_media,
+            source_type=source_type,
+            source_value=source_value,
+            job_dir=job_dir,
+            adapter=media_adapter,
+        )
+
+        # Stage 2: Audio STT (batched CUDA faster-whisper or chunked OpenRouter) + RMS curves
+        await _emit(progress_cb, "transcribing", 25, "Transcribing audio chunks & acoustic curves", _total_cost())
+        transcript = await transcribe_and_analyze_audio(
+            audio_mp3=audio_mp3,
+            job_dir=job_dir,
+            settings=settings,
+            stt_mode=stt_mode,
+            stt_transport=stt_transport,
+        )
+        if transcript.cost_usd > 0:
+            with cost_lock:
+                costs.append(transcript.cost_usd)
+
+        ep_costs = []
+        if (meta.duration >= 120.0 or generate_episode_pack_flag) and transcript.words:
+            ep_pack_task = asyncio.create_task(
+                generate_episode_pack(
+                    transcript=transcript,
+                    total_duration=meta.duration,
+                    source_title=meta.source_title,
+                    source_channel_name=meta.source_channel_name,
+                    custom_prompt=custom_prompt,
+                    settings=settings,
+                    llm_transport=llm_transport,
+                    cost_accumulator=ep_costs,
+                )
+            )
+
+        # Stage 3: Story/Scene-Complete Highlight Curation & ±5s Scene-Snapped Clip-First Slicing
+        await _emit(progress_cb, "finding_hooks", 42, "Curating highlights & story arcs", _total_cost())
+        candidates = await curate_highlights(
+            transcript=transcript,
+            total_duration=meta.duration,
+            target_clips=target_clips,
+            settings=settings,
+            llm_transport=llm_transport,
+            vlm_transport=vlm_transport,
+            pacing_mode=pacing_mode,
+            enable_hook_reordering=enable_hook_reordering,
+            heatmap_peaks=meta.heatmap_peaks,
+            source_video=video_path,
+            cost_accumulator=costs,
+            max_duration_sec=effective_max_dur,
+            caption_script=caption_script,
+            source_channel_name=meta.source_channel_name,
+            source_category=meta.source_category,
+            scraped_description_hashtags=meta.scraped_description_hashtags,
+            scraped_video_tags=meta.scraped_video_tags,
+            source_slice_offset_sec=meta.source_slice_offset_sec,
+            custom_prompt=custom_prompt,
+        )
+
+    t_after_stages1_3 = time.perf_counter()
     sliced = await asyncio.to_thread(
         slice_winning_clips,
         source_video=video_path,
@@ -718,6 +867,8 @@ async def run_full_pipeline(
     )
 
     if not sliced:
+        if ep_pack_task is not None and not ep_pack_task.done():
+            ep_pack_task.cancel()
         await _emit(progress_cb, "completed", 100, "No usable clips produced", _total_cost())
         return meta, transcript, [], _total_cost()
 
@@ -782,6 +933,7 @@ async def run_full_pipeline(
                     enable_sfx=enable_sfx,
                     music_bed=music_bed,
                     enable_broll=enable_broll,
+                    bake_upfront=eff_bake_upfront,
                     settings=settings,
                     hw=hw,
                     vlm_transport=vlm_transport,
@@ -807,6 +959,23 @@ async def run_full_pipeline(
         return [indexed_outputs[i] for i in sorted(indexed_outputs.keys())]
 
     results = await asyncio.to_thread(_execute_clip_fanout)
+    if ep_pack_task is not None:
+        try:
+            transcript.episode_pack = await ep_pack_task
+            if ep_costs:
+                with cost_lock:
+                    costs.extend(ep_costs)
+        except Exception as ep_exc:
+            logger.warning("Async episode pack skipped (%s)", ep_exc)
+    logger.info(
+        "Job %s pipeline timing: stages1_3=%.2fs fanout_and_render=%.2fs total=%.2fs clips=%d bake_upfront=%s",
+        job_id,
+        t_after_stages1_3 - t_pipe_start,
+        time.perf_counter() - t_after_stages1_3,
+        time.perf_counter() - t_pipe_start,
+        len(results),
+        eff_bake_upfront,
+    )
     await _emit(progress_cb, "packaging", 98, f"Packaging {len(results)} clips & deliverables", _total_cost())
     await _emit(progress_cb, "completed", 100, f"Generated {len(results)} vertical clips", _total_cost())
     return meta, transcript, results, _total_cost()

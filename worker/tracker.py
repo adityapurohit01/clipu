@@ -1,13 +1,15 @@
-"""Stage 6a: Face Detection (SCRFD/YuNet/MediaPipe/Haar), ByteTrack, and Active Speaker Scoring."""
+"""Stage 6a: Face Detection (MIT OpenCV YuNet default + MediaPipe/Haar/opt-in SCRFD), ByteTrack, and Active Speaker Scoring."""
 
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
+import urllib.request
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Sequence
 
 import cv2
 import numpy as np
@@ -25,6 +27,19 @@ class FaceDetection:
     confidence: float
     mouth_mar: float = 0.0
     crop_112: np.ndarray | None = None
+    landmarks_5pt: list[tuple[float, float]] | None = None
+    bbox_norm: tuple[float, float, float, float] | None = None
+
+    def to_list(self) -> list[Any]:
+        """Return canonical [x1, y1, x2, y2, score, landmarks_5pt] schema."""
+        return [
+            float(self.bbox[0]),
+            float(self.bbox[1]),
+            float(self.bbox[2]),
+            float(self.bbox[3]),
+            float(self.confidence),
+            list(self.landmarks_5pt) if self.landmarks_5pt is not None else [],
+        ]
 
 
 @dataclass
@@ -168,35 +183,254 @@ class SCRFDOnnxDetector(FaceDetectorBackend):
         ]
 
 
+YUNET_MODEL_PRIMARY = "face_detection_yunet_2026may.onnx"
+YUNET_MODEL_FALLBACK = "face_detection_yunet_2023mar.onnx"
+YUNET_LICENSE_FILE = "face_detection_yunet.LICENSE.txt"
+YUNET_MODEL_URLS: dict[str, str] = {
+    YUNET_MODEL_PRIMARY: (
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+        "face_detection_yunet_2026may.onnx"
+    ),
+    YUNET_MODEL_FALLBACK: (
+        "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
+        "face_detection_yunet_2023mar.onnx"
+    ),
+}
+YUNET_LICENSE_URL = (
+    "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/LICENSE"
+)
+
+
+def _download_asset(url: str, dest: Path, timeout: int = 20) -> bool:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Clipu-YuNet/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return False
+            data = resp.read()
+            if not data:
+                return False
+            tmp_path.write_bytes(data)
+        tmp_path.replace(dest)
+        return True
+    except Exception as exc:
+        logger.debug("Asset download failed for %s (%s)", url, exc)
+        tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def ensure_yunet_model(models_dir: Path, *, auto_download: bool | None = None) -> Path | None:
+    """Resolve MIT OpenCV YuNet ONNX model, downloading 2026may (+ fallback 2023mar) + LICENSE if missing."""
+    models_dir = Path(models_dir)
+    for fname in (YUNET_MODEL_PRIMARY, YUNET_MODEL_FALLBACK):
+        candidate = models_dir / fname
+        if candidate.exists() and candidate.stat().st_size > 0:
+            return candidate
+
+    should_dl = (not bool(os.environ.get("PYTEST_CURRENT_TEST"))) if auto_download is None else bool(auto_download)
+    if not should_dl:
+        return None
+
+    lic_path = models_dir / YUNET_LICENSE_FILE
+    if not lic_path.exists() or lic_path.stat().st_size == 0:
+        _download_asset(YUNET_LICENSE_URL, lic_path)
+
+    for fname in (YUNET_MODEL_PRIMARY, YUNET_MODEL_FALLBACK):
+        dest = models_dir / fname
+        if _download_asset(YUNET_MODEL_URLS[fname], dest) and dest.exists() and dest.stat().st_size > 0:
+            logger.info("Cached MIT OpenCV YuNet model: %s (%d bytes)", dest, dest.stat().st_size)
+            return dest
+    return None
+
+
 class YuNetFaceDetector(FaceDetectorBackend):
-    """OpenCV YuNet ONNX face detector."""
+    """Commercial-safe MIT OpenCV YuNet ONNX face detector with 640px + 720p wide-shot retry."""
 
-    def __init__(self, model_path: Path) -> None:
+    def __init__(
+        self,
+        model_path: Path,
+        score_threshold: float = 0.55,
+        nms_threshold: float = 0.35,
+        top_k: int = 10,
+        default_width: int = 640,
+    ) -> None:
         self.engine_name = "yunet_onnx"
-        self.detector = cv2.FaceDetectorYN.create(
-            str(model_path),
-            "",
-            (320, 320),
-            score_threshold=0.55,
-            nms_threshold=0.35,
-            top_k=10,
-        )
+        self.model_path = Path(model_path)
+        self.score_threshold = float(score_threshold)
+        self.nms_threshold = float(nms_threshold)
+        self.top_k = int(top_k)
+        self.default_width = max(160, int(default_width))
 
-    def detect_frame(self, bgr_frame: np.ndarray) -> list[FaceDetection]:
-        h, w = bgr_frame.shape[:2]
-        self.detector.setInputSize((w, h))
-        _, faces = self.detector.detect(bgr_frame)
+        self._ort_session = None
+        self._ort_input_name = ""
+        self._cv_detector = None
+        self._use_ort = False
+
+        try:
+            import onnxruntime as ort
+
+            sess = ort.InferenceSession(str(self.model_path), providers=["CPUExecutionProvider"])
+            out_names = {o.name for o in sess.get_outputs()}
+            if {"cls_8", "obj_8", "bbox_8", "kps_8"}.issubset(out_names):
+                self._ort_session = sess
+                self._ort_input_name = sess.get_inputs()[0].name
+                self._use_ort = True
+        except Exception as exc:
+            logger.debug("YuNet ONNXRuntime CPU init skipped (%s); trying cv2.FaceDetectorYN", exc)
+
+        if not self._use_ort:
+            self._cv_detector = cv2.FaceDetectorYN.create(
+                str(self.model_path),
+                "",
+                (320, 320),
+                score_threshold=self.score_threshold,
+                nms_threshold=self.nms_threshold,
+                top_k=self.top_k,
+            )
+
+    @staticmethod
+    def _compute_pass_size(orig_w: int, orig_h: int, max_width: int, max_height: int | None = None) -> tuple[int, int]:
+        if max_height is None:
+            if orig_w <= max_width:
+                return orig_w, orig_h
+            det_w = max_width
+            det_h = max(32, int(round(orig_h * (det_w / max(1, orig_w)))))
+            return det_w, det_h
+        scale = min(max_width / max(1, orig_w), max_height / max(1, orig_h), 1.0)
+        det_w = max(32, int(round(orig_w * scale)))
+        det_h = max(32, int(round(orig_h * scale)))
+        return det_w, det_h
+
+    @staticmethod
+    def _pad_to_32(resized: np.ndarray) -> tuple[np.ndarray, int, int]:
+        det_h, det_w = resized.shape[:2]
+        pad_w = ((det_w + 31) // 32) * 32
+        pad_h = ((det_h + 31) // 32) * 32
+        if pad_w == det_w and pad_h == det_h:
+            return resized, det_w, det_h
+        canvas = np.zeros((pad_h, pad_w, 3), dtype=np.uint8)
+        canvas[:det_h, :det_w] = resized
+        return canvas, det_w, det_h
+
+    def _run_ort_pass(self, resized_bgr: np.ndarray, orig_w: int, orig_h: int) -> list[FaceDetection]:
+        assert self._ort_session is not None
+        canvas, det_w, det_h = self._pad_to_32(resized_bgr)
+        pad_h, pad_w = canvas.shape[:2]
+        blob = canvas.astype(np.float32).transpose(2, 0, 1)[None, ...]
+        outs = self._ort_session.run(None, {self._ort_input_name: blob})
+
+        raw_dets: list[FaceDetection] = []
+        strides = (8, 16, 32)
+        for idx, stride in enumerate(strides):
+            cls_arr = outs[idx][0].reshape(-1)
+            obj_arr = outs[idx + 3][0].reshape(-1)
+            bbox_arr = outs[idx + 6][0]
+            kps_arr = outs[idx + 9][0]
+
+            scores = np.sqrt(np.clip(cls_arr * obj_arr, 0.0, 1.0))
+            keep = np.where(scores >= self.score_threshold)[0]
+            if keep.size == 0:
+                continue
+
+            cols = pad_w // stride
+            for k in keep:
+                r, c = divmod(int(k), cols)
+                bx, by, bw, bh = bbox_arr[k]
+                cx = (c + float(bx)) * stride
+                cy = (r + float(by)) * stride
+                wb = float(np.exp(np.clip(bw, -10.0, 10.0))) * stride
+                hb = float(np.exp(np.clip(bh, -10.0, 10.0))) * stride
+
+                x1_det = max(0.0, min(float(det_w), cx - wb * 0.5))
+                y1_det = max(0.0, min(float(det_h), cy - hb * 0.5))
+                x2_det = max(0.0, min(float(det_w), cx + wb * 0.5))
+                y2_det = max(0.0, min(float(det_h), cy + hb * 0.5))
+                if x2_det <= x1_det + 4.0 or y2_det <= y1_det + 4.0:
+                    continue
+
+                x1_n = x1_det / max(1, det_w)
+                y1_n = y1_det / max(1, det_h)
+                x2_n = x2_det / max(1, det_w)
+                y2_n = y2_det / max(1, det_h)
+
+                kps_row = kps_arr[k]
+                lmarks_orig: list[tuple[float, float]] = []
+                for li in range(5):
+                    kx_det = max(0.0, min(float(det_w), (c + float(kps_row[2 * li])) * stride))
+                    ky_det = max(0.0, min(float(det_h), (r + float(kps_row[2 * li + 1])) * stride))
+                    lmarks_orig.append(((kx_det / max(1, det_w)) * orig_w, (ky_det / max(1, det_h)) * orig_h))
+
+                raw_dets.append(
+                    FaceDetection(
+                        bbox=(x1_n * orig_w, y1_n * orig_h, x2_n * orig_w, y2_n * orig_h),
+                        confidence=float(scores[k]),
+                        landmarks_5pt=lmarks_orig,
+                        bbox_norm=(x1_n, y1_n, x2_n, y2_n),
+                    )
+                )
+
+        kept = _nms_detections(raw_dets, iou_thresh=self.nms_threshold)
+        return kept[: self.top_k]
+
+    def _run_cv_pass(self, resized_bgr: np.ndarray, orig_w: int, orig_h: int) -> list[FaceDetection]:
+        assert self._cv_detector is not None
+        det_h, det_w = resized_bgr.shape[:2]
+        self._cv_detector.setInputSize((det_w, det_h))
+        _, faces = self._cv_detector.detect(resized_bgr)
         out: list[FaceDetection] = []
         if faces is None:
             return out
         for row in faces:
             x, y, bw, bh = row[:4]
             conf = float(row[-1])
-            x1, y1 = max(0.0, float(x)), max(0.0, float(y))
-            x2, y2 = min(float(w), float(x + bw)), min(float(h), float(y + bh))
-            if x2 > x1 + 8 and y2 > y1 + 8:
-                out.append(FaceDetection(bbox=(x1, y1, x2, y2), confidence=conf))
-        return out
+            x1_n = max(0.0, min(1.0, float(x) / max(1, det_w)))
+            y1_n = max(0.0, min(1.0, float(y) / max(1, det_h)))
+            x2_n = max(0.0, min(1.0, float(x + bw) / max(1, det_w)))
+            y2_n = max(0.0, min(1.0, float(y + bh) / max(1, det_h)))
+            if x2_n <= x1_n or y2_n <= y1_n:
+                continue
+            lmarks: list[tuple[float, float]] | None = None
+            if len(row) >= 15:
+                lmarks = [
+                    (
+                        max(0.0, min(1.0, float(row[4 + 2 * li]) / max(1, det_w))) * orig_w,
+                        max(0.0, min(1.0, float(row[4 + 2 * li + 1]) / max(1, det_h))) * orig_h,
+                    )
+                    for li in range(5)
+                ]
+            bbox_orig = (x1_n * orig_w, y1_n * orig_h, x2_n * orig_w, y2_n * orig_h)
+            if bbox_orig[2] > bbox_orig[0] + 6 and bbox_orig[3] > bbox_orig[1] + 6:
+                out.append(
+                    FaceDetection(
+                        bbox=bbox_orig,
+                        confidence=conf,
+                        landmarks_5pt=lmarks,
+                        bbox_norm=(x1_n, y1_n, x2_n, y2_n),
+                    )
+                )
+        return out[: self.top_k]
+
+    def _detect_resized(self, bgr_frame: np.ndarray, det_w: int, det_h: int, orig_w: int, orig_h: int) -> list[FaceDetection]:
+        resized = bgr_frame if (det_w == orig_w and det_h == orig_h) else cv2.resize(bgr_frame, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        if self._use_ort:
+            return self._run_ort_pass(resized, orig_w, orig_h)
+        return self._run_cv_pass(resized, orig_w, orig_h)
+
+    def detect_frame(self, bgr_frame: np.ndarray) -> list[FaceDetection]:
+        if bgr_frame is None or bgr_frame.size == 0:
+            return []
+        orig_h, orig_w = bgr_frame.shape[:2]
+        det_w, det_h = self._compute_pass_size(orig_w, orig_h, self.default_width)
+        detections = self._detect_resized(bgr_frame, det_w, det_h, orig_w, orig_h)
+
+        # Wide/stage shot fallback: if >= 1080p frame yields 0 faces at 640px, retry once at <=1280x720
+        if not detections and (orig_w >= 1080 or orig_h >= 1080) and det_w < 1280:
+            retry_w, retry_h = self._compute_pass_size(orig_w, orig_h, 1280, 720)
+            if retry_w > det_w or retry_h > det_h:
+                detections = self._detect_resized(bgr_frame, retry_w, retry_h, orig_w, orig_h)
+        return detections
 
 
 class MediaPipeFaceDetector(FaceDetectorBackend):
@@ -282,18 +516,62 @@ def _nms_detections(dets: list[FaceDetection], iou_thresh: float = 0.4) -> list[
     return kept
 
 
-def build_face_detector(models_dir: Path | None = None) -> FaceDetectorBackend:
+def build_face_detector(
+    models_dir: Path | None = None,
+    *,
+    face_detector: str | None = None,
+    allow_noncommercial_scrfd_benchmark: bool | None = None,
+) -> FaceDetectorBackend:
+    """Resolve active face detector backend (commercial-safe MIT OpenCV YuNet default)."""
+    choice = (face_detector or os.environ.get("FACE_DETECTOR") or "").strip().lower()
+    allow_scrfd = allow_noncommercial_scrfd_benchmark
+    if allow_scrfd is None:
+        raw_allow = os.environ.get("ALLOW_NONCOMMERCIAL_SCRFD_BENCHMARK", "").strip().lower()
+        allow_scrfd = raw_allow in {"1", "true", "yes", "on"}
+
+    if not choice:
+        try:
+            from backend.config import get_settings
+
+            cfg = get_settings()
+            choice = str(getattr(cfg, "face_detector", "yunet") or "yunet").strip().lower()
+            if allow_noncommercial_scrfd_benchmark is None and not os.environ.get("ALLOW_NONCOMMERCIAL_SCRFD_BENCHMARK"):
+                allow_scrfd = bool(getattr(cfg, "allow_noncommercial_scrfd_benchmark", False))
+        except Exception:
+            choice = "yunet"
+
+    if choice == "scrfd":
+        if not allow_scrfd:
+            logger.warning(
+                "FACE_DETECTOR=scrfd blocked because ALLOW_NONCOMMERCIAL_SCRFD_BENCHMARK is not true; "
+                "using MIT OpenCV YuNet default."
+            )
+            choice = "yunet"
+        elif models_dir:
+            scrfd = Path(models_dir) / "scrfd_2.5g_bnkps.onnx"
+            if scrfd.exists() and scrfd.stat().st_size > 0:
+                try:
+                    return SCRFDOnnxDetector(scrfd)
+                except Exception as exc:
+                    logger.warning("SCRFD ONNX init failed (%s); falling back to YuNet", exc)
+            choice = "yunet"
+
+    if choice == "haar":
+        return HaarCascadeFaceDetector()
+
+    if choice == "mediapipe":
+        try:
+            return MediaPipeFaceDetector()
+        except Exception as exc:
+            logger.info("MediaPipe unavailable (%s); trying Haar fallback", exc)
+            return HaarCascadeFaceDetector()
+
+    # Default ("yunet"): MIT OpenCV YuNet ONNX -> MediaPipe -> Haar (zero InsightFace/SCRFD imports)
     if models_dir:
-        scrfd = models_dir / "scrfd_2.5g_bnkps.onnx"
-        if scrfd.exists() and scrfd.stat().st_size > 0:
+        yunet_path = ensure_yunet_model(Path(models_dir))
+        if yunet_path is not None and yunet_path.exists() and yunet_path.stat().st_size > 0:
             try:
-                return SCRFDOnnxDetector(scrfd)
-            except Exception as exc:
-                logger.warning("SCRFD ONNX init failed (%s); trying next detector", exc)
-        yunet = models_dir / "face_detection_yunet_2023mar.onnx"
-        if yunet.exists() and yunet.stat().st_size > 0:
-            try:
-                return YuNetFaceDetector(yunet)
+                return YuNetFaceDetector(yunet_path)
             except Exception as exc:
                 logger.warning("YuNet ONNX init failed (%s); trying MediaPipe", exc)
 

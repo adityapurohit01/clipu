@@ -38,6 +38,7 @@ class CreateUrlJobRequest(BaseModel):
     brand_kit_id: Optional[str] = Field(default=None)
     depth_mode: DepthMode = "selective_burst"
     include_nle_kit: bool = False
+    bake_upfront: bool = False
     caption_script: CaptionScript = "original"
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
@@ -87,6 +88,8 @@ class ClipSummary(BaseModel):
     baked_revision: int = 0
     render_version: int
     video_url: str
+    rendered_url: Optional[str] = None
+    clean_video_url: str = ""
     source_url: str
     download_url: str
     thumbnail_url: str = ""
@@ -142,6 +145,7 @@ class JobResponse(BaseModel):
     brand_kit_id: str | None = None
     depth_mode: str = "selective_burst"
     include_nle_kit: bool = False
+    bake_upfront: bool = False
     caption_script: str = "original"
     show_hook_banner: bool = True
     enable_hook_reordering: bool = False
@@ -176,6 +180,7 @@ class EstimateUrlRequest(BaseModel):
     preferred_template_ids: Optional[list[str]] = Field(default=None)
     depth_mode: DepthMode = "selective_burst"
     include_nle_kit: bool = False
+    bake_upfront: bool = False
 
     def resolved_url(self) -> str:
         return (self.youtube_url or self.url or "").strip()
