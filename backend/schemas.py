@@ -238,6 +238,26 @@ class ThumbnailResponse(BaseModel):
     thumbnail: ThumbnailConfig
 
 
+class AiThumbnailGenerateRequest(BaseModel):
+    job_id: str | None = None
+    style_hint: str | None = Field(default=None, max_length=160)
+    headline_override: str | None = Field(default=None, max_length=60)
+    custom_prompt: str | None = Field(default=None, max_length=300)
+
+
+class AiThumbnailResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    image_url: str
+    thumbnail_url: str
+    thumbnail_clean_url: str
+    model_used: str
+    cost_usd: float = 0.0
+    ai_generation_count: int = 0
+    remaining_for_clip: int = 0
+    thumbnail: ThumbnailConfig
+
+
 class JsRuntimeInfo(BaseModel):
     name: str | None = None
     version: str | None = None

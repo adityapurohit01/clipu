@@ -37,6 +37,7 @@ from worker.polish_fx import (
 from worker.spatial_layout import sync_manifest_from_text_layout
 from worker.templates import get_template
 from worker.thumbnail import generate_thumbnails_from_raw
+from worker.watermark import ensure_clipu_watermark_png
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +127,28 @@ def _apply_emoji_overlays_fg(
         )
         cur = nxt
     return extra_inputs
+
+
+def _apply_png_watermark_overlay(
+    lines: list[str],
+    in_label: str,
+    out_label: str,
+    *,
+    is_wm: bool,
+    first_input_idx: int,
+    settings: Settings,
+) -> list[str]:
+    """Composite official Clipu RGBA PNG badge in top-right safe zone (Windows/Linux safe)."""
+    if not is_wm:
+        lines.append(f"[{in_label}]format=yuv420p[{out_label}]")
+        return []
+    wm_png = ensure_clipu_watermark_png(settings.assets_branding_dir / "clipu_watermark.png")
+    lines.append(f"[{first_input_idx}:v]format=rgba[wm_badge]")
+    lines.append(
+        f"[{in_label}][wm_badge]overlay=x=W-w-36:y=135:eof_action=repeat:format=auto,"
+        f"scale=out_range=tv,format=yuv420p[{out_label}]"
+    )
+    return ["-i", str(wm_png)]
 
 
 def _resolve_active_broll_items(
@@ -1252,7 +1275,15 @@ def _try_depth_composited_render(
             f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
         )
         emoji_inputs = _apply_emoji_overlays_fg(
-            comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            comp_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+        )
+        wm_inputs = _apply_png_watermark_overlay(
+            comp_lines,
+            "v_pre_wm",
+            "vfinal",
+            is_wm=is_wm,
+            first_input_idx=next_inp_idx + len(emoji_items),
+            settings=settings,
         )
         filter_script_path = clip_dir / "filter_complex.txt"
         filter_script_path.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -1283,6 +1314,7 @@ def _try_depth_composited_render(
                 str(matte_path),
                 *fx_inputs,
                 *emoji_inputs,
+                *wm_inputs,
                 "-filter_complex_script",
                 str(filter_script_path),
                 "-map",
@@ -1671,12 +1703,20 @@ def render_clip_from_manifest(
             f"[v_burn_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
         )
         emoji_inputs = _apply_emoji_overlays_fg(
-            fg_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            fg_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
     else:
         emoji_inputs = _apply_emoji_overlays_fg(
-            fg_lines, "v_burn_fx", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            fg_lines, "v_burn_fx", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
+    wm_inputs = _apply_png_watermark_overlay(
+        fg_lines,
+        "v_pre_wm",
+        "vfinal",
+        is_wm=is_wm,
+        first_input_idx=next_inp_idx + len(emoji_items),
+        settings=settings,
+    )
 
     filter_complex = ";\n".join(fg_lines)
     filter_script_path = output_mp4_path.parent / "filter_complex.txt"
@@ -1697,6 +1737,7 @@ def render_clip_from_manifest(
             str(source_clip_path),
             *fx_inputs,
             *emoji_inputs,
+            *wm_inputs,
             "-filter_complex_script",
             str(filter_script_path),
             "-map",
@@ -1933,7 +1974,15 @@ def bake_clip_from_clean_plate(
                 f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
             )
             emoji_inputs = _apply_emoji_overlays_fg(
-                comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+                comp_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            )
+            wm_inputs = _apply_png_watermark_overlay(
+                comp_lines,
+                "v_pre_wm",
+                "vfinal",
+                is_wm=is_wm,
+                first_input_idx=next_inp_idx + len(emoji_items),
+                settings=settings,
             )
             fscript = clip_dir / "filter_complex_bake.txt"
             fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -1956,6 +2005,7 @@ def bake_clip_from_clean_plate(
                     str(matte_path),
                     *fx_inputs,
                     *emoji_inputs,
+                    *wm_inputs,
                     "-filter_complex_script",
                     str(fscript),
                     "-map",
@@ -2099,7 +2149,15 @@ def bake_clip_from_clean_plate(
                     f"[v_depth_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
                 )
                 emoji_inputs = _apply_emoji_overlays_fg(
-                    comp_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+                    comp_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+                )
+                wm_inputs = _apply_png_watermark_overlay(
+                    comp_lines,
+                    "v_pre_wm",
+                    "vfinal",
+                    is_wm=is_wm,
+                    first_input_idx=next_inp_idx + len(emoji_items),
+                    settings=settings,
                 )
                 fscript = clip_dir / "filter_complex_bake.txt"
                 fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -2122,6 +2180,7 @@ def bake_clip_from_clean_plate(
                         str(matte_path),
                         *fx_inputs,
                         *emoji_inputs,
+                        *wm_inputs,
                         "-filter_complex_script",
                         str(fscript),
                         "-map",
@@ -2181,11 +2240,19 @@ def bake_clip_from_clean_plate(
         has_audio=clean_probe.has_audio,
         active_depth_beats=manifest.depth_hero_beats,
     )
-    use_complex_fg_bake = bool(emoji_items or fx_inputs or has_audio_fx)
+    use_complex_fg_bake = bool(emoji_items or fx_inputs or has_audio_fx or is_wm)
     if use_complex_fg_bake:
         fg_bake_lines.append(f"[v_bake_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]")
         emoji_inputs = _apply_emoji_overlays_fg(
-            fg_bake_lines, "v_pre_emoji", "vfinal", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            fg_bake_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+        )
+        wm_inputs = _apply_png_watermark_overlay(
+            fg_bake_lines,
+            "v_pre_wm",
+            "vfinal",
+            is_wm=is_wm,
+            first_input_idx=next_inp_idx + len(emoji_items),
+            settings=settings,
         )
         fg_bake_script = clip_dir / "filter_complex_fg_bake.txt"
         fg_bake_script.write_text(";\n".join(fg_bake_lines), encoding="utf-8")
@@ -2206,6 +2273,7 @@ def bake_clip_from_clean_plate(
                 str(clean_path),
                 *fx_inputs,
                 *emoji_inputs,
+                *wm_inputs,
                 "-filter_complex_script",
                 str(fg_bake_script),
                 "-map",

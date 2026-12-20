@@ -224,7 +224,7 @@ export function InteractiveStageOverlay({
             top: `${(hookBar.y_px / 1920) * 100}%`,
             transform: `translate(-50%, -50%) scale(${hookBar.scale || 1}) rotate(${hookBar.rotation_deg || 0}deg)`,
           }}
-          className={`pointer-events-auto absolute max-w-[82%] cursor-grab active:cursor-grabbing select-none rounded-xl px-3 py-1.5 text-center shadow-lg transition-shadow ${
+          className={`pointer-events-auto touch-none absolute max-w-[82%] cursor-grab active:cursor-grabbing select-none rounded-xl px-3 py-1.5 text-center shadow-lg transition-shadow ${
             hookBar.style === "vermilion_pill"
               ? "bg-[#E54826] text-[#FCFBF8]"
               : hookBar.style === "minimal_paper"
@@ -283,7 +283,7 @@ export function InteractiveStageOverlay({
               width: `${Math.max(7, sizePctW)}%`,
               transform: "translate(-50%, -50%)",
             }}
-            className={`pointer-events-auto absolute aspect-square cursor-grab active:cursor-grabbing select-none rounded-lg p-0.5 ${
+            className={`pointer-events-auto touch-none absolute aspect-square cursor-grab active:cursor-grabbing select-none rounded-lg p-0.5 ${
               selected ? "ring-2 ring-[#E54826] bg-black/25" : "hover:ring-1 hover:ring-white/50"
             }`}
             title={`Emoji :${em.shortcode}: (${em.start_sec.toFixed(1)}s–${em.end_sec.toFixed(1)}s)`}
@@ -310,7 +310,7 @@ export function InteractiveStageOverlay({
               top: `${(b.y_px / 1920) * 100}%`,
               transform: `translate(-50%, -50%) scale(${b.scale || 1}) rotate(${b.rotation_deg || 0}deg)`,
             }}
-            className={`pointer-events-auto absolute cursor-grab active:cursor-grabbing select-none rounded-lg px-2 py-1 transition-shadow ${
+            className={`pointer-events-auto touch-none absolute cursor-grab active:cursor-grabbing select-none rounded-lg px-2 py-1 transition-shadow ${
               selected
                 ? "border-2 border-[#FEF08A] bg-[#171614]/35 shadow-lg"
                 : "border border-dashed border-[#FEF08A]/55 bg-transparent hover:border-[#FEF08A]"
@@ -344,7 +344,7 @@ export function InteractiveStageOverlay({
               top: `${(cue.y_px / 1920) * 100}%`,
               transform: `translate(-50%, -50%) scale(${cue.scale || 1}) rotate(${cue.rotation_deg || 0}deg)`,
             }}
-            className={`pointer-events-auto absolute max-w-[82%] cursor-grab active:cursor-grabbing select-none rounded-xl px-2.5 py-1 text-center ${
+            className={`pointer-events-auto touch-none absolute max-w-[82%] cursor-grab active:cursor-grabbing select-none rounded-xl px-2.5 py-1 text-center ${
               selected
                 ? "ring-2 ring-[#E54826] ring-offset-1 ring-offset-transparent"
                 : "hover:ring-1 hover:ring-white/50"

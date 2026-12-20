@@ -137,7 +137,7 @@ function BillingContent() {
       : transactions.filter((tx) => tx.reason === reasonFilter);
 
   return (
-    <div className="mx-auto max-w-6xl space-y-10 px-4 pt-8 pb-16 sm:px-6">
+    <div className="mx-auto max-w-6xl space-y-8 sm:space-y-10 px-3 sm:px-6 pt-6 sm:pt-8 pb-24 md:pb-16">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <Link
@@ -382,7 +382,7 @@ function BillingContent() {
                   const positive = tx.delta >= 0;
                   return (
                     <tr key={tx.id}>
-                      <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53]">
+                      <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53] whitespace-nowrap">
                         {new Date(tx.created_at).toLocaleString()}
                       </td>
                       <td className="py-3 pr-4 font-medium text-[#181715]">

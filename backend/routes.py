@@ -36,6 +36,8 @@ from backend.job_runner import get_job_runner, run_deferred_bake, run_selective_
 from backend.models.saas import BrandKitRecord, CreditTransactionRecord, UserFontRecord, UserRecord
 from backend.scheduler import run_scheduled_cleanup_sweep
 from backend.schemas import (
+    AiThumbnailGenerateRequest,
+    AiThumbnailResponse,
     BakeClipRequest,
     CleanupRequest,
     CleanupResponse,
@@ -57,6 +59,11 @@ from backend.schemas import (
 )
 from backend.storage.manager import R2StorageBackend, get_storage_backend
 from backend.system.health import get_system_health
+from worker.ai_thumbnail import (
+    AiThumbnailError,
+    AiThumbnailLimitError,
+    generate_ai_thumbnail_for_clip,
+)
 from worker.compute_adapter import get_compute_profile
 from worker.ingest import IngestionError, probe_media, probe_media_url
 from worker.manifest import ClipManifest
@@ -1204,7 +1211,7 @@ async def update_clip_manifest(
     manifest = payload.manifest
     manifest.job_id = job_id
     manifest.clip_id = clip_id
-    manifest.watermark = bool(job.is_watermarked)
+    manifest.watermark = bool(job.is_watermarked or get_tier_limits(current_user.plan_tier).watermark)
     norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
         template_mode=manifest.captions.template_mode,
         template_id=manifest.captions.template_id,
@@ -1305,7 +1312,7 @@ async def trigger_rerender(
     if job.assets_expired:
         raise HTTPException(status_code=410, detail="Clip assets have expired")
     manifest = ClipManifest.load(clip.manifest_path)
-    manifest.watermark = bool(job.is_watermarked)
+    manifest.watermark = bool(job.is_watermarked or get_tier_limits(current_user.plan_tier).watermark)
     if payload is not None:
         if payload.template_overrides is not None:
             manifest.captions.template_overrides = dict(payload.template_overrides)
@@ -1485,7 +1492,7 @@ async def bake_clip_endpoint(
         raise HTTPException(status_code=410, detail="Clip assets have expired")
 
     manifest = ClipManifest.load(clip.manifest_path)
-    manifest.watermark = bool(job.is_watermarked)
+    manifest.watermark = bool(job.is_watermarked or get_tier_limits(current_user.plan_tier).watermark)
     if payload is not None and payload.text_layout is not None:
         manifest.text_layout = payload.text_layout
         sync_manifest_from_text_layout(manifest)
@@ -1619,9 +1626,16 @@ async def get_clip_thumbnail(
     clip_dir = Path(clip.rendered_path).parent
     if kind == "clean":
         path = clip_dir / "thumbnail_clean.jpg"
+    elif kind.startswith("ai_"):
+        raw_idx = kind.split("_", 1)[1]
+        if not raw_idx.isdigit():
+            raise HTTPException(status_code=400, detail="Invalid AI thumbnail index")
+        path = clip_dir / f"thumb_ai_{int(raw_idx)}.jpg"
     elif kind.startswith("candidate_"):
-        idx = kind.split("_", 1)[1]
-        path = clip_dir / f"thumb_candidate_{idx}.jpg"
+        raw_idx = kind.split("_", 1)[1]
+        if not raw_idx.isdigit():
+            raise HTTPException(status_code=400, detail="Invalid candidate thumbnail index")
+        path = clip_dir / f"thumb_candidate_{int(raw_idx)}.jpg"
     else:
         path = clip_dir / "thumbnail_text.jpg"
 
@@ -1692,3 +1706,86 @@ async def update_clip_thumbnail_shortcut(
     resolved_job_id = job_id or payload.job_id or None
     clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, resolved_job_id)
     return await update_clip_thumbnail(clip.job_id, clip.clip_id, payload, current_user, session)
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/thumbnail/ai", response_model=AiThumbnailResponse)
+async def generate_ai_clip_thumbnail(
+    job_id: str,
+    clip_id: str,
+    payload: Optional[AiThumbnailGenerateRequest] = Body(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> AiThumbnailResponse:
+    """Strictly on-demand AI 9:16 cover generation from thumbnail_clean.jpg (primary + fallback model)."""
+    settings = get_settings()
+    clip, job = await _get_tenant_clip_and_job_or_404(session, current_user.id, job_id, clip_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="Clip assets have expired")
+
+    manifest = ClipManifest.load(clip.manifest_path)
+    clip_dir = Path(clip.rendered_path).parent
+
+    try:
+        res = await generate_ai_thumbnail_for_clip(
+            manifest=manifest,
+            clip_dir=clip_dir,
+            style_hint=payload.style_hint if payload else None,
+            headline_override=payload.headline_override if payload else None,
+            custom_prompt=payload.custom_prompt if payload else None,
+            settings=settings,
+        )
+    except AiThumbnailLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AiThumbnailError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    manifest.save(clip.manifest_path)
+    storage = get_storage_backend(settings)
+    if storage.backend_name == "r2":
+        active_text_path = clip_dir / "thumbnail_text.jpg"
+        if active_text_path.exists():
+            clip.thumb_text_object_key = await asyncio.to_thread(
+                storage.upload_clip_file,
+                current_user.id,
+                job_id,
+                clip_id,
+                "thumbnail_text.jpg",
+                active_text_path,
+                "image/jpeg",
+            )
+
+    clip.render_version += 1
+    job.openrouter_cost_usd = round(float(job.openrouter_cost_usd or 0.0) + res.cost_usd, 6)
+    await session.commit()
+
+    v = clip.render_version
+    return AiThumbnailResponse(
+        job_id=job_id,
+        clip_id=clip_id,
+        image_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=ai_{res.ai_generation_count}&v={v}",
+        thumbnail_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=text&v={v}",
+        thumbnail_clean_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=clean&v={v}",
+        model_used=res.model_used,
+        cost_usd=res.cost_usd,
+        ai_generation_count=res.ai_generation_count,
+        remaining_for_clip=res.remaining_for_clip,
+        thumbnail=manifest.thumbnail,
+    )
+
+
+@router.post("/clips/{clip_id}/thumbnail/ai", response_model=AiThumbnailResponse)
+async def generate_ai_clip_thumbnail_shortcut(
+    clip_id: str,
+    payload: Optional[AiThumbnailGenerateRequest] = Body(default=None),
+    job_id: Optional[str] = Query(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> AiThumbnailResponse:
+    resolved_job_id = job_id or (payload.job_id if payload else None) or None
+    clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, resolved_job_id)
+    return await generate_ai_clip_thumbnail(clip.job_id, clip.clip_id, payload, current_user, session)

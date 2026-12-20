@@ -86,16 +86,16 @@ export default function LandingPage() {
   }, []);
 
   return (
-    <div className="mx-auto max-w-6xl space-y-20 px-4 pt-10 pb-20 sm:px-6">
+    <div className="mx-auto max-w-6xl space-y-14 sm:space-y-20 px-4 pt-6 sm:pt-10 pb-20 sm:px-6">
       {/* Editorial Hero */}
-      <section className="grid items-center gap-10 lg:grid-cols-12">
-        <div className="space-y-6 lg:col-span-7">
-          <div className="clay-pill inline-flex px-3.5 py-1.5 text-xs font-medium text-[#5E5A53]">
-            <span className="h-2 w-2 rounded-full bg-[#168457]" />
-            <span>English, Hindi &amp; Hinglish • Pay-as-you-go (1 credit = 1 min)</span>
+      <section className="grid items-center gap-8 sm:gap-10 lg:grid-cols-12">
+        <div className="space-y-5 sm:space-y-6 lg:col-span-7">
+          <div className="clay-pill inline-flex max-w-full px-3 py-1.5 text-[11px] sm:text-xs font-medium text-[#5E5A53]">
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[#168457]" />
+            <span className="truncate">English, Hindi &amp; Hinglish • 1 credit = 1 min</span>
           </div>
 
-          <h1 className="font-display text-4xl font-extrabold leading-[1.06] text-[#181715] sm:text-6xl">
+          <h1 className="font-display text-[32px] font-extrabold leading-[1.08] text-[#181715] sm:text-6xl">
             Turn long videos into ready-to-post{" "}
             <span className="text-[#E54826]">Shorts &amp; Reels.</span>
           </h1>
@@ -152,8 +152,8 @@ export default function LandingPage() {
               </span>
             </div>
 
-            <div className="grid grid-cols-12 gap-3.5 items-stretch">
-              <div className="col-span-5 rounded-2xl bg-[#171614] p-2.5 flex flex-col justify-between aspect-[9/16] relative overflow-hidden border border-[#181715]/15">
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3.5 items-stretch">
+              <div className="sm:col-span-5 mx-auto w-full max-w-[200px] sm:max-w-none rounded-2xl bg-[#171614] p-2.5 flex flex-col justify-between aspect-[9/16] relative overflow-hidden border border-[#181715]/15">
                 <div className="flex items-center justify-between text-[9px] font-mono text-[#FCFBF8]/70">
                   <span>SPLIT 9:16</span>
                   <span>0:48</span>
@@ -174,7 +174,7 @@ export default function LandingPage() {
                 </div>
               </div>
 
-              <div className="col-span-7 flex flex-col justify-between gap-2">
+              <div className="sm:col-span-7 flex flex-col justify-between gap-2">
                 <div className="clay-well p-3 space-y-2">
                   <p className="font-mono text-[10px] uppercase tracking-wider text-[#5E5A53]">
                     Included in .zip

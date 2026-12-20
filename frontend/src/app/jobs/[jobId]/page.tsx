@@ -34,6 +34,7 @@ import {
   fetchProtectedAssetUrl,
   formatCopyForInstagram,
   formatCopyForYouTube,
+  generateAiClipThumbnail,
   getJob,
   getTemplates,
   listBrandKits,
@@ -152,6 +153,7 @@ export default function JobStudioPage() {
   const [heroBeatsDraft, setHeroBeatsDraft] = useState<DepthHeroBeat[]>([]);
   const [rerenderingDepth, setRerenderingDepth] = useState(false);
   const [unlockingNle, setUnlockingNle] = useState(false);
+  const [generatingAiThumb, setGeneratingAiThumb] = useState(false);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
   const [manifestDraft, setManifestDraft] = useState<ClipManifest | null>(null);
   const [savingTranscript, setSavingTranscript] = useState(false);
@@ -628,6 +630,27 @@ export default function JobStudioPage() {
     }
   }
 
+  async function handleGenerateAiThumbnail() {
+    if (!job || !selectedClip) return;
+    setGeneratingAiThumb(true);
+    setToast(null);
+    try {
+      const jidLocal = job.id || job.job_id || jobId;
+      const res = await generateAiClipThumbnail(jidLocal, selectedClip.clip_id, {
+        headline_override: hookDraft.trim() || undefined,
+      });
+      setStageView("thumb_text");
+      await loadJob();
+      setToast(
+        `AI Thumbnail #${res.ai_generation_count} ready (${res.model_used} · ${res.remaining_for_clip} left for this clip).`
+      );
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : "AI thumbnail generation failed");
+    } finally {
+      setGeneratingAiThumb(false);
+    }
+  }
+
   async function handleSaveHookAndRerender() {
     if (!job || !selectedClip) return;
     setRerenderingHook(true);
@@ -960,19 +983,19 @@ export default function JobStudioPage() {
   );
 
   return (
-    <div className="mx-auto max-w-7xl space-y-6 px-4 pt-6 pb-16 sm:px-6">
+    <div className="mx-auto max-w-7xl space-y-5 sm:space-y-6 px-3 sm:px-6 pt-5 sm:pt-6 pb-24 md:pb-16">
       {/* Top Breadcrumb & Job Status Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 w-full sm:w-auto">
           <Link
             href="/dashboard"
-            className="clay-pill px-3.5 py-1.5 text-xs font-semibold text-[#181715]"
+            className="clay-pill shrink-0 min-h-[36px] px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-[#181715]"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Studio
           </Link>
-          <div className="min-w-0">
-            <h1 className="font-display text-lg font-bold text-[#181715] truncate max-w-xl">
+          <div className="min-w-0 flex-1">
+            <h1 className="font-display text-base sm:text-lg font-bold text-[#181715] truncate max-w-full sm:max-w-xl">
               {titleText}
             </h1>
             <p className="font-mono text-[11px] text-[#5E5A53]">
@@ -1080,10 +1103,10 @@ export default function JobStudioPage() {
         <>
           <div className="grid gap-6 lg:grid-cols-12 items-start">
             {/* LEFT: Warm Cinema-Charcoal Stage */}
-            <div className="lg:col-span-5 rounded-[26px] bg-[#171614] p-5 sm:p-6 shadow-clay border border-[#181715]/20 flex flex-col items-center space-y-4">
+            <div className="lg:col-span-5 rounded-[22px] sm:rounded-[26px] bg-[#171614] p-3.5 sm:p-6 shadow-clay border border-[#181715]/20 flex flex-col items-center space-y-3.5 sm:space-y-4">
               {/* Top Stage Bar: Media Switcher */}
-              <div className="w-full flex items-center justify-between gap-2">
-                <div className="glass-stage-hud inline-flex rounded-full p-1 text-[11px] font-medium">
+              <div className="w-full flex flex-wrap items-center justify-between gap-2">
+                <div className="glass-stage-hud inline-flex flex-wrap rounded-full p-1 text-[11px] font-medium">
                   {(
                     [
                       { id: "video", label: "Video" },
@@ -1189,6 +1212,26 @@ export default function JobStudioPage() {
                   </div>
                 )}
               </div>
+
+              {!isExpired && (stageView === "thumb_text" || stageView === "thumb_clean") && (
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    disabled={generatingAiThumb || (selectedClip.thumbnail?.ai_generation_count || 0) >= 3}
+                    onClick={() => void handleGenerateAiThumbnail()}
+                    className="rounded-full bg-[#FCFBF8] px-3.5 py-1.5 font-mono text-[11px] font-semibold text-[#181715] shadow hover:bg-[#EAE5DC] disabled:opacity-50 inline-flex items-center gap-1.5"
+                  >
+                    {generatingAiThumb ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-[#E54826]" />
+                    ) : (
+                      <ImageIcon className="h-3 w-3 text-[#E54826]" />
+                    )}
+                    {generatingAiThumb
+                      ? "Generating AI Cover…"
+                      : `Generate AI Cover (${Math.max(0, 3 - (selectedClip.thumbnail?.ai_generation_count || 0))}/3 left)`}
+                  </button>
+                </div>
+              )}
 
               {/* Decoupled Live Interactive Drag Controls + Bake HD Video */}
               {!isExpired && interactiveEditMode && textLayoutDraft && (
@@ -1977,12 +2020,12 @@ export default function JobStudioPage() {
               )}
 
               {/* Primary Export Actions (All Authenticated Fetch / Signed URLs) */}
-              <div className="flex flex-wrap items-center gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
                 <button
                   type="button"
                   disabled={isExpired || downloadingKey !== null}
                   onClick={() => void handleDownloadZip(false)}
-                  className="clay-button clay-button-rec px-5 py-3 text-sm"
+                  className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-5 py-3 text-sm"
                 >
                   {downloadingKey === "zip" ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -2241,7 +2284,7 @@ export default function JobStudioPage() {
                       key={c.clip_id}
                       type="button"
                       onClick={() => setSelectedIndex(idx)}
-                      className={`clay-card flex shrink-0 items-center gap-3 p-2.5 text-left transition-all w-64 ${
+                      className={`clay-card flex shrink-0 items-center gap-3 p-2.5 text-left transition-all w-56 sm:w-64 ${
                         active ? "ring-2 ring-[#E54826]" : "opacity-85 hover:opacity-100"
                       }`}
                     >

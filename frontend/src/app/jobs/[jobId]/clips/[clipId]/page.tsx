@@ -468,9 +468,9 @@ export default function ClipEditorPage() {
             )}
           </div>
 
-          <div className="flex justify-center rounded-2xl border border-[#181715]/15 bg-[#171614] p-4">
+          <div className="flex justify-center rounded-2xl border border-[#181715]/15 bg-[#171614] p-3 sm:p-4">
             {previewMode === "thumbnail" ? (
-              <div className="relative aspect-[9/16] h-[540px] overflow-hidden rounded-xl border border-[#181715]/10 bg-black">
+              <div className="relative aspect-[9/16] w-full max-w-[310px] sm:w-auto sm:h-[540px] sm:max-w-none overflow-hidden rounded-xl border border-[#181715]/10 bg-black">
                 {(clip.preview_thumb_text_url || clip.thumb_text_url || clip.thumbnail_url) ? (
                   <img
                     src={mediaUrl(
@@ -500,7 +500,7 @@ export default function ClipEditorPage() {
                 )}
               </div>
             ) : previewMode === "rendered" ? (
-              <div className="relative aspect-[9/16] h-[540px] overflow-hidden rounded-xl border border-[#181715]/10 bg-black">
+              <div className="relative aspect-[9/16] w-full max-w-[310px] sm:w-auto sm:h-[540px] sm:max-w-none overflow-hidden rounded-xl border border-[#181715]/10 bg-black">
                 <video
                   key={clip.preview_video_url || clip.video_url}
                   src={mediaUrl(clip.preview_video_url || clip.video_url)}

@@ -442,7 +442,7 @@ export function TemplatePickerGrid({
           <span className="text-xs font-semibold text-[#181715]">
             Template Strategy
           </span>
-          <div className="clay-well inline-flex p-1">
+          <div className="clay-well flex flex-wrap sm:inline-flex gap-1 p-1 w-full sm:w-auto">
             {(
               [
                 { id: "auto" as TemplateMode, label: "Auto Director" },
@@ -454,7 +454,7 @@ export function TemplatePickerGrid({
                 key={opt.id}
                 type="button"
                 onClick={() => onChangeTemplateMode(opt.id)}
-                className={`rounded-xl px-3 py-1.5 font-mono text-[11px] font-semibold transition-all ${
+                className={`flex-1 sm:flex-none rounded-xl px-3 py-1.5 font-mono text-[11px] font-semibold transition-all whitespace-nowrap ${
                   templateMode === opt.id
                     ? "bg-[#181715] text-[#FCFBF8] shadow-clay-sm"
                     : "text-[#5E5A53] hover:text-[#181715]"

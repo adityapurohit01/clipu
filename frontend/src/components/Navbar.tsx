@@ -114,12 +114,12 @@ export function Navbar() {
 
   return (
     <>
-      <header className="sticky top-3 z-40 px-3 sm:px-6">
-        <div className="glass-bar mx-auto flex max-w-6xl items-center justify-between gap-3 rounded-full px-3 py-2 sm:px-4">
-          <div className="flex items-center gap-4 sm:gap-6">
-            <Link href="/" className="flex items-center gap-2.5 pl-1">
-              <ClipuMark className="h-8 w-8 shadow-clay-sm rounded-[10px]" />
-              <span className="font-display text-lg font-bold tracking-tight text-[#181715]">
+      <header className="sticky top-2 sm:top-3 z-40 px-2 sm:px-6">
+        <div className="glass-bar mx-auto flex max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full px-2.5 py-2 sm:px-4">
+          <div className="flex items-center gap-2 sm:gap-6 min-w-0">
+            <Link href="/" className="flex items-center gap-2 pl-0.5 sm:pl-1 shrink-0">
+              <ClipuMark className="h-7 w-7 sm:h-8 sm:w-8 shadow-clay-sm rounded-[10px]" />
+              <span className="font-display text-base sm:text-lg font-bold tracking-tight text-[#181715]">
                 {APP_NAME}
               </span>
             </Link>
@@ -159,7 +159,7 @@ export function Navbar() {
               <>
                 <Link
                   href="/billing"
-                  className="clay-pill px-3 py-1.5 text-xs font-semibold text-[#181715] hover:bg-[#F8F5EE]"
+                  className="clay-pill min-h-[36px] px-2.5 py-1.5 sm:px-3 text-xs font-semibold text-[#181715] hover:bg-[#F8F5EE] shrink-0"
                   title="Available credits (1 credit = 1 minute)"
                 >
                   <Zap className="h-3.5 w-3.5 text-[#168457] fill-[#168457]" />
@@ -169,10 +169,10 @@ export function Navbar() {
 
                 <Link
                   href="/billing"
-                  className="clay-button clay-button-rec rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  className="clay-button clay-button-rec min-h-[36px] rounded-full px-2.5 py-1.5 sm:px-3.5 text-xs font-semibold shrink-0"
                 >
                   <Plus className="h-3.5 w-3.5" />
-                  <span>Top Up</span>
+                  <span className="hidden xs:inline sm:inline">Top Up</span>
                 </Link>
 
                 {isDevBypass && (
@@ -253,18 +253,19 @@ export function Navbar() {
                 </div>
               </>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
                 <Link
                   href="/login"
-                  className="clay-pill px-4 py-1.5 text-xs font-semibold text-[#181715]"
+                  className="clay-pill min-h-[36px] px-3 sm:px-4 py-1.5 text-xs font-semibold text-[#181715]"
                 >
                   Log in
                 </Link>
                 <Link
                   href="/signup"
-                  className="clay-button clay-button-rec rounded-full px-4 py-1.5 text-xs font-semibold"
+                  className="clay-button clay-button-rec min-h-[36px] rounded-full px-3 sm:px-4 py-1.5 text-xs font-semibold whitespace-nowrap"
                 >
-                  Start Free (30 Cr)
+                  <span className="sm:hidden">Start Free</span>
+                  <span className="hidden sm:inline">Start Free (30 Cr)</span>
                 </Link>
               </div>
             )}
@@ -272,10 +273,41 @@ export function Navbar() {
         </div>
       </header>
 
+      {/* Mobile Bottom Navigation Dock (preserves desktop header cleanly on >=768px) */}
+      {authenticated && (
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed inset-x-3 bottom-3 z-40 glass-bar rounded-full px-2 py-1.5 flex items-center justify-around gap-1"
+        >
+          <Link
+            href="/dashboard"
+            className={`flex flex-1 items-center justify-center gap-1.5 rounded-full min-h-[40px] px-3 py-2 text-xs font-semibold transition-colors ${
+              pathname?.startsWith("/dashboard") || pathname?.startsWith("/jobs")
+                ? "bg-[#181715] text-[#FCFBF8]"
+                : "text-[#5E5A53]"
+            }`}
+          >
+            <LayoutDashboard className="h-3.5 w-3.5" />
+            Studio
+          </Link>
+          <Link
+            href="/billing"
+            className={`flex flex-1 items-center justify-center gap-1.5 rounded-full min-h-[40px] px-3 py-2 text-xs font-semibold transition-colors ${
+              pathname?.startsWith("/billing")
+                ? "bg-[#181715] text-[#FCFBF8]"
+                : "text-[#5E5A53]"
+            }`}
+          >
+            <CreditCard className="h-3.5 w-3.5" />
+            Credits &amp; Billing
+          </Link>
+        </nav>
+      )}
+
       {/* Dev-only System Health & Cleanup Modal */}
       {isDevBypass && diagOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#181715]/40 p-4 backdrop-blur-sm">
-          <div className="clay-card w-full max-w-lg p-6">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#181715]/40 p-3 sm:p-4 backdrop-blur-sm">
+          <div className="clay-card w-full max-w-lg max-h-[90vh] overflow-y-auto p-4 sm:p-6">
             <div className="flex items-center justify-between border-b border-[#181715]/10 pb-3">
               <div className="flex items-center gap-2">
                 <HardDrive className="h-4 w-4 text-[#E54826]" />

@@ -342,6 +342,14 @@ class ThumbnailCandidate(BaseModel):
     score: float = 0.0
 
 
+class AiThumbnailVariant(BaseModel):
+    index: int = Field(ge=1)
+    path: str
+    prompt: str = ""
+    model_used: str = ""
+    cost_usd: float = 0.0
+
+
 class ThumbnailConfig(BaseModel):
     active_candidate_index: int = Field(default=1, ge=1)
     show_text_overlay: bool = True
@@ -349,6 +357,8 @@ class ThumbnailConfig(BaseModel):
     clean_path: str = ""
     rendered_path: str = ""
     candidates: list[ThumbnailCandidate] = Field(default_factory=list)
+    ai_generation_count: int = Field(default=0, ge=0)
+    ai_variants: list[AiThumbnailVariant] = Field(default_factory=list)
 
 
 class ClipManifest(BaseModel):

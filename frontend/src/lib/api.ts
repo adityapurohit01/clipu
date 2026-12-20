@@ -1,4 +1,5 @@
 import {
+  AiThumbnailResponse,
   AutopilotConfig,
   AutopilotScanResult,
   BillingBalanceResponse,
@@ -695,6 +696,23 @@ export async function updateClipThumbnail(
       body: JSON.stringify(payload),
     }
   );
+}
+
+export async function generateAiClipThumbnail(
+  jobId: string,
+  clipId: string,
+  payload?: {
+    style_hint?: string;
+    headline_override?: string;
+    custom_prompt?: string;
+  }
+): Promise<AiThumbnailResponse> {
+  const ref = encodeURIComponent(`${jobId}:${clipId}`);
+  return apiFetch<AiThumbnailResponse>(`/api/clips/${ref}/thumbnail/ai`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+  });
 }
 
 export async function upgradeClipNleKit(

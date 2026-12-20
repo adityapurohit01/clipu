@@ -146,6 +146,14 @@ export interface ThumbnailCandidate {
   path: string;
 }
 
+export interface AiThumbnailVariant {
+  index: number;
+  path: string;
+  prompt?: string;
+  model_used?: string;
+  cost_usd?: number;
+}
+
 export interface ThumbnailSpec {
   active_candidate_index: number;
   show_text_overlay: boolean;
@@ -153,6 +161,21 @@ export interface ThumbnailSpec {
   clean_path?: string;
   rendered_path?: string;
   candidates: ThumbnailCandidate[];
+  ai_generation_count?: number;
+  ai_variants?: AiThumbnailVariant[];
+}
+
+export interface AiThumbnailResponse {
+  job_id: string;
+  clip_id: string;
+  image_url: string;
+  thumbnail_url: string;
+  thumbnail_clean_url: string;
+  model_used: string;
+  cost_usd: number;
+  ai_generation_count: number;
+  remaining_for_clip: number;
+  thumbnail: ThumbnailSpec;
 }
 
 export type DepthMode = "selective_burst" | "full_clip";

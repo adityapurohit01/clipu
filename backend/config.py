@@ -66,6 +66,15 @@ class Settings(BaseSettings):
         default="qwen/qwen3.5-flash-02-23",
         alias="OPENROUTER_LAYOUT_VLM_FALLBACK_MODEL",
     )
+    openrouter_thumb_primary_model: str = Field(
+        default="meta/muse-image-2",
+        alias="OPENROUTER_THUMB_PRIMARY_MODEL",
+    )
+    openrouter_thumb_fallback_model: str = Field(
+        default="bytedance-seed/seedream-5-0-flash",
+        alias="OPENROUTER_THUMB_FALLBACK_MODEL",
+    )
+    max_ai_thumbs_per_clip: int = Field(default=3, ge=1, le=20, alias="MAX_AI_THUMBS_PER_CLIP")
 
     # Compute mode
     compute_mode: Literal["local_amd", "modal_cuda"] = Field(
@@ -85,6 +94,7 @@ class Settings(BaseSettings):
     assets_fonts_dir: Path = Field(default=Path("./assets/fonts"), alias="ASSETS_FONTS_DIR")
     assets_emojis_dir: Path = Field(default=Path("./assets/emojis"), alias="ASSETS_EMOJIS_DIR")
     assets_audio_dir: Path = Field(default=Path("./assets/audio"), alias="ASSETS_AUDIO_DIR")
+    assets_branding_dir: Path = Field(default=Path("./assets/branding"), alias="ASSETS_BRANDING_DIR")
     models_dir: Path = Field(default=Path("./assets/models"), alias="MODELS_DIR")
     model_cache_dir: Path = Field(default=Path("./assets/models/cache"), alias="MODEL_CACHE_DIR")
     depth_mode: DepthMode = Field(default="selective_burst", alias="DEPTH_MODE")
@@ -218,6 +228,7 @@ class Settings(BaseSettings):
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.assets_fonts_dir.mkdir(parents=True, exist_ok=True)
         self.assets_audio_dir.mkdir(parents=True, exist_ok=True)
+        self.assets_branding_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
 
 

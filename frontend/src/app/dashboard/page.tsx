@@ -525,18 +525,18 @@ export default function DashboardPage() {
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-10 px-4 pt-8 pb-16 sm:px-6">
+    <div className="mx-auto max-w-6xl space-y-8 sm:space-y-10 px-3 sm:px-6 pt-5 sm:pt-8 pb-24 md:pb-16">
       {/* Studio Header */}
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="font-mono text-xs uppercase tracking-wider text-[#E54826] font-semibold">
             Creator Studio
           </p>
-          <h1 className="mt-1 font-display text-3xl font-bold text-[#181715]">
+          <h1 className="mt-1 font-display text-2xl sm:text-3xl font-bold text-[#181715]">
             Turn a long video into ready-to-post clips
           </h1>
         </div>
-        <div className="clay-well flex items-center gap-3 px-4 py-2 text-xs">
+        <div className="clay-well flex flex-wrap items-center gap-2 sm:gap-3 px-3.5 sm:px-4 py-2 text-xs">
           <span className="text-[#5E5A53]">Balance</span>
           <span className="flex items-center gap-1 font-mono font-bold tabular-nums text-[#181715]">
             <Zap className="h-3.5 w-3.5 text-[#168457] fill-[#168457]" />
@@ -553,10 +553,10 @@ export default function DashboardPage() {
       </div>
 
       {/* Tactile Clay New Job Composer */}
-      <form ref={composerRef} onSubmit={handleSubmit} className="clay-card p-6 sm:p-7 space-y-6">
+      <form ref={composerRef} onSubmit={handleSubmit} className="clay-card p-4 sm:p-7 space-y-5 sm:space-y-6">
         {/* Segmented Mode Switch + Trending Top 5 Trigger */}
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="clay-well inline-flex p-1">
+          <div className="clay-well flex w-full sm:w-auto sm:inline-flex p-1">
             <button
               type="button"
               onClick={() => {
@@ -566,14 +566,14 @@ export default function DashboardPage() {
                 setSubmitError(null);
                 setSelectedTrendingTitle(null);
               }}
-              className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
+              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
                 mode === "upload"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53] hover:text-[#181715]"
               }`}
             >
               <UploadCloud className="h-3.5 w-3.5 text-[#E54826]" />
-              Upload Video (Fastest)
+              <span className="truncate">Upload Video</span>
             </button>
             <button
               type="button"
@@ -583,14 +583,14 @@ export default function DashboardPage() {
                 setEstimateError(null);
                 setSubmitError(null);
               }}
-              className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold transition-all ${
+              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
                 mode === "url"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53] hover:text-[#181715]"
               }`}
             >
               <Link2 className="h-3.5 w-3.5 text-[#E54826]" />
-              YouTube URL
+              <span>YouTube URL</span>
             </button>
           </div>
 
@@ -1233,7 +1233,7 @@ export default function DashboardPage() {
             <button
               type="submit"
               disabled={submitting || exceedsLimit}
-              className="clay-button clay-button-rec px-6 py-3 text-sm"
+              className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-6 py-3 text-sm"
             >
               {submitting ? (
                 <>
@@ -1441,7 +1441,7 @@ export default function DashboardPage() {
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="min-w-0 flex-1 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-display text-base font-bold text-[#181715] truncate max-w-md">
+                        <span className="font-display text-sm sm:text-base font-bold text-[#181715] truncate max-w-full sm:max-w-md">
                           {titleText}
                         </span>
 
@@ -1520,7 +1520,7 @@ export default function DashboardPage() {
                                 }`}
                               />
                               <p
-                                className={`font-mono text-[10px] truncate ${
+                                className={`font-mono text-[9px] sm:text-[10px] truncate ${
                                   curr
                                     ? "font-bold text-[#181715]"
                                     : "text-[#5E5A53]"

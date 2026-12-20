@@ -694,10 +694,10 @@ def generate_ass_subtitles(
             )
         )
 
-    # Free-tier top-right watermark inside safe zone
+    # Free-tier top-right tagline cleanly paired under the official Clipu PNG pill badge (y=135..189)
     if is_wm:
         wm_end = max([s.end for s in manifest.shots], default=5.0)
-        _add_event(2, 0.0, wm_end, "Watermark", r"{\an9\pos(1035,190)}Made with Clipu")
+        _add_event(2, 0.0, wm_end, "Watermark", r"{\an9\pos(1042,194)\fs20}Made with Clipu")
 
     # Depth Hero Layer (y=320..780 band; or promoted foreground beats when occlusion guard / fallback runs)
     tl_cfg = getattr(manifest, "text_layout", None)
