@@ -461,6 +461,10 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                             else raw_overrides
                         ),
                         render_version=1,
+                        render_state="preview_ready",
+                        layout_revision=1,
+                        baked_revision=0,
+                        nle_built_revision=(1 if keys.get("nle_clean_object_key") else 0),
                     )
                 )
             job.status = "completed"
@@ -591,6 +595,8 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
                 else None
             )
             clip.render_version += 1
+            clip.baked_revision = int(getattr(clip, "layout_revision", 1) or 1)
+            clip.render_state = "baked_current"
             await session.commit()
             return clip.render_version
     return 1
@@ -661,6 +667,8 @@ async def run_deferred_bake(
             clip.depth_applied = bool(manifest.depth_applied)
             clip.depth_fallback_reason = manifest.depth_fallback_reason or ""
             clip.render_version += 1
+            clip.baked_revision = int(getattr(clip, "layout_revision", 1) or 1)
+            clip.render_state = "baked_current"
             await session.commit()
             return clip.render_version, used_fast, rematted
     return 1, used_fast, rematted

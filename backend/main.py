@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -45,6 +46,13 @@ async def lifespan(_app: FastAPI):
 
 
 def create_app() -> FastAPI:
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        )
+    else:
+        logging.getLogger().setLevel(logging.INFO)
     settings = get_settings()
     app = FastAPI(
         title=f"{settings.app_name} API",

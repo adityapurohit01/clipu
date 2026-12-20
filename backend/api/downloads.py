@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
@@ -24,18 +26,25 @@ from backend.billing.credits import (
     refund_clip_nle_credits,
 )
 from backend.config import get_settings
-from backend.database import ClipRecord, JobRecord, get_db_session
+from backend.database import ClipRecord, JobRecord, get_db_session, get_session_factory
 from backend.models.saas import UserRecord
-from backend.schemas import ClipSummary, DownloadUrlResponse, NleKitResponse
+from backend.schemas import ClipSummary, DownloadUrlResponse, NleKitResponse, NleKitStatusResponse
 from backend.storage.manager import get_storage_backend, verify_local_media_signature
 from worker.highlights import format_episode_notes_txt
 from worker.manifest import ClipManifest, SceneLayoutMap, TemplateDirectorPlan, TextLayoutConfig
 from worker.nle_export import build_nle_guide_txt, generate_nle_kit_for_clip
 from worker.nle_timeline import write_nle_timeline_files
+from worker.watermark import compute_watermark_rect
+
+logger = logging.getLogger("clipu.downloads")
 
 downloads_router = APIRouter(prefix="/api", tags=["downloads"])
 
 AssetKind = Literal["video", "thumb_text", "thumb_clean", "source", "depth_proxy", "clean_video", "depth_matte"]
+
+# DB-URL-scoped background NLE build status & single-flight tracking.
+_NLE_TASKS: dict[tuple[str, str, str], dict[str, Any]] = {}
+_NLE_BG_REFS: set[asyncio.Task[Any]] = set()
 
 
 def _slugify(text: str, fallback: str = "clipu_short") -> str:
@@ -175,6 +184,22 @@ def clip_to_summary(
     if parsed_text_layout is None and loaded_manifest and loaded_manifest.text_layout is not None:
         parsed_text_layout = loaded_manifest.text_layout
 
+    if parsed_text_layout is not None and parsed_text_layout.watermark_rect is None:
+        parsed_text_layout.watermark_rect = compute_watermark_rect(parsed_text_layout.hook_bar)
+
+    wm_flag = bool(loaded_manifest.watermark) if loaded_manifest else False
+    wm_rect = (
+        parsed_text_layout.watermark_rect
+        if (parsed_text_layout is not None and parsed_text_layout.watermark_rect is not None)
+        else compute_watermark_rect(parsed_text_layout.hook_bar if parsed_text_layout else None)
+    )
+
+    ai_9x16_exists = (clip_dir / "thumbnail_ai_9x16.jpg").exists()
+    ai_16x9_exists = (clip_dir / "thumbnail_ai_16x9.jpg").exists()
+    ai_count = int(getattr(loaded_manifest.thumbnail, "ai_generation_count", 0) or 0) if loaded_manifest else 0
+    ai_limit = max(1, int(get_settings().max_ai_thumbs_per_clip))
+    conf_avail = bool(getattr(loaded_manifest.captions, "confidence_available", False)) if loaded_manifest else False
+
     return ClipSummary(
         clip_id=clip.clip_id,
         job_id=clip.job_id,
@@ -190,7 +215,9 @@ def clip_to_summary(
         hook_title=clip.hook_title,
         on_screen_hook=loaded_manifest.on_screen_hook if loaded_manifest else "",
         show_hook_banner=loaded_manifest.show_hook_banner if loaded_manifest else True,
-        watermark=loaded_manifest.watermark if loaded_manifest else False,
+        watermark=wm_flag,
+        is_watermarked=wm_flag,
+        watermark_rect=wm_rect,
         social_caption=clip.social_caption,
         one_line_caption=loaded_manifest.one_line_caption if loaded_manifest else clip.social_caption,
         yt_shorts_title=loaded_manifest.yt_shorts_title if loaded_manifest else clip.hook_title,
@@ -208,6 +235,9 @@ def clip_to_summary(
         ),
         preferred_template_ids=pref_ids,
         template_plan=parsed_plan,
+        render_state=getattr(clip, "render_state", "preview_ready") or "preview_ready",
+        layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
         render_version=clip.render_version,
         video_url=signed["preview_video_url"] or f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/video?v={clip.render_version}",
         source_url=f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/source",
@@ -256,6 +286,19 @@ def clip_to_summary(
         scene_layout_map=parsed_scene_map,
         text_layout=parsed_text_layout,
         assets_expired=assets_expired,
+        thumbnail_ai_9x16_url=(
+            f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/thumbnail?kind=ai_9x16&v={clip.render_version}"
+            if ai_9x16_exists and not assets_expired
+            else ""
+        ),
+        thumbnail_ai_16x9_url=(
+            f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/thumbnail?kind=ai_16x9&v={clip.render_version}"
+            if ai_16x9_exists and not assets_expired
+            else ""
+        ),
+        ai_thumb_count=ai_count,
+        ai_thumb_limit=ai_limit,
+        confidence_available=conf_avail,
         thumbnail=loaded_manifest.thumbnail if loaded_manifest else None,
         manifest=manifest_obj,
     )
@@ -568,6 +611,16 @@ def _build_export_zip_sync(
                 zf.write(local_tt, arcname=f"{slug}_thumbnail_text.jpg")
             if local_tc and local_tc.exists():
                 zf.write(local_tc, arcname=f"{slug}_thumbnail_clean.jpg")
+            clip_dir = Path(clip.rendered_path).parent
+            for ai_name, arc_suffix in (
+                ("thumbnail_ai_9x16.jpg", f"{slug}_thumbnail_ai_9x16.jpg"),
+                ("thumbnail_ai_16x9.jpg", f"{slug}_thumbnail_ai_16x9.jpg"),
+            ):
+                ai_path = clip_dir / ai_name
+                if ai_path.exists():
+                    zf.write(ai_path, arcname=arc_suffix)
+            for extra_ai in sorted(clip_dir.glob("thumb_ai_*.jpg")):
+                zf.write(extra_ai, arcname=f"{slug}_{extra_ai.name}")
             zf.write(copy_txt, arcname="post_copy.txt")
             if episode_txt and episode_txt.exists():
                 zf.write(episode_txt, arcname="episode_notes.txt")
@@ -586,14 +639,190 @@ def _unlink_zip_bg(path: Path) -> None:
         pass
 
 
+async def _run_nle_kit_background(
+    *,
+    task_key: tuple[str, str, str],
+    user_id: str,
+    job_id: str,
+    clip_id: str,
+    target_revision: int,
+    slug: str,
+    bundle_url: str,
+    expected_files: list[str],
+    manifest: ClipManifest,
+    source_clip_path: Path,
+    clip_dir: Path,
+    charged_credits: int,
+) -> None:
+    settings = get_settings()
+    storage = get_storage_backend(settings)
+
+    def _progress(pct: int, msg: str) -> None:
+        entry = _NLE_TASKS.get(task_key)
+        if entry is not None:
+            entry["progress_pct"] = int(pct)
+            entry["message"] = str(msg)
+
+    try:
+        artifacts = await run_in_threadpool(
+            generate_nle_kit_for_clip,
+            manifest=manifest,
+            source_clip_path=source_clip_path,
+            clip_dir=clip_dir,
+            slug=slug,
+            settings=settings,
+            progress_cb=_progress,
+        )
+        _progress(85, "Uploading NLE assets to storage...")
+        clean_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            user_id,
+            job_id,
+            clip_id,
+            artifacts.clean_mp4.name,
+            artifacts.clean_mp4,
+            "video/mp4",
+        )
+        matte_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            user_id,
+            job_id,
+            clip_id,
+            artifacts.luma_matte_mp4.name,
+            artifacts.luma_matte_mp4,
+            "video/mp4",
+        )
+        srt_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            user_id,
+            job_id,
+            clip_id,
+            artifacts.captions_srt.name,
+            artifacts.captions_srt,
+            "text/plain",
+        )
+        ass_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            user_id,
+            job_id,
+            clip_id,
+            artifacts.captions_ass.name,
+            artifacts.captions_ass,
+            "text/plain",
+        )
+        depth_ass_key = await run_in_threadpool(
+            storage.upload_clip_file,
+            user_id,
+            job_id,
+            clip_id,
+            artifacts.depth_hero_ass.name,
+            artifacts.depth_hero_ass,
+            "text/plain",
+        )
+        otio_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                user_id,
+                job_id,
+                clip_id,
+                artifacts.otio_path.name,
+                artifacts.otio_path,
+                "application/json",
+            )
+            if artifacts.otio_path
+            else ""
+        )
+        premiere_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                user_id,
+                job_id,
+                clip_id,
+                artifacts.premiere_xml_path.name,
+                artifacts.premiere_xml_path,
+                "application/xml",
+            )
+            if artifacts.premiere_xml_path
+            else ""
+        )
+        fcpxml_key = (
+            await run_in_threadpool(
+                storage.upload_clip_file,
+                user_id,
+                job_id,
+                clip_id,
+                artifacts.fcpxml_path.name,
+                artifacts.fcpxml_path,
+                "application/xml",
+            )
+            if artifacts.fcpxml_path
+            else ""
+        )
+
+        factory = get_session_factory()
+        async with factory() as bg_session:
+            clip_row = (
+                await bg_session.execute(
+                    select(ClipRecord).where(
+                        ClipRecord.job_id == job_id,
+                        ClipRecord.clip_id == clip_id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if clip_row is not None:
+                clip_row.nle_clean_object_key = clean_key
+                clip_row.nle_matte_object_key = matte_key
+                clip_row.nle_srt_object_key = srt_key
+                clip_row.nle_ass_object_key = ass_key
+                clip_row.nle_depth_ass_object_key = depth_ass_key
+                clip_row.otio_object_key = otio_key
+                clip_row.premiere_xml_object_key = premiere_key
+                clip_row.fcpxml_object_key = fcpxml_key
+                clip_row.nle_unlocked = True
+                clip_row.nle_built_revision = target_revision
+                await bg_session.commit()
+
+        _NLE_TASKS[task_key] = {
+            "status": "ready",
+            "nle_unlocked": True,
+            "nle_built_revision": target_revision,
+            "credits_charged": charged_credits,
+            "progress_pct": 100,
+            "message": "NLE Round-Trip Kit ready.",
+            "error": None,
+            "bundle_url": bundle_url,
+            "files": expected_files,
+        }
+    except Exception as exc:
+        logger.exception("Async NLE Kit generation failed for %s/%s: %s", job_id, clip_id, exc)
+        if charged_credits > 0:
+            try:
+                await refund_clip_nle_credits(
+                    user_id, job_id, clip_id, cost=charged_credits, note=str(exc)
+                )
+            except Exception as ref_exc:
+                logger.exception("Failed refunding NLE credits for %s/%s: %s", job_id, clip_id, ref_exc)
+        _NLE_TASKS[task_key] = {
+            "status": "failed",
+            "nle_unlocked": False,
+            "nle_built_revision": 0,
+            "credits_charged": 0,
+            "progress_pct": 0,
+            "message": "NLE generation failed; credits refunded." if charged_credits > 0 else "NLE generation failed.",
+            "error": str(exc),
+            "bundle_url": bundle_url,
+            "files": expected_files,
+        }
+
+
 @downloads_router.post("/clips/{clip_id}/nle-kit", response_model=NleKitResponse)
 async def upgrade_clip_nle_kit(
     clip_id: str,
     job_id: str | None = Query(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session=Depends(get_db_session),
-) -> NleKitResponse:
-    """Generate & unlock the Pro Editor NLE Round-Trip Kit (+5 credits for Paid/Pro users)."""
+) -> NleKitResponse | JSONResponse:
+    """Queue or return cached Pro Editor NLE Round-Trip Kit (+5 credits once per clip for Paid/Pro users)."""
     clip, job = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id=job_id)
     if job.assets_expired:
         raise HTTPException(status_code=410, detail="These clip assets have expired.")
@@ -621,147 +850,157 @@ async def upgrade_clip_nle_kit(
         f"{slug}.fcpxml",
         "NLE_GUIDE.txt",
     ]
-    if bool(getattr(clip, "nle_unlocked", False)) and getattr(clip, "nle_clean_object_key", ""):
+    cur_rev = int(getattr(clip, "layout_revision", 1) or 1)
+    built_rev = int(getattr(clip, "nle_built_revision", 0) or 0)
+    already_unlocked = bool(getattr(clip, "nle_unlocked", False))
+    if already_unlocked and getattr(clip, "nle_clean_object_key", "") and built_rev >= cur_rev:
         return NleKitResponse(
             job_id=job.id,
             clip_id=clip.clip_id,
+            status="ready",
             nle_unlocked=True,
             credits_charged=0,
             bundle_url=bundle_url,
             files=expected_files,
         )
 
-    await debit_clip_nle_credits(current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS)
+    settings = get_settings()
+    task_key = (settings.database_url, job.id, clip.clip_id)
+    existing = _NLE_TASKS.get(task_key)
+    if existing is not None and existing.get("status") == "processing":
+        resp = NleKitResponse(
+            job_id=job.id,
+            clip_id=clip.clip_id,
+            status="processing",
+            nle_unlocked=already_unlocked,
+            credits_charged=0,
+            bundle_url=bundle_url,
+            files=expected_files,
+        )
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=resp.model_dump())
+
+    charged_credits = 0 if already_unlocked else NLE_UPGRADE_CREDITS
+    if charged_credits > 0:
+        await debit_clip_nle_credits(current_user.id, job.id, clip.clip_id, cost=charged_credits)
+
     manifest = ClipManifest.load(clip.manifest_path) if Path(clip.manifest_path).exists() else None
     if manifest is None:
-        await refund_clip_nle_credits(
-            current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS, note="Manifest missing"
-        )
+        if charged_credits > 0:
+            await refund_clip_nle_credits(
+                current_user.id, job.id, clip.clip_id, cost=charged_credits, note="Manifest missing"
+            )
         raise HTTPException(status_code=404, detail="Clip manifest missing; NLE credits refunded.")
 
-    settings = get_settings()
-    storage = get_storage_backend(settings)
     clip_dir = Path(clip.rendered_path).parent
     source_clip_path = Path(clip.source_clip_path)
 
-    try:
-        artifacts = await run_in_threadpool(
-            generate_nle_kit_for_clip,
+    _NLE_TASKS[task_key] = {
+        "status": "processing",
+        "nle_unlocked": already_unlocked,
+        "nle_built_revision": built_rev,
+        "credits_charged": charged_credits,
+        "progress_pct": 5,
+        "message": "Starting NLE Round-Trip Kit render...",
+        "error": None,
+        "bundle_url": bundle_url,
+        "files": expected_files,
+    }
+    bg_task = asyncio.create_task(
+        _run_nle_kit_background(
+            task_key=task_key,
+            user_id=current_user.id,
+            job_id=job.id,
+            clip_id=clip.clip_id,
+            target_revision=cur_rev,
+            slug=slug,
+            bundle_url=bundle_url,
+            expected_files=expected_files,
             manifest=manifest,
             source_clip_path=source_clip_path,
             clip_dir=clip_dir,
-            slug=slug,
-            settings=settings,
+            charged_credits=charged_credits,
         )
-        clean_key = await run_in_threadpool(
-            storage.upload_clip_file,
-            current_user.id,
-            job.id,
-            clip.clip_id,
-            artifacts.clean_mp4.name,
-            artifacts.clean_mp4,
-            "video/mp4",
-        )
-        matte_key = await run_in_threadpool(
-            storage.upload_clip_file,
-            current_user.id,
-            job.id,
-            clip.clip_id,
-            artifacts.luma_matte_mp4.name,
-            artifacts.luma_matte_mp4,
-            "video/mp4",
-        )
-        srt_key = await run_in_threadpool(
-            storage.upload_clip_file,
-            current_user.id,
-            job.id,
-            clip.clip_id,
-            artifacts.captions_srt.name,
-            artifacts.captions_srt,
-            "text/plain",
-        )
-        ass_key = await run_in_threadpool(
-            storage.upload_clip_file,
-            current_user.id,
-            job.id,
-            clip.clip_id,
-            artifacts.captions_ass.name,
-            artifacts.captions_ass,
-            "text/plain",
-        )
-        depth_ass_key = await run_in_threadpool(
-            storage.upload_clip_file,
-            current_user.id,
-            job.id,
-            clip.clip_id,
-            artifacts.depth_hero_ass.name,
-            artifacts.depth_hero_ass,
-            "text/plain",
-        )
-        otio_key = (
-            await run_in_threadpool(
-                storage.upload_clip_file,
-                current_user.id,
-                job.id,
-                clip.clip_id,
-                artifacts.otio_path.name,
-                artifacts.otio_path,
-                "application/json",
-            )
-            if artifacts.otio_path
-            else ""
-        )
-        premiere_key = (
-            await run_in_threadpool(
-                storage.upload_clip_file,
-                current_user.id,
-                job.id,
-                clip.clip_id,
-                artifacts.premiere_xml_path.name,
-                artifacts.premiere_xml_path,
-                "application/xml",
-            )
-            if artifacts.premiere_xml_path
-            else ""
-        )
-        fcpxml_key = (
-            await run_in_threadpool(
-                storage.upload_clip_file,
-                current_user.id,
-                job.id,
-                clip.clip_id,
-                artifacts.fcpxml_path.name,
-                artifacts.fcpxml_path,
-                "application/xml",
-            )
-            if artifacts.fcpxml_path
-            else ""
-        )
-    except Exception as exc:
-        await refund_clip_nle_credits(
-            current_user.id, job.id, clip.clip_id, cost=NLE_UPGRADE_CREDITS, note=str(exc)
-        )
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"NLE Round-Trip Kit generation failed (credits refunded): {exc}",
-        ) from exc
+    )
+    _NLE_BG_REFS.add(bg_task)
+    bg_task.add_done_callback(_NLE_BG_REFS.discard)
 
-    clip.nle_clean_object_key = clean_key
-    clip.nle_matte_object_key = matte_key
-    clip.nle_srt_object_key = srt_key
-    clip.nle_ass_object_key = ass_key
-    clip.nle_depth_ass_object_key = depth_ass_key
-    clip.otio_object_key = otio_key
-    clip.premiere_xml_object_key = premiere_key
-    clip.fcpxml_object_key = fcpxml_key
-    clip.nle_unlocked = True
-    await session.commit()
-
-    return NleKitResponse(
+    resp = NleKitResponse(
         job_id=job.id,
         clip_id=clip.clip_id,
-        nle_unlocked=True,
-        credits_charged=NLE_UPGRADE_CREDITS,
+        status="processing",
+        nle_unlocked=already_unlocked,
+        credits_charged=charged_credits,
+        bundle_url=bundle_url,
+        files=expected_files,
+    )
+    return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=resp.model_dump())
+
+
+@downloads_router.get("/clips/{clip_id}/nle-kit/status", response_model=NleKitStatusResponse)
+async def get_clip_nle_kit_status(
+    clip_id: str,
+    job_id: str | None = Query(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session=Depends(get_db_session),
+) -> NleKitStatusResponse:
+    """Poll background NLE Round-Trip Kit build state for a tenant clip."""
+    clip, job = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id=job_id)
+    slug = _slugify(clip.hook_title, fallback=f"{job.id}_{clip.clip_id}")
+    bundle_url = f"/api/clips/{clip.clip_id}/bundle?job_id={job.id}&include_nle=true"
+    expected_files = [
+        f"{slug}_clean.mp4",
+        f"{slug}_luma_matte.mp4",
+        f"{slug}_captions.srt",
+        f"{slug}_captions.ass",
+        f"{slug}_depth_hero.ass",
+        f"{slug}.otio",
+        f"{slug}_premiere.xml",
+        f"{slug}.fcpxml",
+        "NLE_GUIDE.txt",
+    ]
+    settings = get_settings()
+    task_key = (settings.database_url, job.id, clip.clip_id)
+    task = _NLE_TASKS.get(task_key)
+    if task is not None:
+        return NleKitStatusResponse(
+            job_id=job.id,
+            clip_id=clip.clip_id,
+            status=str(task.get("status", "idle")),
+            nle_unlocked=bool(task.get("nle_unlocked") or clip.nle_unlocked),
+            nle_built_revision=int(task.get("nle_built_revision") or getattr(clip, "nle_built_revision", 0) or 0),
+            credits_charged=int(task.get("credits_charged") or 0),
+            progress_pct=int(task.get("progress_pct") or 0),
+            message=str(task.get("message") or ""),
+            error=task.get("error"),
+            bundle_url=bundle_url,
+            files=expected_files,
+        )
+
+    if bool(getattr(clip, "nle_unlocked", False)) and getattr(clip, "nle_clean_object_key", ""):
+        return NleKitStatusResponse(
+            job_id=job.id,
+            clip_id=clip.clip_id,
+            status="ready",
+            nle_unlocked=True,
+            nle_built_revision=int(getattr(clip, "nle_built_revision", 0) or 0),
+            credits_charged=0,
+            progress_pct=100,
+            message="NLE Round-Trip Kit ready.",
+            error=None,
+            bundle_url=bundle_url,
+            files=expected_files,
+        )
+
+    return NleKitStatusResponse(
+        job_id=job.id,
+        clip_id=clip.clip_id,
+        status="idle",
+        nle_unlocked=False,
+        nle_built_revision=0,
+        credits_charged=0,
+        progress_pct=0,
+        message="NLE Round-Trip Kit not generated yet.",
+        error=None,
         bundle_url=bundle_url,
         files=expected_files,
     )

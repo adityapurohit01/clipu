@@ -47,6 +47,7 @@ class TranscriptResult:
     ambient_silence_floor: float = 0.01
     language: str = "en"
     cost_usd: float = 0.0
+    confidence_available: bool = False
     episode_pack: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -60,6 +61,7 @@ class TranscriptResult:
             "duration": self.duration,
             "language": self.language,
             "cost_usd": self.cost_usd,
+            "confidence_available": self.confidence_available,
         }
 
     @classmethod
@@ -74,6 +76,7 @@ class TranscriptResult:
             duration=float(data.get("duration", 0.0)),
             language=str(data.get("language", "en")),
             cost_usd=float(data.get("cost_usd", 0.0)),
+            confidence_available=bool(data.get("confidence_available", False)),
         )
 
 
@@ -516,9 +519,14 @@ def detect_language_3point(
     model_size: str = "large-v3-turbo",
     hw: Any = None,
     detector_fn: Any | None = None,
+    stt_mode: str = "auto_cheap",
 ) -> str | None:
     """Detect majority spoken language from three 15s slices at 10%, 50%, and 85% for >90s audio."""
     import tempfile
+    import wave
+
+    if (stt_mode or "auto_cheap").strip().lower() != "auto_cheap":
+        return None
 
     dur = float(duration if duration is not None else _probe_audio_duration(audio_path))
     if dur <= 90.0:
@@ -534,7 +542,8 @@ def detect_language_3point(
             if hw_profile.stt_device == "cuda":
                 local_model = faster_whisper.WhisperModel(model_size, device="cuda", compute_type="float16")
             else:
-                local_model = faster_whisper.WhisperModel(model_size, device="cpu", compute_type="int8")
+                # Use lightweight tiny model on CPU for <3s mel-only language classification
+                local_model = faster_whisper.WhisperModel("tiny", device="cpu", compute_type="int8")
         except Exception as exc:
             logger.info("3-point language detection skipped (faster-whisper unavailable: %s)", exc)
             return None
@@ -542,6 +551,17 @@ def detect_language_3point(
     slice_len = 15.0
     sample_fractions = (0.10, 0.50, 0.85)
     votes: list[tuple[str, float]] = []
+    hi_secondary_probs: list[float] = []
+
+    def _read_wav_f32(wav_file: Path) -> np.ndarray | None:
+        try:
+            with wave.open(str(wav_file), "rb") as wf:
+                raw_pcm = wf.readframes(wf.getnframes())
+            if not raw_pcm:
+                return None
+            return np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        except Exception:
+            return None
 
     with tempfile.TemporaryDirectory(prefix="clipu_lang3_") as tmp_dir:
         tmp_root = Path(tmp_dir)
@@ -579,9 +599,20 @@ def detect_language_3point(
                 if detector_fn is not None:
                     raw_lang, raw_prob = detector_fn(slice_wav)
                 elif hasattr(local_model, "detect_language"):
-                    res = local_model.detect_language(str(slice_wav))
+                    audio_f32 = _read_wav_f32(slice_wav)
+                    try:
+                        res = local_model.detect_language(audio_f32 if audio_f32 is not None else str(slice_wav))
+                    except TypeError:
+                        res = local_model.detect_language(str(slice_wav))
                     raw_lang = res[0] if isinstance(res, tuple) and len(res) >= 1 else "en"
                     raw_prob = float(res[1]) if isinstance(res, tuple) and len(res) >= 2 else 1.0
+                    if isinstance(res, tuple) and len(res) >= 3 and isinstance(res[2], (list, tuple)):
+                        for item in res[2]:
+                            if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[0]).lower() in ("hi", "hindi"):
+                                try:
+                                    hi_secondary_probs.append(float(item[1]))
+                                except (TypeError, ValueError):
+                                    pass
                 else:
                     _segs, info = local_model.transcribe(str(slice_wav), beam_size=1)
                     raw_lang = getattr(info, "language", "en")
@@ -607,6 +638,14 @@ def detect_language_3point(
         counts.keys(),
         key=lambda lc: (counts[lc], round(max_probs[lc], 6), round(sum_probs[lc], 6)),
     )
+    if winner == "en":
+        hi_hint = max(
+            max(hi_secondary_probs, default=0.0),
+            max_probs.get("hi", 0.0),
+        )
+        # Code-switched Hinglish indicator: English wins narrowly alongside meaningful Hindi signal
+        if hi_hint >= 0.15 and max_probs.get("en", 1.0) < 0.92:
+            winner = "hinglish"
     logger.info("3-point language votes=%s -> winner=%s", votes, winner)
     return winner
 
@@ -629,7 +668,8 @@ def transcribe_local_faster_whisper(
             model = faster_whisper.WhisperModel(model_size, device="cuda", compute_type="float16")
             effective_lang = language
             if effective_lang is None and total_dur > 90.0:
-                effective_lang = detect_language_3point(audio_path, duration=total_dur, model=model, hw=hw_profile)
+                detected_3pt = detect_language_3point(audio_path, duration=total_dur, model=model, hw=hw_profile)
+                effective_lang = "hi" if detected_3pt == "hinglish" else detected_3pt
             if hw_profile.stt_batch_size > 1:
                 batched = faster_whisper.BatchedInferencePipeline(model=model)
                 try:
@@ -674,7 +714,8 @@ def transcribe_local_faster_whisper(
     cpu_model = faster_whisper.WhisperModel(model_size, device="cpu", compute_type="int8")
     effective_cpu_lang = language
     if effective_cpu_lang is None and total_dur > 90.0:
-        effective_cpu_lang = detect_language_3point(audio_path, duration=total_dur, model=cpu_model, hw=hw_profile)
+        detected_3pt_cpu = detect_language_3point(audio_path, duration=total_dur, hw=hw_profile)
+        effective_cpu_lang = "hi" if detected_3pt_cpu == "hinglish" else detected_3pt_cpu
     segs, info = cpu_model.transcribe(
         str(audio_path),
         word_timestamps=True,
@@ -714,6 +755,7 @@ async def transcribe_and_analyze_audio(
             duration=total_duration,
             language=detected_lang,
             cost_usd=0.0,
+            confidence_available=True,
         )
         (job_dir / "transcript.json").write_text(json.dumps(result.to_dict(), indent=2), encoding="utf-8")
         return result
@@ -755,6 +797,11 @@ async def transcribe_and_analyze_audio(
                 total_cost += float(usage["cost"])
             except (TypeError, ValueError):
                 pass
+    has_real_probs = any(
+        w.get("probability") is not None
+        for _, payload in chunk_results
+        for w in (payload.get("words") or [])
+    )
     result = TranscriptResult(
         words=words,
         segments=segments,
@@ -765,6 +812,7 @@ async def transcribe_and_analyze_audio(
         duration=total_duration,
         language=detected_lang,
         cost_usd=round(total_cost, 6),
+        confidence_available=has_real_probs,
     )
     (job_dir / "transcript.json").write_text(
         json.dumps(result.to_dict(), indent=2),

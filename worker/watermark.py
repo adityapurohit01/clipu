@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import shutil
 from pathlib import Path
+from typing import Any
 
 import cv2
 import numpy as np
@@ -14,6 +16,73 @@ logger = logging.getLogger(__name__)
 _SCALE = 3
 _W = 172
 _H = 54
+
+
+def compute_watermark_rect(
+    hook_bar: Any = None,
+    width: int = 1080,
+    height: int = 1920,
+) -> dict[str, Any]:
+    """Compute safe watermark PNG coordinates, shifting to bottom-left if top hook_bar occupies y < 280."""
+    sx = max(0.25, float(width) / 1080.0)
+    sy = max(0.25, float(height) / 1920.0)
+
+    default_x = int(round(48 * sx))
+    default_y = int(round(130 * sy))
+
+    hb_enabled = False
+    hb_y = 330.0
+    hb_scale = 1.0
+    if hook_bar is not None:
+        if isinstance(hook_bar, dict):
+            hb_enabled = bool(hook_bar.get("enabled", False))
+            hb_y = float(hook_bar.get("y_px", 330) or 330)
+            hb_scale = float(hook_bar.get("scale", 1.0) or 1.0)
+        else:
+            hb_enabled = bool(getattr(hook_bar, "enabled", False))
+            hb_y = float(getattr(hook_bar, "y_px", 330) or 330)
+            hb_scale = float(getattr(hook_bar, "scale", 1.0) or 1.0)
+
+    # Top badge occupies y=[130 .. 184]; require >=24px breathing room above hook_bar top edge
+    hook_top_est = hb_y - (65.0 * max(0.5, min(2.0, hb_scale)))
+    if hb_enabled and (hb_y < 280.0 or hook_top_est < (130.0 + _H + 24.0)):
+        return {
+            "x": default_x,
+            "y": int(round(1460 * sy)),
+            "w": _W,
+            "h": _H,
+            "anchor": "bottom_left",
+        }
+    return {
+        "x": default_x,
+        "y": default_y,
+        "w": _W,
+        "h": _H,
+        "anchor": "top_left",
+    }
+
+
+def sync_clipu_watermark_assets(src_png: Path | None = None) -> list[Path]:
+    """Copy canonical clipu_watermark.png to assets/watermark/ and frontend/public/."""
+    root = Path(__file__).resolve().parent.parent
+    canonical = src_png or (root / "assets" / "branding" / "clipu_watermark.png")
+    if not canonical.exists():
+        return []
+    targets = [
+        root / "assets" / "branding" / "clipu_watermark.png",
+        root / "assets" / "watermark" / "clipu_watermark.png",
+        root / "frontend" / "public" / "clipu-watermark.png",
+    ]
+    synced: list[Path] = []
+    for dst in targets:
+        try:
+            if dst.resolve() != canonical.resolve():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(canonical, dst)
+            synced.append(dst)
+        except OSError as exc:
+            logger.warning("Could not sync watermark PNG to %s (%s)", dst, exc)
+    return synced
 
 
 def _fill_rounded_rect(
@@ -52,9 +121,11 @@ def _stroke_rounded_rect(
 
 
 def ensure_clipu_watermark_png(output_path: Path | None = None) -> Path:
-    """Idempotently generate the official semi-transparent Clipu badge PNG (`224x54` BGRA)."""
+    """Idempotently generate the official semi-transparent Clipu badge PNG (`172x54` BGRA)."""
     target = output_path or (Path(__file__).resolve().parent.parent / "assets" / "branding" / "clipu_watermark.png")
     if target.exists() and target.stat().st_size > 512:
+        if output_path is None:
+            sync_clipu_watermark_assets(target)
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -120,4 +191,6 @@ def ensure_clipu_watermark_png(output_path: Path | None = None) -> Path:
     if not ok:
         raise RuntimeError(f"Failed writing watermark PNG at {target}")
     logger.info("Generated official Clipu watermark PNG at %s", target)
+    if output_path is None:
+        sync_clipu_watermark_assets(target)
     return target

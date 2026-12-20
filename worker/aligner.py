@@ -215,12 +215,15 @@ def align_clip_words(
     clip_words: list[TranscriptWord],
     language: str = "en",
     use_wav2vec2: bool = True,
+    device: str = "auto",
 ) -> tuple[list[CaptionWord], str]:
-    """Language-aware alignment: EN -> wav2vec2, HI -> xlsr-hindi, Hinglish/other -> Whisper timestamps."""
+    """Language-aware alignment: skip heavy CPU wav2vec2 forced alignment when running on CPU."""
     if not clip_words:
         return [], "whisper_verbose_json"
 
     lang_norm = (language or "en").strip().lower()
+    if device == "cpu":
+        use_wav2vec2 = False
 
     # Code-switched Hinglish or other languages trust OpenRouter word timestamps directly
     if use_wav2vec2 and lang_norm in ("en", "hi"):

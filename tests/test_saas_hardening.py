@@ -193,9 +193,10 @@ def test_2_libass_watermark_no_drawtext_and_clean_thumbnail(tmp_path):
 
     fg_txt = (wm_dir / "filter_complex.txt").read_text(encoding="utf-8")
     assert "drawtext" not in fg_txt
-    assert "ass=" in fg_txt
-    ass_txt = (wm_dir / "clip.ass").read_text(encoding="utf-8")
-    assert "Made with Clipu" in ass_txt and r"\an9" in ass_txt
+    assert "[wm_badge]overlay=x=48:y=130" in fg_txt
+    if (wm_dir / "clip.ass").exists():
+        ass_txt = (wm_dir / "clip.ass").read_text(encoding="utf-8")
+        assert "Made with Clipu" not in ass_txt
 
     # Clean thumbnail extracted BEFORE ass= has ZERO watermark even when watermark=True
     wm_thumb_clean = cv2.imread(str(wm_dir / "thumbnail_clean.jpg"))

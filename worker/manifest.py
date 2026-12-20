@@ -153,6 +153,7 @@ class CaptionsConfig(BaseModel):
     template_overrides: dict[str, Any] = Field(default_factory=dict)
     script: CaptionScript = "original"
     enabled: bool = True
+    confidence_available: bool = False
     words: list[CaptionWord] = Field(default_factory=list)
 
 
@@ -284,6 +285,7 @@ class HookBarLayout(BaseModel):
     title: str = ""
     x_px: int = Field(default=540, ge=80, le=1000)
     y_px: int = Field(default=330, ge=180, le=1450)
+    effective_start_sec: float = Field(default=0.0, ge=0.0)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
     style: HookBarStyle = "shamani_dark"
@@ -333,6 +335,7 @@ class TextLayoutConfig(BaseModel):
     emoji_overlays: list[EmojiOverlaySpec] = Field(default_factory=list)
     broll_beats: list[BrollBeatSpec] = Field(default_factory=list)
     fx: PolishFxConfig = Field(default_factory=PolishFxConfig)
+    watermark_rect: dict[str, Any] | None = None
 
 
 class ThumbnailCandidate(BaseModel):
@@ -348,6 +351,10 @@ class AiThumbnailVariant(BaseModel):
     prompt: str = ""
     model_used: str = ""
     cost_usd: float = 0.0
+    aspect_ratio: str = "9:16"
+    style_preset: str = ""
+    headline_text: str = ""
+    cache_key: str = ""
 
 
 class ThumbnailConfig(BaseModel):

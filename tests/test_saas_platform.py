@@ -594,12 +594,12 @@ async def test_tier_guardrails_and_single_pass_ass_watermark_render(tmp_path, mo
     render_clip_from_manifest(m_paid, src_mp4, out_paid, settings=settings, generate_thumbnails=False)
 
     ass_text = (free_dir / "clip.ass").read_text(encoding="utf-8")
-    assert "Made with Clipu" in ass_text
-    assert "Style: Watermark" in ass_text
+    assert "Made with Clipu" not in ass_text
+    assert "Style: Watermark" not in ass_text
     paid_ass_text = (paid_dir / "clip.ass").read_text(encoding="utf-8")
     assert "Made with Clipu" not in paid_ass_text
 
-    # Compare pixel region around top-right watermark (x: 780..1070, y: 120..250) on frame 30
+    # Compare pixel region around single PNG top-left safe-zone watermark (x=48, y=130, 172x54) on frame 30
     def _read_mid_frame(video_path: Path) -> np.ndarray:
         cap = cv2.VideoCapture(str(video_path))
         cap.set(cv2.CAP_PROP_POS_FRAMES, 30)
@@ -610,8 +610,8 @@ async def test_tier_guardrails_and_single_pass_ass_watermark_render(tmp_path, mo
 
     fr_free = _read_mid_frame(out_free)
     fr_paid = _read_mid_frame(out_paid)
-    roi_diff = np.abs(fr_free[120:250, 760:1070].astype(np.int16) - fr_paid[120:250, 760:1070].astype(np.int16))
-    assert np.sum(np.max(roi_diff, axis=2) > 10) > 150  # Visible watermark badge present on Free only
+    roi_diff = np.abs(fr_free[120:200, 35:235].astype(np.int16) - fr_paid[120:200, 35:235].astype(np.int16))
+    assert np.sum(np.max(roi_diff, axis=2) > 10) > 150  # Visible PNG watermark badge present on Free only
 
     # Verify faststart (moov atom before mdat), yuv420p, 48kHz AAC, <= 180s
     raw_head = out_paid.read_bytes()[:65536]

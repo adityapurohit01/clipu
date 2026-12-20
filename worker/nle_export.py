@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
+import cv2
 import numpy as np
 import pysubs2
 
@@ -24,13 +27,17 @@ from worker.captions import (
 from worker.hardware import HardwareProfile, detect_hardware_profile
 from worker.ingest import probe_media
 from worker.manifest import ClipManifest
-from worker.matte_stabilizer import stabilize_matte_sequence
-from worker.matting import MattingBackend, get_matting_backend, run_selective_matting, select_matting_backend
+from worker.matte_stabilizer import (
+    _apply_choke_feather_fullrange,
+    _warp_alpha_by_flow,
+    fast_guided_filter,
+    is_hard_shot_cut,
+)
+from worker.matting import MattingBackend, get_matting_backend, select_matting_backend
 
 _ORIG_SELECT_MATTING_BACKEND = select_matting_backend
 from worker.nle_timeline import write_nle_timeline_files
 from worker.renderer import (
-    _read_video_frames_bgr,
     _resolve_effective_depth_beats,
     render_clip_from_manifest,
 )
@@ -120,17 +127,57 @@ def build_nle_guide_txt(slug: str, fps: float) -> str:
     )
 
 
-def _encode_nle_luma_matte_mp4(
-    mattes_uint8: Sequence[np.ndarray],
-    output_path: Path,
+def _count_video_frames_ffprobe(mp4_path: Path) -> int:
+    proc = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_read_frames",
+            "-of",
+            "json",
+            str(mp4_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+            streams = data.get("streams") or []
+            if streams and streams[0].get("nb_read_frames"):
+                return int(streams[0]["nb_read_frames"])
+        except Exception:
+            pass
+    return 0
+
+
+def _stream_nle_luma_matte_mp4(
+    *,
+    clean_mp4: Path,
+    luma_matte_mp4: Path,
+    backend: MattingBackend,
+    manifest: ClipManifest,
     fps: float,
     out_w: int,
     out_h: int,
     threads: int,
-) -> Path:
-    if not mattes_uint8:
-        raise ValueError("Cannot encode empty luma matte sequence")
+    choke_px: int,
+    feather_px: float,
+    batch_size: int = 16,
+    progress_cb: Callable[[int, str], None] | None = None,
+) -> int:
+    """Stream clean_mp4 in bounded batches (16-24 frames), stabilize matte, and pipe raw gray frames to FFmpeg."""
+    cap = cv2.VideoCapture(str(clean_mp4))
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open clean plate for streaming matte: {clean_mp4}")
 
+    total_est = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0))
     cmd = [
         "ffmpeg",
         "-y",
@@ -146,7 +193,7 @@ def _encode_nle_luma_matte_mp4(
         "-r",
         f"{fps:.3f}",
         "-i",
-        "-",
+        "pipe:0",
         "-threads",
         str(max(1, threads)),
         "-c:v",
@@ -168,14 +215,131 @@ def _encode_nle_luma_matte_mp4(
         "-an",
         "-movflags",
         "+faststart",
-        str(output_path),
+        str(luma_matte_mp4),
     ]
-    payload = b"".join(np.ascontiguousarray(m, dtype=np.uint8).tobytes() for m in mattes_uint8)
-    proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=300)
-    if proc.returncode != 0 or not output_path.exists():
-        err = proc.stderr.decode("utf-8", errors="replace").strip() if proc.stderr else "unknown error"
-        raise RuntimeError(f"NLE luma matte encode failed: {err}")
-    return output_path
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+    shot_cut_frames: set[int] = set()
+    if manifest.shots:
+        for s in manifest.shots[1:]:
+            shot_cut_frames.add(max(0, int(round(s.start * max(1.0, fps)))))
+
+    prev_small_bgr: np.ndarray | None = None
+    prev_small_gray: np.ndarray | None = None
+    prev_alpha_model: np.ndarray | None = None
+    frames_written = 0
+    safe_batch = max(8, min(32, int(batch_size)))
+
+    def _process_batch(batch_bgr: list[np.ndarray]) -> None:
+        nonlocal prev_small_bgr, prev_small_gray, prev_alpha_model, frames_written
+        if not batch_bgr:
+            return
+        alphas = (
+            [backend.predict_alpha(batch_bgr[0])]
+            if len(batch_bgr) == 1
+            else backend.predict_burst(batch_bgr)
+        )
+        if len(alphas) != len(batch_bgr):
+            raise RuntimeError(f"Matting batch mismatch: {len(alphas)} alphas vs {len(batch_bgr)} frames")
+
+        for frame, raw_alpha in zip(batch_bgr, alphas):
+            if frame.shape[1] != out_w or frame.shape[0] != out_h:
+                frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+            small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
+            small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+
+            hard_reset = frames_written in shot_cut_frames
+            if not hard_reset and prev_small_bgr is not None:
+                hard_reset = is_hard_shot_cut(prev_small_bgr, small_bgr)
+
+            if hard_reset:
+                prev_alpha_model = None
+                prev_small_gray = None
+
+            alpha_raw = np.clip(raw_alpha.astype(np.float32), 0.0, 1.0)
+            if prev_alpha_model is not None and prev_small_gray is not None:
+                if prev_alpha_model.shape[:2] != alpha_raw.shape[:2]:
+                    prev_alpha_model = cv2.resize(
+                        prev_alpha_model,
+                        (alpha_raw.shape[1], alpha_raw.shape[0]),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                warped_prev, blend_w = _warp_alpha_by_flow(prev_alpha_model, prev_small_gray, small_gray, dis_flow)
+                if blend_w.shape[:2] != alpha_raw.shape[:2]:
+                    blend_w = cv2.resize(
+                        blend_w,
+                        (alpha_raw.shape[1], alpha_raw.shape[0]),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                alpha_ema = np.clip(blend_w * alpha_raw + (1.0 - blend_w) * warped_prev, 0.0, 1.0)
+            else:
+                alpha_ema = alpha_raw
+
+            prev_alpha_model = alpha_ema
+            prev_small_bgr = small_bgr
+            prev_small_gray = small_gray
+
+            alpha_refined = fast_guided_filter(frame, alpha_ema, radius=4, eps=1e-4, subsample=2)
+            matte_u8 = _apply_choke_feather_fullrange(
+                alpha_refined,
+                choke_px=choke_px,
+                feather_px=feather_px,
+            )
+            if proc.stdin is None:
+                raise RuntimeError("FFmpeg matte pipe closed unexpectedly")
+            proc.stdin.write(np.ascontiguousarray(matte_u8, dtype=np.uint8).tobytes())
+            frames_written += 1
+
+        if progress_cb is not None:
+            pct = min(88, 12 + int(round((frames_written / max(1, total_est)) * 74)))
+            progress_cb(pct, "matting")
+
+    try:
+        batch: list[np.ndarray] = []
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+            batch.append(frame)
+            if len(batch) >= safe_batch:
+                _process_batch(batch)
+                batch = []
+        if batch:
+            _process_batch(batch)
+            batch = []
+
+        if frames_written == 0:
+            raise RuntimeError("Clean plate yielded 0 frames for luma matte generation")
+
+        if proc.stdin is not None:
+            proc.stdin.close()
+            proc.stdin = None
+        _, stderr_bytes = proc.communicate(timeout=300)
+        if proc.returncode != 0 or not luma_matte_mp4.exists():
+            err_msg = stderr_bytes.decode("utf-8", errors="replace").strip() if stderr_bytes else "unknown error"
+            raise RuntimeError(f"NLE luma matte encode failed: {err_msg}")
+    except Exception:
+        try:
+            if proc.stdin is not None:
+                proc.stdin.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=10)
+        luma_matte_mp4.unlink(missing_ok=True)
+        raise
+    finally:
+        cap.release()
+
+    return frames_written
 
 
 def generate_nle_kit_for_clip(
@@ -187,14 +351,14 @@ def generate_nle_kit_for_clip(
     settings: Settings | None = None,
     matting_backend: MattingBackend | None = None,
     hw: HardwareProfile | None = None,
+    progress_cb: Callable[[int, str], None] | None = None,
 ) -> NleKitArtifacts:
-    """Generate clean plate MP4, full-clip full-range luma matte MP4, clean .srt, .ass files, and NLE_GUIDE.txt."""
+    """Generate clean plate MP4, streaming full-range luma matte MP4, clean .srt, .ass, timelines, and guide."""
     cfg = settings or get_settings()
     hw_prof = hw or detect_hardware_profile(cfg)
     clip_dir.mkdir(parents=True, exist_ok=True)
-    if not source_clip_path.exists():
-        raise FileNotFoundError(f"Source clip missing for NLE kit export: {source_clip_path}")
 
+    clean_reframed_path = clip_dir / "clean_reframed.mp4"
     clean_mp4 = clip_dir / f"{slug}_clean.mp4"
     luma_matte_mp4 = clip_dir / f"{slug}_luma_matte.mp4"
     captions_srt = clip_dir / f"{slug}_captions.srt"
@@ -202,30 +366,47 @@ def generate_nle_kit_for_clip(
     depth_hero_ass = clip_dir / f"{slug}_depth_hero.ass"
     guide_txt = clip_dir / "NLE_GUIDE.txt"
 
-    # 1. Clean 1080x1920 reframed plate with zero text, zero depth words, zero watermark
-    clean_manifest = copy.deepcopy(manifest)
-    clean_manifest.captions.enabled = False
-    clean_manifest.show_hook_banner = False
-    clean_manifest.hook_title_enabled = False
-    clean_manifest.watermark = False
-    clean_manifest.depth_render_mode = "front_only"
-    render_clip_from_manifest(
-        manifest=clean_manifest,
-        source_clip_path=source_clip_path,
-        output_mp4_path=clean_mp4,
-        settings=cfg,
-        generate_thumbnails=False,
-        watermark=False,
-        ffmpeg_threads=hw_prof.ffmpeg_threads_per_worker,
-    )
+    if progress_cb is not None:
+        progress_cb(5, "preparing_clean_plate")
+
+    # 1. Reuse clean_reframed.mp4 if already present; else render clean 1080x1920 plate
+    reused_clean = False
+    if clean_reframed_path.exists() and clean_reframed_path.stat().st_size > 1024:
+        try:
+            cp = probe_media(clean_reframed_path)
+            if cp.duration > 0.2:
+                if clean_reframed_path.resolve() != clean_mp4.resolve():
+                    shutil.copy2(clean_reframed_path, clean_mp4)
+                reused_clean = True
+        except Exception:
+            reused_clean = False
+
+    if not reused_clean:
+        if not source_clip_path.exists():
+            raise FileNotFoundError(f"Source clip missing for NLE kit export: {source_clip_path}")
+        clean_manifest = copy.deepcopy(manifest)
+        clean_manifest.captions.enabled = False
+        clean_manifest.show_hook_banner = False
+        clean_manifest.hook_title_enabled = False
+        clean_manifest.watermark = False
+        clean_manifest.depth_render_mode = "front_only"
+        render_clip_from_manifest(
+            manifest=clean_manifest,
+            source_clip_path=source_clip_path,
+            output_mp4_path=clean_mp4,
+            settings=cfg,
+            generate_thumbnails=False,
+            watermark=False,
+            ffmpeg_threads=hw_prof.ffmpeg_threads_per_worker,
+        )
 
     clean_probe = probe_media(clean_mp4)
     total_dur = max(0.5, float(clean_probe.duration or max((s.end for s in manifest.shots), default=1.0)))
     out_w = manifest.output_video.width
     out_h = manifest.output_video.height
-    out_fps = manifest.output_video.fps
+    out_fps = manifest.output_video.fps or clean_probe.fps or 30.0
 
-    # 2. Full-clip full-range 8-bit luma matte matching _clean.mp4 frame-for-frame
+    # 2. Streaming full-clip full-range 8-bit luma matte matching _clean.mp4 frame-for-frame (< 600 MB RAM)
     if matting_backend is not None:
         backend = matting_backend
     elif select_matting_backend is not _ORIG_SELECT_MATTING_BACKEND:
@@ -245,47 +426,36 @@ def generate_nle_kit_for_clip(
             f"Portrait matting weights unavailable for {backend.backend_name}; cannot generate NLE luma matte."
         )
 
-    frames_bgr = _read_video_frames_bgr(clean_mp4)
-    if not frames_bgr:
-        raise RuntimeError("Clean plate yielded 0 frames for luma matte generation")
-
-    mat_res = run_selective_matting(
-        frames_bgr=frames_bgr,
-        fps=out_fps,
-        depth_hero_beats=manifest.depth_hero_beats,
-        backend=backend,
-        depth_mode="full_clip",
-        hw=hw_prof,
-    )
-    if not mat_res.succeeded:
-        raise RuntimeError(f"Full-clip matting failed: {mat_res.reason}")
-
     eff_choke = cfg.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
     eff_feather = cfg.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
-    stab = stabilize_matte_sequence(
-        frames_bgr=frames_bgr,
-        raw_alphas=mat_res.alphas,
-        fps=out_fps,
-        beats=manifest.depth_hero_beats,
-        shots=manifest.shots,
-        matte_choke_px=eff_choke,
-        matte_feather_px=eff_feather,
-    )
-    if len(stab.mattes_uint8) != len(frames_bgr):
-        raise RuntimeError(
-            f"Matte frame count mismatch: {len(stab.mattes_uint8)} vs clean plate {len(frames_bgr)}"
-        )
+    stream_batch = min(24, max(16, int(getattr(hw_prof, "vision_batch_size", 16) or 16)))
 
-    _encode_nle_luma_matte_mp4(
-        stab.mattes_uint8,
-        output_path=luma_matte_mp4,
+    frames_written = _stream_nle_luma_matte_mp4(
+        clean_mp4=clean_mp4,
+        luma_matte_mp4=luma_matte_mp4,
+        backend=backend,
+        manifest=manifest,
         fps=out_fps,
         out_w=out_w,
         out_h=out_h,
         threads=hw_prof.ffmpeg_threads_per_worker,
+        choke_px=eff_choke,
+        feather_px=eff_feather,
+        batch_size=stream_batch,
+        progress_cb=progress_cb,
     )
 
-    # 3. Clean .srt + .ass files + NLE setup guide
+    clean_frames = _count_video_frames_ffprobe(clean_mp4)
+    matte_frames = _count_video_frames_ffprobe(luma_matte_mp4)
+    if clean_frames > 0 and matte_frames > 0 and clean_frames != matte_frames:
+        raise RuntimeError(f"Matte frame count mismatch: {matte_frames} vs clean plate {clean_frames}")
+    if matte_frames > 0 and matte_frames != frames_written:
+        raise RuntimeError(f"Encoded matte frame mismatch: {matte_frames} vs written {frames_written}")
+
+    if progress_cb is not None:
+        progress_cb(92, "packaging_timelines")
+
+    # 3. Clean .srt + .ass files + NLE setup guide + native timelines
     build_clean_srt_from_manifest(manifest, captions_srt)
     generate_ass_subtitles(
         manifest,
@@ -307,6 +477,9 @@ def generate_nle_kit_for_clip(
         clean_mp4_name=clean_mp4.name,
         luma_matte_mp4_name=luma_matte_mp4.name,
     )
+
+    if progress_cb is not None:
+        progress_cb(100, "ready")
 
     return NleKitArtifacts(
         clean_mp4=clean_mp4,

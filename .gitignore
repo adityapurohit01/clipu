@@ -45,3 +45,7 @@ npm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+
+# Local QA artifacts & logs
+qa_logs/
+qa_artifacts/

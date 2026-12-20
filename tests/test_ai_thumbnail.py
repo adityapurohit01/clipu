@@ -120,6 +120,7 @@ def test_ai_thumbnail_primary_payload_and_fallback_to_seedream(tmp_path: Path, m
             generate_ai_thumbnail_for_clip(
                 manifest=manifest,
                 clip_dir=clip_dir,
+                regenerate=True,
                 settings=settings,
                 images_transport=httpx.MockTransport(primary_timeout),
             )
@@ -136,6 +137,7 @@ def test_ai_thumbnail_primary_payload_and_fallback_to_seedream(tmp_path: Path, m
                 generate_ai_thumbnail_for_clip(
                     manifest=manifest,
                     clip_dir=clip_dir,
+                    regenerate=True,
                     settings=settings,
                     images_transport=httpx.MockTransport(both_fail),
                 )

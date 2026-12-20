@@ -37,9 +37,17 @@ from worker.polish_fx import (
 from worker.spatial_layout import sync_manifest_from_text_layout
 from worker.templates import get_template
 from worker.thumbnail import generate_thumbnails_from_raw
-from worker.watermark import ensure_clipu_watermark_png
+from worker.watermark import compute_watermark_rect, ensure_clipu_watermark_png
 
 logger = logging.getLogger(__name__)
+
+
+def _broadcast_output_args(codec_args: Sequence[str]) -> list[str]:
+    args: list[str] = []
+    if "-pix_fmt" not in codec_args:
+        args.extend(["-pix_fmt", "yuv420p"])
+    args.extend(["-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"])
+    return args
 
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
@@ -80,6 +88,7 @@ def _prepare_effective_fonts_dir(manifest: ClipManifest, clip_dir: Path, setting
 def _resolve_valid_emoji_overlays(
     manifest: ClipManifest,
     settings: Settings,
+    clip_dur: float | None = None,
 ) -> list[tuple[Any, Path]]:
     tl = getattr(manifest, "text_layout", None)
     if tl is None or not getattr(tl, "emoji_overlays", None):
@@ -91,8 +100,17 @@ def _resolve_valid_emoji_overlays(
     for ov in tl.emoji_overlays:
         clean_sc = re.sub(r"[^a-z0-9_]", "", (ov.shortcode or "").lower())
         png = emojis_dir / f"{clean_sc}.png"
-        if clean_sc and png.exists() and ov.end_sec > ov.start_sec:
-            out.append((ov, png))
+        if not (clean_sc and png.exists() and ov.end_sec > ov.start_sec):
+            continue
+        if clip_dur is not None and clip_dur > 0.1:
+            if ov.start_sec >= clip_dur - 0.05:
+                continue
+            clamped_end = min(float(ov.end_sec), round(float(clip_dur), 3))
+            if clamped_end <= ov.start_sec + 0.05:
+                continue
+            if clamped_end != ov.end_sec:
+                ov = ov.model_copy(update={"end_sec": clamped_end})
+        out.append((ov, png))
     return out
 
 
@@ -137,16 +155,20 @@ def _apply_png_watermark_overlay(
     is_wm: bool,
     first_input_idx: int,
     settings: Settings,
+    hook_bar: Any = None,
+    out_w: int = 1080,
+    out_h: int = 1920,
 ) -> list[str]:
-    """Composite official Clipu RGBA PNG badge in top-right safe zone (Windows/Linux safe)."""
+    """Composite official Clipu RGBA PNG badge in safe zone (Windows/Linux safe) and lock tv BT.709 range."""
     if not is_wm:
-        lines.append(f"[{in_label}]format=yuv420p[{out_label}]")
+        lines.append(f"[{in_label}]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[{out_label}]")
         return []
     wm_png = ensure_clipu_watermark_png(settings.assets_branding_dir / "clipu_watermark.png")
+    rect = compute_watermark_rect(hook_bar, width=out_w, height=out_h)
     lines.append(f"[{first_input_idx}:v]format=rgba[wm_badge]")
     lines.append(
-        f"[{in_label}][wm_badge]overlay=x=W-w-36:y=135:eof_action=repeat:format=auto,"
-        f"scale=out_range=tv,format=yuv420p[{out_label}]"
+        f"[{in_label}][wm_badge]overlay=x={int(rect['x'])}:y={int(rect['y'])}:eof_action=repeat:format=auto,"
+        f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[{out_label}]"
     )
     return ["-i", str(wm_png)]
 
@@ -994,7 +1016,7 @@ def _encode_stacked_depth_proxy(
     out_fps: float,
     threads: int,
 ) -> bool:
-    """Build compact 360x1280 H.264 stacked-alpha preview proxy (RGB top 640px, full-range matte bottom 640px)."""
+    """Build compact 540x1920 H.264 stacked-alpha preview proxy (RGB top 960px, full-range matte bottom 960px)."""
     cmd = [
         "ffmpeg",
         "-y",
@@ -1006,8 +1028,8 @@ def _encode_stacked_depth_proxy(
         "-i",
         str(matte_path),
         "-filter_complex",
-        "[0:v]scale=360:640,setsar=1,format=yuv420p[v_rgb];"
-        "[1:v]scale=360:640:in_range=full:out_range=full,setsar=1,format=gray,format=yuv420p[v_m];"
+        "[0:v]scale=540:960,setsar=1,format=yuv420p[v_rgb];"
+        "[1:v]scale=540:960:in_range=full:out_range=full,setsar=1,format=gray,format=yuv420p[v_m];"
         "[v_rgb][v_m]vstack=inputs=2[v_stacked]",
         "-map",
         "[v_stacked]",
@@ -1225,7 +1247,7 @@ def _try_depth_composited_render(
         )
 
         eff_fonts_dir = _prepare_effective_fonts_dir(manifest, clip_dir, settings)
-        emoji_items = _resolve_valid_emoji_overlays(manifest, settings)
+        emoji_items = _resolve_valid_emoji_overlays(manifest, settings, clip_dur=total_dur)
         depth_ass_path = clip_dir / "depth_hero.ass"
         fg_ass_path = clip_dir / "foreground_captions.ass"
         generate_depth_hero_ass(manifest, depth_ass_path, beats=active_depth_beats)
@@ -1277,6 +1299,7 @@ def _try_depth_composited_render(
         emoji_inputs = _apply_emoji_overlays_fg(
             comp_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
+        tl_d = getattr(manifest, "text_layout", None)
         wm_inputs = _apply_png_watermark_overlay(
             comp_lines,
             "v_pre_wm",
@@ -1284,6 +1307,9 @@ def _try_depth_composited_render(
             is_wm=is_wm,
             first_input_idx=next_inp_idx + len(emoji_items),
             settings=settings,
+            hook_bar=getattr(tl_d, "hook_bar", None) if tl_d is not None else None,
+            out_w=out_w,
+            out_h=out_h,
         )
         filter_script_path = clip_dir / "filter_complex.txt"
         filter_script_path.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -1301,7 +1327,7 @@ def _try_depth_composited_render(
         )
         last_err = ""
         for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-            pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+            out_color_args = _broadcast_output_args(codec_args)
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -1327,9 +1353,9 @@ def _try_depth_composited_render(
                 "-threads",
                 str(resolved_threads),
                 *codec_args,
-                *pix_fmt_args,
+                *out_color_args,
                 "-movflags",
-                "+faststart",
+                "+faststart+write_colr",
                 str(output_mp4_path),
             ]
             if generate_thumbnails:
@@ -1562,9 +1588,11 @@ def render_clip_from_manifest(
             or any(get_template(s.template_id).style.has_depth_hero for s in plan.foreground_segments)
         )
     )
+    has_split_layout = any(s.layout == "SPLIT" for s in (shots or []))
     wants_depth_composite = bool(
         (template_spec.style.has_depth_hero or plan_has_depth)
         and manifest.has_headroom_portrait
+        and not has_split_layout
         and getattr(manifest, "depth_render_mode", "hero_only") != "front_only"
     )
     if wants_depth_composite:
@@ -1623,7 +1651,7 @@ def render_clip_from_manifest(
 
     # Standard single-pass foreground render (or graceful depth fallback)
     eff_fonts_dir = _prepare_effective_fonts_dir(render_manifest, output_mp4_path.parent, settings)
-    emoji_items = _resolve_valid_emoji_overlays(render_manifest, settings)
+    emoji_items = _resolve_valid_emoji_overlays(render_manifest, settings, clip_dur=total_dur)
     ass_path = output_mp4_path.parent / "clip.ass"
     generate_ass_subtitles(
         render_manifest,
@@ -1642,7 +1670,7 @@ def render_clip_from_manifest(
     tl_cfg_render = getattr(render_manifest, "text_layout", None)
     has_prog_bar = bool(tl_cfg_render is not None and getattr(tl_cfg_render, "progress_bar_enabled", True))
     has_hook_bar = bool(tl_cfg_render is not None and getattr(tl_cfg_render, "hook_bar", None) and tl_cfg_render.hook_bar.enabled)
-    need_ass = bool(manifest.captions.enabled or has_banner or has_hook_bar or has_prog_bar or is_wm)
+    need_ass = bool(manifest.captions.enabled or has_banner or has_hook_bar or has_prog_bar)
 
     clean_reframed_path = output_mp4_path.parent / "clean_reframed.mp4"
     emit_clean_in_pass = not clean_reframed_path.exists()
@@ -1716,6 +1744,9 @@ def render_clip_from_manifest(
         is_wm=is_wm,
         first_input_idx=next_inp_idx + len(emoji_items),
         settings=settings,
+        hook_bar=getattr(tl_cfg_render, "hook_bar", None) if tl_cfg_render is not None else None,
+        out_w=out_w,
+        out_h=out_h,
     )
 
     filter_complex = ";\n".join(fg_lines)
@@ -1726,7 +1757,7 @@ def render_clip_from_manifest(
 
     last_err = ""
     for codec_name, codec_args in encoder_candidates:
-        pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+        out_color_args = _broadcast_output_args(codec_args)
         cmd = [
             "ffmpeg",
             "-y",
@@ -1751,7 +1782,7 @@ def render_clip_from_manifest(
             "-threads",
             str(resolved_threads),
             *codec_args,
-            *pix_fmt_args,
+            *out_color_args,
             "-c:a",
             "aac",
             "-b:a",
@@ -1759,7 +1790,7 @@ def render_clip_from_manifest(
             "-ar",
             "48000",
             "-movflags",
-            "+faststart",
+            "+faststart+write_colr",
             str(output_mp4_path),
         ]
         if emit_clean_in_pass:
@@ -1920,7 +1951,9 @@ def bake_clip_from_clean_plate(
     rematted_intervals: list[list[float]] = []
     matte_path = clip_dir / "depth_matte.mp4"
     eff_fonts_dir = _prepare_effective_fonts_dir(manifest, clip_dir, settings)
-    emoji_items = _resolve_valid_emoji_overlays(manifest, settings)
+    emoji_items = _resolve_valid_emoji_overlays(manifest, settings, clip_dur=clip_dur)
+    tl_bake = getattr(manifest, "text_layout", None)
+    hb_bake = getattr(tl_bake, "hook_bar", None) if tl_bake is not None else None
 
     if wants_depth:
         missing_beats, uncovered_ivs = _uncovered_beats_and_intervals(
@@ -1983,6 +2016,9 @@ def bake_clip_from_clean_plate(
                 is_wm=is_wm,
                 first_input_idx=next_inp_idx + len(emoji_items),
                 settings=settings,
+                hook_bar=hb_bake,
+                out_w=out_w,
+                out_h=out_h,
             )
             fscript = clip_dir / "filter_complex_bake.txt"
             fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -1992,7 +2028,7 @@ def bake_clip_from_clean_plate(
                 else ["-map", "0:a?", "-c:a", "copy"]
             )
             for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-                pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+                out_color_args = _broadcast_output_args(codec_args)
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -2018,9 +2054,9 @@ def bake_clip_from_clean_plate(
                     "-threads",
                     str(resolved_threads),
                     *codec_args,
-                    *pix_fmt_args,
+                    *out_color_args,
                     "-movflags",
-                    "+faststart",
+                    "+faststart+write_colr",
                     str(output_mp4_path),
                 ]
                 proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -2158,6 +2194,9 @@ def bake_clip_from_clean_plate(
                     is_wm=is_wm,
                     first_input_idx=next_inp_idx + len(emoji_items),
                     settings=settings,
+                    hook_bar=hb_bake,
+                    out_w=out_w,
+                    out_h=out_h,
                 )
                 fscript = clip_dir / "filter_complex_bake.txt"
                 fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
@@ -2167,7 +2206,7 @@ def bake_clip_from_clean_plate(
                     else ["-map", "0:a?", "-c:a", "copy"]
                 )
                 for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-                    pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+                    out_color_args = _broadcast_output_args(codec_args)
                     cmd = [
                         "ffmpeg",
                         "-y",
@@ -2193,9 +2232,9 @@ def bake_clip_from_clean_plate(
                         "-threads",
                         str(resolved_threads),
                         *codec_args,
-                        *pix_fmt_args,
+                        *out_color_args,
                         "-movflags",
-                        "+faststart",
+                        "+faststart+write_colr",
                         str(output_mp4_path),
                     ]
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -2253,6 +2292,9 @@ def bake_clip_from_clean_plate(
             is_wm=is_wm,
             first_input_idx=next_inp_idx + len(emoji_items),
             settings=settings,
+            hook_bar=hb_bake,
+            out_w=out_w,
+            out_h=out_h,
         )
         fg_bake_script = clip_dir / "filter_complex_fg_bake.txt"
         fg_bake_script.write_text(";\n".join(fg_bake_lines), encoding="utf-8")
@@ -2262,7 +2304,7 @@ def bake_clip_from_clean_plate(
             else ["-map", "0:a?", "-c:a", "copy"]
         )
         for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-            pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+            out_color_args = _broadcast_output_args(codec_args)
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -2286,9 +2328,9 @@ def bake_clip_from_clean_plate(
                 "-threads",
                 str(resolved_threads),
                 *codec_args,
-                *pix_fmt_args,
+                *out_color_args,
                 "-movflags",
-                "+faststart",
+                "+faststart+write_colr",
                 str(output_mp4_path),
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
@@ -2299,9 +2341,9 @@ def bake_clip_from_clean_plate(
                 return output_mp4_path, True, rematted_intervals
             last_err = proc.stderr.strip()
     else:
-        vf_arg = f"ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex,format=yuv420p"
+        vf_arg = f"ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
         for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
-            pix_fmt_args = [] if "-pix_fmt" in codec_args else ["-pix_fmt", "yuv420p"]
+            out_color_args = _broadcast_output_args(codec_args)
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -2319,11 +2361,11 @@ def bake_clip_from_clean_plate(
                 "-threads",
                 str(resolved_threads),
                 *codec_args,
-                *pix_fmt_args,
+                *out_color_args,
                 "-c:a",
                 "copy",
                 "-movflags",
-                "+faststart",
+                "+faststart+write_colr",
                 str(output_mp4_path),
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)

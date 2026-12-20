@@ -254,6 +254,28 @@ def _build_deterministic_fallback_plan(
     )
 
 
+def _clean_truncate_text(text: str, max_chars: int = 320) -> str:
+    """Truncate summary on clean sentence or word boundary without mid-word cutoffs."""
+    cleaned = " ".join(str(text or "").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    # Prefer ending on a complete sentence when at least 45% of budget is used
+    best_sent = -1
+    for sep in (".", "!", "?", "।"):
+        idx = window.rfind(sep)
+        if idx >= int(max_chars * 0.45) and idx > best_sent:
+            best_sent = idx
+    if best_sent >= 0:
+        return window[: best_sent + 1].strip()
+    last_space = window.rfind(" ")
+    if last_space > 0:
+        trimmed = window[:last_space].rstrip(" ,;:-—–")
+        if trimmed:
+            return trimmed + "." if not trimmed.endswith((".", "!", "?", "।")) else trimmed
+    return window.rstrip()
+
+
 def _validate_and_repair_plan(
     raw_plan: dict[str, Any],
     *,
@@ -420,7 +442,10 @@ def _validate_and_repair_plan(
         mode=mode if mode in ("auto", "auto_preferred", "single") else "auto",  # type: ignore[arg-type]
         detected_category=str(raw_plan.get("detected_category") or fallback.detected_category)[:64],
         detected_tone=str(raw_plan.get("detected_tone") or fallback.detected_tone)[:64],
-        reasoning_summary=str(raw_plan.get("reasoning_summary") or fallback.reasoning_summary)[:320],
+        reasoning_summary=_clean_truncate_text(
+            str(raw_plan.get("reasoning_summary") or fallback.reasoning_summary),
+            max_chars=320,
+        ),
         body_template_id=body_tpl,
         foreground_segments=cleaned_segs,
         depth_beats=cleaned_beats,

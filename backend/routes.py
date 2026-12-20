@@ -1262,10 +1262,21 @@ async def update_clip_manifest(
         if manifest.captions.template_overrides
         else None
     )
+    clip.layout_revision = int(getattr(clip, "layout_revision", 1) or 1) + 1
+    if payload.rerender:
+        clip.render_state = "baking"
+    else:
+        clip.render_state = "dirty_layout"
     await session.commit()
 
     if payload.rerender:
-        version = await run_selective_rerender(job_id, clip_id, manifest)
+        try:
+            version = await run_selective_rerender(job_id, clip_id, manifest)
+        except Exception:
+            clip.render_state = "bake_failed"
+            await session.commit()
+            raise
+        await session.refresh(clip)
     else:
         manifest.save(clip.manifest_path)
         version = clip.render_version
@@ -1275,6 +1286,9 @@ async def update_clip_manifest(
         clip_id=clip_id,
         render_version=version,
         video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video?v={version}",
+        render_state=getattr(clip, "render_state", "baked_current") or "baked_current",
+        layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
         manifest=ClipManifest.load(clip.manifest_path),
     )
 
@@ -1383,6 +1397,7 @@ async def trigger_rerender(
                 clip.template_plan_json = None
             manifest.text_layout = compute_smart_text_layout(manifest=manifest)
             clip.text_layout_json = manifest.text_layout.model_dump_json()
+            clip.layout_revision = int(getattr(clip, "layout_revision", 1) or 1) + 1
         else:
             rerender_quote = compute_job_pricing(
                 plan_tier=current_user.plan_tier,
@@ -1405,13 +1420,23 @@ async def trigger_rerender(
                         "message": rerender_quote.ineligible_reason,
                     },
                 )
+    clip.render_state = "baking"
+    await session.commit()
+    try:
+        version = await run_selective_rerender(job_id, clip_id, manifest)
+    except Exception:
+        clip.render_state = "bake_failed"
         await session.commit()
-    version = await run_selective_rerender(job_id, clip_id, manifest)
+        raise
+    await session.refresh(clip)
     return RerenderResponse(
         job_id=job_id,
         clip_id=clip_id,
         render_version=version,
         video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video?v={version}",
+        render_state=getattr(clip, "render_state", "baked_current") or "baked_current",
+        layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
         manifest=ClipManifest.load(clip.manifest_path),
     )
 
@@ -1462,8 +1487,17 @@ async def patch_clip_text_layout(
         manifest.save(clip.manifest_path)
 
     clip.text_layout_json = tl.model_dump_json()
+    clip.layout_revision = int(getattr(clip, "layout_revision", 1) or 1) + 1
+    clip.render_state = "dirty_layout"
     await session.commit()
-    return TextLayoutResponse(job_id=job_id, clip_id=clip_id, text_layout=tl)
+    return TextLayoutResponse(
+        job_id=job_id,
+        clip_id=clip_id,
+        render_state=clip.render_state,
+        layout_revision=clip.layout_revision,
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
+        text_layout=tl,
+    )
 
 
 @router.patch("/clips/{clip_id}/text-layout", response_model=TextLayoutResponse)
@@ -1533,9 +1567,18 @@ async def bake_clip_endpoint(
                 "message": "Full 1080p Depth behind-speaker export requires a Starter, Creator, or Pro pack.",
             },
         )
+    if payload is not None and payload.text_layout is not None:
+        clip.layout_revision = int(getattr(clip, "layout_revision", 1) or 1) + 1
+    clip.render_state = "baking"
     await session.commit()
 
-    version, used_fast, rematted = await run_deferred_bake(job_id, clip_id, manifest)
+    try:
+        version, used_fast, rematted = await run_deferred_bake(job_id, clip_id, manifest)
+    except Exception:
+        clip.render_state = "bake_failed"
+        await session.commit()
+        raise
+    await session.refresh(clip)
     return RerenderResponse(
         job_id=job_id,
         clip_id=clip_id,
@@ -1543,6 +1586,9 @@ async def bake_clip_endpoint(
         video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video?v={version}",
         used_fast_bake=used_fast,
         rematted_intervals=rematted,
+        render_state=getattr(clip, "render_state", "baked_current") or "baked_current",
+        layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
         manifest=ClipManifest.load(clip.manifest_path),
     )
 
@@ -1626,6 +1672,10 @@ async def get_clip_thumbnail(
     clip_dir = Path(clip.rendered_path).parent
     if kind == "clean":
         path = clip_dir / "thumbnail_clean.jpg"
+    elif kind == "ai_9x16":
+        path = clip_dir / "thumbnail_ai_9x16.jpg"
+    elif kind == "ai_16x9":
+        path = clip_dir / "thumbnail_ai_16x9.jpg"
     elif kind.startswith("ai_"):
         raw_idx = kind.split("_", 1)[1]
         if not raw_idx.isdigit():
@@ -1730,8 +1780,12 @@ async def generate_ai_clip_thumbnail(
             manifest=manifest,
             clip_dir=clip_dir,
             style_hint=payload.style_hint if payload else None,
+            style_preset=payload.style_preset if payload else None,
+            headline_text=payload.headline_text if payload else None,
             headline_override=payload.headline_override if payload else None,
             custom_prompt=payload.custom_prompt if payload else None,
+            aspect_ratio=payload.aspect_ratio if payload else "9:16",
+            regenerate=bool(payload.regenerate) if payload else False,
             settings=settings,
         )
     except AiThumbnailLimitError as exc:
@@ -1744,36 +1798,60 @@ async def generate_ai_clip_thumbnail(
     except AiThumbnailError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
-    manifest.save(clip.manifest_path)
-    storage = get_storage_backend(settings)
-    if storage.backend_name == "r2":
-        active_text_path = clip_dir / "thumbnail_text.jpg"
-        if active_text_path.exists():
-            clip.thumb_text_object_key = await asyncio.to_thread(
-                storage.upload_clip_file,
-                current_user.id,
-                job_id,
-                clip_id,
-                "thumbnail_text.jpg",
-                active_text_path,
-                "image/jpeg",
-            )
+    if not getattr(res, "cached", False):
+        manifest.save(clip.manifest_path)
+        storage = get_storage_backend(settings)
+        if storage.backend_name == "r2":
+            active_text_path = clip_dir / "thumbnail_text.jpg"
+            if active_text_path.exists():
+                clip.thumb_text_object_key = await asyncio.to_thread(
+                    storage.upload_clip_file,
+                    current_user.id,
+                    job_id,
+                    clip_id,
+                    "thumbnail_text.jpg",
+                    active_text_path,
+                    "image/jpeg",
+                )
 
-    clip.render_version += 1
-    job.openrouter_cost_usd = round(float(job.openrouter_cost_usd or 0.0) + res.cost_usd, 6)
-    await session.commit()
+        clip.render_version += 1
+        job.openrouter_cost_usd = round(float(job.openrouter_cost_usd or 0.0) + res.cost_usd, 6)
+        await session.commit()
 
     v = clip.render_version
+    ai_9x16_url = (
+        f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=ai_9x16&v={v}"
+        if (clip_dir / "thumbnail_ai_9x16.jpg").exists()
+        else ""
+    )
+    ai_16x9_url = (
+        f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=ai_16x9&v={v}"
+        if (clip_dir / "thumbnail_ai_16x9.jpg").exists()
+        else ""
+    )
+    max_limit = max(1, int(settings.max_ai_thumbs_per_clip))
+    aspect = getattr(res, "aspect_ratio", "9:16") or "9:16"
+    img_kind = (
+        "ai_16x9"
+        if aspect == "16:9" and (clip_dir / "thumbnail_ai_16x9.jpg").exists()
+        else ("ai_9x16" if getattr(res, "cached", False) and (clip_dir / "thumbnail_ai_9x16.jpg").exists() else f"ai_{res.ai_generation_count}")
+    )
     return AiThumbnailResponse(
         job_id=job_id,
         clip_id=clip_id,
-        image_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=ai_{res.ai_generation_count}&v={v}",
+        aspect_ratio=aspect,
+        cached=bool(getattr(res, "cached", False)),
+        image_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind={img_kind}&v={v}",
         thumbnail_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=text&v={v}",
         thumbnail_clean_url=f"/api/jobs/{job_id}/clips/{clip_id}/thumbnail?kind=clean&v={v}",
+        thumbnail_ai_9x16_url=ai_9x16_url,
+        thumbnail_ai_16x9_url=ai_16x9_url,
         model_used=res.model_used,
         cost_usd=res.cost_usd,
         ai_generation_count=res.ai_generation_count,
         remaining_for_clip=res.remaining_for_clip,
+        ai_thumb_count=res.ai_generation_count,
+        ai_thumb_limit=max_limit,
         thumbnail=manifest.thumbnail,
     )
 

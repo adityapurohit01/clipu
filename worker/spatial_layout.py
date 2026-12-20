@@ -28,6 +28,7 @@ from worker.manifest import (
     TextLayoutWord,
 )
 from worker.templates.registry import resolve_template_for_clip
+from worker.watermark import compute_watermark_rect
 
 
 def _project_box_to_canvas(
@@ -299,17 +300,23 @@ def _choose_smart_depth_coords(
     *,
     seg: SceneLayoutSegment | None,
     fallback_y: int = 510,
+    glyph_height_px: int = 240,
 ) -> tuple[int, int]:
-    """Place behind-speaker depth hero headline inside y=320..780 aligned behind head/shoulders."""
+    """Place behind-speaker depth hero headline so 65%-80% sits above the head crown (15%-30% behind head)."""
     cx = 540
     if seg and seg.zones:
         z = seg.zones[0]
-        fy1, fy2 = z.face_box[1], z.face_box[3]
-        fh = max(60, fy2 - fy1)
-        # Position text center slightly overlapping head top/crown -> 3D depth occlusion without hiding eyes
-        target_y = int(round(fy1 + fh * 0.25))
-        return cx, max(320, min(780, target_y))
-    return cx, max(320, min(780, fallback_y))
+        fy1 = z.face_box[1]
+        # Target 22% of glyph height behind head crown (clamped within 15%-30%):
+        # bottom = cy + glyph_h/2, overlap = bottom - fy1 = 0.22 * glyph_h => cy = fy1 - 0.28 * glyph_h
+        gh = max(120, int(glyph_height_px))
+        target_y = int(round(fy1 - gh * 0.28))
+        min_cy = max(200, int(round(fy1 - gh * 0.35)))  # >= 15% overlap
+        max_cy = min(780, int(round(fy1 - gh * 0.20)))  # <= 30% overlap
+        if min_cy > max_cy:
+            min_cy, max_cy = 200, 780
+        return cx, max(min_cy, min(max_cy, target_y))
+    return cx, max(240, min(780, fallback_y))
 
 
 _EMOJI_KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
@@ -564,7 +571,12 @@ def compute_smart_text_layout(
                 )
                 cue_counter += 1
 
-    # Map depth beats
+    # Map depth beats (hard-suppress on SPLIT / non_portrait_layout so 240px text never burns across split speakers)
+    is_split = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
+        s_map is not None and any(seg.layout == "SPLIT" for seg in (s_map.segments or []))
+    )
+    is_non_portrait = is_split or (not bool(manifest.has_headroom_portrait))
+
     src_beats: list[DepthHeroBeat] = list(manifest.depth_hero_beats or [])
     if not src_beats and plan is not None and plan.depth_beats:
         src_beats = [
@@ -578,6 +590,12 @@ def compute_smart_text_layout(
             )
             for b in plan.depth_beats
         ]
+    if is_non_portrait:
+        if src_beats and not manifest.depth_fallback_reason:
+            manifest.depth_fallback_reason = "non_portrait_layout"
+        manifest.depth_applied = False
+        manifest.depth_hero_beats = []
+        src_beats = []
 
     depth_cues: list[TextLayoutDepthBeat] = []
     default_depth_tpl = manifest.captions.template_id or "eclipse_depth"
@@ -590,7 +608,7 @@ def compute_smart_text_layout(
         fallback_y = int(beat.y_pos) if beat.y_pos is not None else 510
         ai_x, ai_y = _choose_smart_depth_coords(seg=scene_seg, fallback_y=fallback_y)
         if beat.y_pos is not None:
-            ai_y = max(240, min(900, int(beat.y_pos)))
+            ai_y = max(200, min(900, int(beat.y_pos)))
         hero_line = normalize_nfc((beat.text or "").strip())
         if not hero_line:
             continue
@@ -620,6 +638,20 @@ def compute_smart_text_layout(
 
     existing_tl = getattr(manifest, "text_layout", None)
     hook_bar = _choose_smart_hook_bar(manifest=manifest, scene_layout_map=s_map)
+    clip_end_est = max(
+        [s.end for s in (manifest.shots or [])] + ([words[-1].end] if words else []),
+        default=0.0,
+    )
+    if hook_bar is not None and hook_bar.enabled:
+        opening_depth = next((b for b in depth_cues if b.start_sec < 1.5), None)
+        if opening_depth is not None and abs(int(hook_bar.y_px) - int(opening_depth.y_px)) < 260:
+            eff_start = round(float(opening_depth.end_sec), 3)
+            if clip_end_est > 0.2:
+                eff_start = min(eff_start, round(max(0.0, clip_end_est - 0.15), 3))
+            hook_bar.effective_start_sec = max(0.0, eff_start)
+        else:
+            hook_bar.effective_start_sec = 0.0
+
     if existing_tl is not None and existing_tl.emoji_overlays and any(e.is_user_overridden for e in existing_tl.emoji_overlays):
         emoji_overlays = list(existing_tl.emoji_overlays)
     else:
@@ -628,11 +660,27 @@ def compute_smart_text_layout(
             cues=cues,
             scene_layout_map=s_map,
         )
+    if clip_end_est > 0.1:
+        clamped_emojis: list[EmojiOverlaySpec] = []
+        for em in emoji_overlays:
+            if em.start_sec >= clip_end_est - 0.05:
+                continue
+            new_end = min(float(em.end_sec), round(clip_end_est, 3))
+            if new_end <= em.start_sec + 0.05:
+                continue
+            clamped_emojis.append(em.model_copy(update={"end_sec": new_end}))
+        emoji_overlays = clamped_emojis
+
     prog_enabled = True if existing_tl is None else bool(existing_tl.progress_bar_enabled)
     existing_broll = list(existing_tl.broll_beats) if existing_tl is not None else []
     from worker.manifest import PolishFxConfig
 
     existing_fx = existing_tl.fx if existing_tl is not None else PolishFxConfig()
+    wm_rect = compute_watermark_rect(
+        hook_bar,
+        width=int(manifest.output_video.width or 1080),
+        height=int(manifest.output_video.height or 1920),
+    )
 
     return TextLayoutConfig(
         schema_version="1.0",
@@ -644,6 +692,7 @@ def compute_smart_text_layout(
         emoji_overlays=emoji_overlays,
         broll_beats=existing_broll,
         fx=existing_fx,
+        watermark_rect=wm_rect,
     )
 
 
@@ -652,10 +701,31 @@ def sync_manifest_from_text_layout(manifest: ClipManifest) -> None:
     tl = manifest.text_layout
     if tl is None:
         return
+    is_split = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
+        manifest.scene_layout_map is not None
+        and any(seg.layout == "SPLIT" for seg in (manifest.scene_layout_map.segments or []))
+    )
+    if is_split or not bool(manifest.has_headroom_portrait):
+        tl.depth_beats = []
+        manifest.depth_hero_beats = []
+        manifest.depth_applied = False
+        if not manifest.depth_fallback_reason:
+            manifest.depth_fallback_reason = "non_portrait_layout"
     if tl.hook_bar is not None:
         manifest.show_hook_banner = bool(tl.hook_bar.enabled and tl.hook_bar.title.strip())
         if tl.hook_bar.title.strip():
             manifest.on_screen_hook = tl.hook_bar.title.strip()
+        if tl.hook_bar.enabled:
+            opening_depth = next((b for b in (tl.depth_beats or []) if b.start_sec < 1.5), None)
+            if opening_depth is not None and abs(int(tl.hook_bar.y_px) - int(opening_depth.y_px)) < 260:
+                tl.hook_bar.effective_start_sec = round(float(opening_depth.end_sec), 3)
+            else:
+                tl.hook_bar.effective_start_sec = 0.0
+    tl.watermark_rect = compute_watermark_rect(
+        tl.hook_bar,
+        width=int(manifest.output_video.width or 1080),
+        height=int(manifest.output_video.height or 1920),
+    )
     if tl.depth_beats:
         manifest.depth_hero_beats = [
             DepthHeroBeat(

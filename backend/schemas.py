@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -69,6 +69,8 @@ class ClipSummary(BaseModel):
     on_screen_hook: str = ""
     show_hook_banner: bool = True
     watermark: bool = False
+    is_watermarked: bool = False
+    watermark_rect: dict[str, Any] | None = None
     social_caption: str = ""
     one_line_caption: str = ""
     yt_shorts_title: str = ""
@@ -80,6 +82,9 @@ class ClipSummary(BaseModel):
     template_mode: str = "single"
     preferred_template_ids: list[str] = Field(default_factory=list)
     template_plan: TemplateDirectorPlan | None = None
+    render_state: str = "preview_ready"
+    layout_revision: int = 1
+    baked_revision: int = 0
     render_version: int
     video_url: str
     source_url: str
@@ -105,6 +110,11 @@ class ClipSummary(BaseModel):
     scene_layout_map: SceneLayoutMap | None = None
     text_layout: TextLayoutConfig | None = None
     assets_expired: bool = False
+    thumbnail_ai_9x16_url: str = ""
+    thumbnail_ai_16x9_url: str = ""
+    ai_thumb_count: int = 0
+    ai_thumb_limit: int = 3
+    confidence_available: bool = False
     thumbnail: ThumbnailConfig | None = None
     manifest: ClipManifest | None = None
 
@@ -206,6 +216,9 @@ class RerenderResponse(BaseModel):
     video_url: str
     used_fast_bake: bool = False
     rematted_intervals: list[list[float]] = Field(default_factory=list)
+    render_state: str = "baked_current"
+    layout_revision: int = 1
+    baked_revision: int = 1
     manifest: ClipManifest
 
 
@@ -216,6 +229,9 @@ class UpdateTextLayoutRequest(BaseModel):
 class TextLayoutResponse(BaseModel):
     job_id: str
     clip_id: str
+    render_state: str = "dirty_layout"
+    layout_revision: int = 1
+    baked_revision: int = 0
     text_layout: TextLayoutConfig
 
 
@@ -240,21 +256,31 @@ class ThumbnailResponse(BaseModel):
 
 class AiThumbnailGenerateRequest(BaseModel):
     job_id: str | None = None
+    aspect_ratio: Literal["9:16", "16:9"] = "9:16"
+    style_preset: str | None = Field(default=None, max_length=64)
+    headline_text: str | None = Field(default=None, max_length=80)
+    regenerate: bool = False
     style_hint: str | None = Field(default=None, max_length=160)
-    headline_override: str | None = Field(default=None, max_length=60)
+    headline_override: str | None = Field(default=None, max_length=80)
     custom_prompt: str | None = Field(default=None, max_length=300)
 
 
 class AiThumbnailResponse(BaseModel):
     job_id: str
     clip_id: str
+    aspect_ratio: str = "9:16"
+    cached: bool = False
     image_url: str
     thumbnail_url: str
     thumbnail_clean_url: str
+    thumbnail_ai_9x16_url: str = ""
+    thumbnail_ai_16x9_url: str = ""
     model_used: str
     cost_usd: float = 0.0
     ai_generation_count: int = 0
     remaining_for_clip: int = 0
+    ai_thumb_count: int = 0
+    ai_thumb_limit: int = 3
     thumbnail: ThumbnailConfig
 
 
@@ -349,9 +375,24 @@ class BrandKitResponse(BaseModel):
 class NleKitResponse(BaseModel):
     job_id: str
     clip_id: str
-    nle_unlocked: bool
+    status: str = "ready"
+    nle_unlocked: bool = True
     credits_charged: int = 0
-    bundle_url: str
+    bundle_url: str = ""
+    files: list[str] = Field(default_factory=list)
+
+
+class NleKitStatusResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    status: str
+    nle_unlocked: bool = False
+    nle_built_revision: int = 0
+    credits_charged: int = 0
+    progress_pct: int = 0
+    message: str = ""
+    error: str | None = None
+    bundle_url: str = ""
     files: list[str] = Field(default_factory=list)
 
 

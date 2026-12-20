@@ -366,6 +366,44 @@ async def transliterate_words_to_hinglish(
         return words
 
 
+def _is_split_or_non_portrait(manifest: ClipManifest) -> bool:
+    is_split = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
+        manifest.scene_layout_map is not None
+        and any(seg.layout == "SPLIT" for seg in (manifest.scene_layout_map.segments or []))
+    )
+    return is_split or (not bool(manifest.has_headroom_portrait)) or manifest.depth_fallback_reason == "non_portrait_layout"
+
+
+def _fit_font_size_to_safe_width(
+    lines: Sequence[str],
+    font_size: int,
+    font_path: Path | None,
+    is_upper: bool,
+    max_width_px: int = 768,
+    min_font_size: int = 28,
+) -> tuple[int, float, float]:
+    """Measure lines and clamp font_size so widest line fits inside 2026 safe band (x=120..888 -> 768px)."""
+    if not lines:
+        return font_size, 0.0, 0.0
+    eff = max(min_font_size, int(font_size))
+    max_w = 0.0
+    total_h = 0.0
+    for ln in lines:
+        lw, lh = measure_text_box_px(ln, eff, font_path=font_path, is_upper=is_upper)
+        max_w = max(max_w, lw)
+        total_h += lh
+    if max_w > max_width_px and max_w > 0:
+        ratio = float(max_width_px) / max_w
+        eff = max(min_font_size, int(eff * ratio * 0.96))
+        max_w = 0.0
+        total_h = 0.0
+        for ln in lines:
+            lw, lh = measure_text_box_px(ln, eff, font_path=font_path, is_upper=is_upper)
+            max_w = max(max_w, lw)
+            total_h += lh
+    return eff, max_w, total_h
+
+
 def _pick_depth_headline(manifest: ClipManifest, words: list[CaptionWord]) -> str:
     raw = normalize_nfc((manifest.on_screen_hook or manifest.hook_title or "").strip())
     if raw:
@@ -447,7 +485,7 @@ def generate_depth_hero_ass(
             for tb in tl.depth_beats
             if any(ln.strip() for ln in tb.lines)
         ]
-    target_beats = [b for b in raw_beats if not b.promote_to_front]
+    target_beats = [] if _is_split_or_non_portrait(manifest) else [b for b in raw_beats if not b.promote_to_front]
     has_dev = any(contains_devanagari(b.text) for b in target_beats)
 
     subs = pysubs2.SSAFile()
@@ -497,7 +535,8 @@ def generate_depth_hero_ass(
         slam = max(60, b_depth.slam_ms) if b_depth is not None else 180
         default_y = ((b_depth.hero_y_min + b_depth.hero_y_max) // 2) if b_depth is not None else 550
         raw_lines = (tl_match.lines if (tl_match and tl_match.lines) else [beat.text])
-        txt_lines = [_escape_ass_text(_apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform)) for ln in raw_lines if ln.strip()]
+        case_lines = [_apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform) for ln in raw_lines if ln.strip()]
+        txt_lines = [_escape_ass_text(ln) for ln in case_lines]
         txt = r"\N".join(txt_lines)
         cx = int(tl_match.x_px) if tl_match is not None else 504
         base_cy = int(tl_match.y_px) if tl_match is not None else (beat.y_pos if beat.y_pos is not None else default_y)
@@ -505,6 +544,16 @@ def generate_depth_hero_ass(
         scale_pct = int(round(max(0.5, min(2.0, float(tl_match.scale if tl_match is not None else 1.0))) * 100))
         rot_tag = f"\\frz{-float(tl_match.rotation_deg):.1f}" if (tl_match is not None and abs(float(tl_match.rotation_deg)) > 0.05) else ""
         fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
+        base_fs = int(round(subs.styles[style_name].fontsize)) if style_name in subs.styles else 220
+        fit_fs, _, _ = _fit_font_size_to_safe_width(
+            case_lines,
+            int(round(base_fs * (scale_pct / 100.0))),
+            font_path=None,
+            is_upper=(beat_tpl.case_transform == "upper" and not contains_devanagari("".join(raw_lines))),
+            max_width_px=768,
+            min_font_size=48,
+        )
+        fs_tag = f"\\fs{int(round(fit_fs / max(0.5, scale_pct / 100.0)))}" if fit_fs < int(round(base_fs * (scale_pct / 100.0))) else ""
         start_pct = max(50, int(round(scale_pct * 0.90)))
         subs.events.append(
             pysubs2.SSAEvent(
@@ -512,7 +561,7 @@ def generate_depth_hero_ass(
                 start=int(round(max(0.0, beat.start_sec) * 1000)),
                 end=int(round(max(beat.start_sec + 0.05, beat.end_sec) * 1000)),
                 style=style_name,
-                text=f"{{\\an5{fsp}{rot_tag}\\pos({cx},{cy})\\fscx{start_pct}\\fscy{start_pct}\\t(0,{slam},\\fscx{scale_pct}\\fscy{scale_pct})}}{txt}",
+                text=f"{{\\an5{fsp}{fs_tag}{rot_tag}\\pos({cx},{cy})\\fscx{start_pct}\\fscy{start_pct}\\t(0,{slam},\\fscx{scale_pct}\\fscy{scale_pct})}}{txt}",
             )
         )
 
@@ -661,24 +710,6 @@ def generate_ass_subtitles(
         marginv=310,
     )
 
-    subs.styles["Watermark"] = pysubs2.SSAStyle(
-        fontname="Montserrat",
-        fontsize=26.0,
-        primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.54),
-        secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.54),
-        outlinecolor=_hex_to_pysubs2_color("#000000", 0.47),
-        backcolor=_hex_to_pysubs2_color("#000000", 0.69),
-        bold=True,
-        spacing=0.0,
-        borderstyle=1,
-        outline=2.0,
-        shadow=0.0,
-        alignment=pysubs2.Alignment.TOP_RIGHT,
-        marginl=30,
-        marginr=45,
-        marginv=30,
-    )
-
     hero_scale = max(0.5, min(2.0, float(getattr(manifest, "hero_scale", 1.0) or 1.0)))
     if template.style.has_depth_hero and template.depth is not None:
         subs.styles["DepthHero"] = _build_depth_ssa_style(template, overrides, has_devanagari, hero_scale, opacity=0.92)
@@ -694,10 +725,8 @@ def generate_ass_subtitles(
             )
         )
 
-    # Free-tier top-right tagline cleanly paired under the official Clipu PNG pill badge (y=135..189)
-    if is_wm:
-        wm_end = max([s.end for s in manifest.shots], default=5.0)
-        _add_event(2, 0.0, wm_end, "Watermark", r"{\an9\pos(1042,194)\fs20}Made with Clipu")
+    # Free-tier watermark is applied strictly via single-pass PNG overlay in renderer.py (zero ASS duplicate)
+    _ = is_wm
 
     # Depth Hero Layer (y=320..780 band; or promoted foreground beats when occlusion guard / fallback runs)
     tl_cfg = getattr(manifest, "text_layout", None)
@@ -737,14 +766,22 @@ def generate_ass_subtitles(
             for b in plan.depth_beats
         ]
 
+    is_split_or_non_portrait = _is_split_or_non_portrait(manifest)
     has_opening_depth = False
-    if effective_beats_for_front:
+    opening_depth_end = 0.0
+    opening_depth_y = 510
+    if effective_beats_for_front and not is_split_or_non_portrait:
         beats_to_render = (
             effective_beats_for_front
             if include_depth_hero
             else [b for b in effective_beats_for_front if b.promote_to_front]
         )
-        has_opening_depth = any(b.start_sec < 1.5 for b in effective_beats_for_front)
+        opening_cand = next((b for b in effective_beats_for_front if b.start_sec < 1.5), None)
+        if opening_cand is not None:
+            has_opening_depth = True
+            opening_depth_end = float(opening_cand.end_sec)
+            tl_op = tl_depth_by_span.get((int(round(opening_cand.start_sec * 10)), int(round(opening_cand.end_sec * 10))))
+            opening_depth_y = int(tl_op.y_px) if tl_op is not None else int(opening_cand.y_pos or 510)
         for beat in beats_to_render:
             tl_b = tl_depth_by_span.get((int(round(beat.start_sec * 10)), int(round(beat.end_sec * 10))))
             beat_tpl = (
@@ -774,11 +811,12 @@ def generate_ass_subtitles(
             default_y = ((b_depth.hero_y_min + b_depth.hero_y_max) // 2) if b_depth is not None else 550
             hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
             raw_lines = tl_b.lines if (tl_b and tl_b.lines) else [beat.text]
-            txt = r"\N".join(
-                _escape_ass_text(_apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform))
+            case_lines = [
+                _apply_case_transform(normalize_nfc(ln), beat_tpl.case_transform)
                 for ln in raw_lines
                 if ln.strip()
-            )
+            ]
+            txt = r"\N".join(_escape_ass_text(ln) for ln in case_lines)
             cx = int(tl_b.x_px) if tl_b is not None else 504
             cy = (
                 max(160, min(1450, int(tl_b.y_px)))
@@ -786,6 +824,16 @@ def generate_ass_subtitles(
                 else max(160, min(1450, (beat.y_pos if beat.y_pos is not None else default_y) + hero_y_offset))
             )
             b_scale_pct = int(round(max(0.5, min(2.0, float(tl_b.scale if tl_b is not None else 1.0))) * 100))
+            base_fs = int(round(subs.styles[d_style].fontsize)) if d_style in subs.styles else 220
+            fit_fs, _, _ = _fit_font_size_to_safe_width(
+                case_lines,
+                int(round(base_fs * (b_scale_pct / 100.0))),
+                font_path=None,
+                is_upper=(beat_tpl.case_transform == "upper" and not contains_devanagari("".join(raw_lines))),
+                max_width_px=768,
+                min_font_size=48,
+            )
+            fs_tag = f"\\fs{int(round(fit_fs / max(0.5, b_scale_pct / 100.0)))}" if fit_fs < int(round(base_fs * (b_scale_pct / 100.0))) else ""
             b_start_pct = max(50, int(round(b_scale_pct * 0.90)))
             b_rot = f"\\frz{-float(tl_b.rotation_deg):.1f}" if (tl_b is not None and abs(float(tl_b.rotation_deg)) > 0.05) else ""
             fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
@@ -794,24 +842,36 @@ def generate_ass_subtitles(
                 beat.start_sec,
                 beat.end_sec,
                 d_style,
-                f"{{\\an5{fsp}{b_rot}\\pos({cx},{cy})\\fscx{b_start_pct}\\fscy{b_start_pct}\\t(0,{slam},\\fscx{b_scale_pct}\\fscy{b_scale_pct})}}{txt}",
+                f"{{\\an5{fsp}{fs_tag}{b_rot}\\pos({cx},{cy})\\fscx{b_start_pct}\\fscy{b_start_pct}\\t(0,{slam},\\fscx{b_scale_pct}\\fscy{b_scale_pct})}}{txt}",
             )
-    elif include_depth_hero and template.style.has_depth_hero and template.depth is not None:
+    elif include_depth_hero and not is_split_or_non_portrait and template.style.has_depth_hero and template.depth is not None:
         has_opening_depth = True
         slam = max(60, template.depth.slam_ms)
         hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
         default_hero_y = max(160, min(1450, ((template.depth.hero_y_min + template.depth.hero_y_max) // 2) + hero_y_offset))
+        opening_depth_y = default_hero_y
         headline = _pick_depth_headline(manifest, words)
         if headline:
             hero_text = _apply_case_transform(headline, template.case_transform)
             hero_end = min(3.5, max([s.end for s in manifest.shots], default=3.5))
+            opening_depth_end = hero_end
             fsp = r"\fsp0" if contains_devanagari(hero_text) else ""
+            base_fs = int(round(subs.styles["DepthHero"].fontsize)) if "DepthHero" in subs.styles else 220
+            fit_fs, _, _ = _fit_font_size_to_safe_width(
+                [hero_text],
+                base_fs,
+                font_path=None,
+                is_upper=(template.case_transform == "upper" and not contains_devanagari(hero_text)),
+                max_width_px=768,
+                min_font_size=48,
+            )
+            fs_tag = f"\\fs{fit_fs}" if fit_fs < base_fs else ""
             _add_event(
                 0,
                 0.0,
                 hero_end,
                 "DepthHero",
-                f"{{\\an5\\pos(504,{default_hero_y}){fsp}\\fscx90\\fscy90\\t(0,{slam},\\fscx100\\fscy100)}}{_escape_ass_text(hero_text)}",
+                f"{{\\an5\\pos(504,{default_hero_y}){fsp}{fs_tag}\\fscx90\\fscy90\\t(0,{slam},\\fscx100\\fscy100)}}{_escape_ass_text(hero_text)}",
             )
 
     # Persistent Draggable Top Hook Title Bar (when text_layout.hook_bar is present) vs legacy 3.5s HookBanner
@@ -822,7 +882,7 @@ def generate_ass_subtitles(
         default=3.5,
     )
     if hook_bar is not None:
-        if hook_bar.enabled and (hook_bar.title or hook_bar.kicker).strip() and not template.style.has_depth_hero and not has_opening_depth:
+        if hook_bar.enabled and (hook_bar.title or hook_bar.kicker).strip():
             hb_title = normalize_nfc((hook_bar.title or "").strip())
             hb_kicker = normalize_nfc((hook_bar.kicker or "").strip())
             hb_has_dev = contains_devanagari(hb_title) or contains_devanagari(hb_kicker)
@@ -862,30 +922,46 @@ def generate_ass_subtitles(
                 parts.append(f"{{\\fs26\\1c{kick_abgr}}}{_escape_ass_text(hb_kicker.upper())}")
             if hb_title:
                 title_sz = 42 if hb_has_dev else 38
+                title_sz, _, _ = _fit_font_size_to_safe_width(
+                    [hb_title],
+                    title_sz,
+                    font_path=None,
+                    is_upper=False,
+                    max_width_px=740,
+                    min_font_size=24,
+                )
                 parts.append(f"{{\\fs{title_sz}\\1c{fg_abgr}}}{_escape_ass_text(hb_title)}")
             hb_text = r"\N".join(parts)
-            _add_event(
-                2,
-                0.0,
-                clip_end,
-                "HookBar",
-                f"{{\\an5{fsp}{hb_rot}\\pos({int(hook_bar.x_px)},{int(hook_bar.y_px)})\\fscx{hb_scale}\\fscy{hb_scale}}}{hb_text}",
-            )
-    elif banner_text and not template.style.has_depth_hero and not has_opening_depth:
+            hb_start = float(getattr(hook_bar, "effective_start_sec", 0.0) or 0.0)
+            if hb_start <= 0.0 and has_opening_depth and abs(int(hook_bar.y_px) - opening_depth_y) < 260:
+                hb_start = opening_depth_end
+            hb_start = max(0.0, min(hb_start, max(0.0, clip_end - 0.15)))
+            if clip_end > hb_start + 0.05:
+                _add_event(
+                    2,
+                    hb_start,
+                    clip_end,
+                    "HookBar",
+                    f"{{\\an5{fsp}{hb_rot}\\pos({int(hook_bar.x_px)},{int(hook_bar.y_px)})\\fscx{hb_scale}\\fscy{hb_scale}}}{hb_text}",
+                )
+    elif banner_text:
         banner_end = min(clip_end, 3.5)
         first_layout = manifest.shots[0].layout if manifest.shots else "TRACK"
         banner_y = 820 if first_layout == "SPLIT" else 310
+        banner_start = opening_depth_end if (has_opening_depth and abs(banner_y - opening_depth_y) < 260) else 0.0
+        banner_end = max(banner_end, min(clip_end, banner_start + 3.0))
         banner_esc = _escape_ass_text(banner_text)
         fsp = r"\fsp0" if contains_devanagari(banner_text) else ""
-        _add_event(
-            1,
-            0.0,
-            banner_end,
-            "HookBanner",
-            f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
-        )
+        if banner_end > banner_start + 0.05:
+            _add_event(
+                1,
+                banner_start,
+                banner_end,
+                "HookBanner",
+                f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
+            )
 
-    # 6px Progress Bar along bottom safe-zone edge (y=1270, x=120..888)
+    # 6px Progress Bar: top safe edge (y=108) on SPLIT so it never crosses bottom speaker's forehead, else y=1270
     if tl_cfg is not None and getattr(tl_cfg, "progress_bar_enabled", True) and clip_end > 0.2:
         subs.styles["ProgressBar"] = pysubs2.SSAStyle(
             fontname="Arial",
@@ -906,7 +982,11 @@ def generate_ass_subtitles(
         )
         bar_w = 768  # x=120..888
         bar_h = 6
-        bar_y = 1270
+        has_split_shot = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
+            manifest.scene_layout_map is not None
+            and any(seg.layout == "SPLIT" for seg in (manifest.scene_layout_map.segments or []))
+        )
+        bar_y = 108 if has_split_shot else 1270
         dur_ms = max(200, int(round(clip_end * 1000)))
         track_abgr = hex_to_ass_abgr("#FFFFFF", 0.25)
         fill_abgr = hex_to_ass_abgr("#E54826", 0.95)
@@ -960,7 +1040,14 @@ def generate_ass_subtitles(
 
             cue_is_dev = any(contains_devanagari(ln) for ln in cue_lines) or has_devanagari
             scale_mult = max(0.5, min(2.0, float(cue.scale or 1.0)))
-            eff_size = int(round(seg_karaoke_size * scale_mult))
+            base_scaled_sz = int(round(seg_karaoke_size * scale_mult))
+            eff_size = base_scaled_sz
+            has_split_now = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
+                manifest.scene_layout_map is not None
+                and any(seg.layout == "SPLIT" for seg in (manifest.scene_layout_map.segments or []))
+            )
+            if is_split_or_non_portrait and has_split_now:
+                eff_size = min(eff_size, 68)
             pad_v = seg_font_layer.pill_pad_v if cue_is_dev else seg_tpl.style.pill_pad_v
             if cue_is_dev:
                 pad_v = max(18, pad_v)
@@ -974,17 +1061,14 @@ def generate_ass_subtitles(
                 " ".join(_apply_case_transform(tok, seg_tpl.case_transform) for tok in ln.split())
                 for ln in cue_lines
             ]
-            max_w_px = 0.0
-            total_h_px = 0.0
-            for tln in transformed_lines:
-                lw, lh = measure_text_box_px(
-                    tln,
-                    eff_size,
-                    font_path=seg_font_path,
-                    is_upper=(seg_tpl.case_transform == "upper" and not cue_is_dev),
-                )
-                max_w_px = max(max_w_px, lw)
-                total_h_px += lh
+            clamped_eff_size, max_w_px, total_h_px = _fit_font_size_to_safe_width(
+                transformed_lines,
+                eff_size,
+                font_path=seg_font_path,
+                is_upper=(seg_tpl.case_transform == "upper" and not cue_is_dev),
+                max_width_px=768,
+            )
+            width_clamped = clamped_eff_size < base_scaled_sz
 
             if seg_tpl.style.has_pill_layer:
                 bg_abgr = hex_to_ass_abgr(
@@ -1053,6 +1137,8 @@ def generate_ass_subtitles(
 
             scale_pct = int(round(scale_mult * 100))
             prefix_tags = ["\\an5", f"\\pos({center_x},{cap_y})"]
+            if width_clamped:
+                prefix_tags.append(f"\\fs{int(round(clamped_eff_size / max(0.5, scale_mult)))}")
             if cue_is_dev:
                 prefix_tags.append("\\fsp0")
             if abs(float(cue.rotation_deg)) > 0.05:
@@ -1158,11 +1244,13 @@ def generate_ass_subtitles(
                     _apply_case_transform(w.word, seg_tpl.case_transform) for w in line
                 ]
                 line_plain = " ".join(rendered_words)
-                line_w_px, line_h_px = measure_text_box_px(
-                    line_plain,
-                    seg_karaoke_size,
+                target_fs = min(seg_karaoke_size, 68) if (is_split_or_non_portrait and any(s.layout == "SPLIT" for s in (manifest.shots or []))) else seg_karaoke_size
+                eff_line_fs, line_w_px, line_h_px = _fit_font_size_to_safe_width(
+                    [line_plain],
+                    target_fs,
                     font_path=seg_font_path,
                     is_upper=(seg_tpl.case_transform == "upper" and not line_is_dev),
+                    max_width_px=768,
                 )
                 center_x = 450
 
@@ -1257,6 +1345,8 @@ def generate_ass_subtitles(
                 global_word_idx += len(line)
 
                 prefix_tags = ["\\an5", f"\\pos({center_x},{cap_y})"]
+                if eff_line_fs < seg_karaoke_size:
+                    prefix_tags.append(f"\\fs{eff_line_fs}")
                 if line_is_dev or has_devanagari:
                     prefix_tags.append("\\fsp0")
                 if seg_tpl.style.blur > 0:

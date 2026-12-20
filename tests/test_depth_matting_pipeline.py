@@ -311,7 +311,8 @@ def test_depth_compositor_end_to_end_and_clean_thumbnail(tmp_path: Path) -> None
     assert (clip_dir / "depth_hero.ass").exists()
     assert "8 MONTHS" in (clip_dir / "depth_hero.ass").read_text(encoding="utf-8")
     assert (clip_dir / "foreground_captions.ass").exists()
-    assert "Made with Clipu" in (clip_dir / "foreground_captions.ass").read_text(encoding="utf-8")
+    assert "Made with Clipu" not in (clip_dir / "foreground_captions.ass").read_text(encoding="utf-8")
+    assert "[wm_badge]overlay=x=48:y=130" in fc_text
     assert (clip_dir / "depth_matte.mp4").exists()
     assert (clip_dir / "clean_reframed.mp4").exists()
 

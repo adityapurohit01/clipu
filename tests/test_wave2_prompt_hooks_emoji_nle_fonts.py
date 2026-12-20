@@ -622,13 +622,13 @@ def test_custom_fonts_pro_gate_magic_bytes_zip_notes_and_micro_pack(
 
             asyncio.run(_make_pro())
 
-            # 4. Bad magic bytes rejected (422) & >5MB rejected (413)
+            # 4. Bad magic bytes rejected (400) & >5MB rejected (413)
             res_bad_magic = client.post(
                 "/api/fonts",
                 headers=headers_user_a,
                 files={"file": ("Fake.ttf", b"NOTAFONT12345678", "font/ttf")},
             )
-            assert res_bad_magic.status_code == 422
+            assert res_bad_magic.status_code == 400
 
             res_too_big = client.post(
                 "/api/fonts",
@@ -655,13 +655,28 @@ def test_custom_fonts_pro_gate_magic_bytes_zip_notes_and_micro_pack(
             assert dl_owner.status_code == 200
             assert dl_owner.content[:4] == b"\x00\x01\x00\x00"
 
-            # 5b. Pro user unlocks NLE Kit and bundle?include_nle=true includes .otio, _premiere.xml, .fcpxml
+            # 5b. Pro user unlocks NLE Kit (async 202 -> poll status until ready) and bundle includes .otio, _premiere.xml, .fcpxml
+            import time as _time
+
             nle_res = client.post(
                 f"/api/clips/clp_w2/nle-kit?job_id={job_id}",
                 headers=headers_user_a,
             )
-            assert nle_res.status_code == 200, nle_res.text
+            assert nle_res.status_code in (200, 202), nle_res.text
             nle_json = nle_res.json()
+            if nle_res.status_code == 202:
+                deadline = _time.monotonic() + 60.0
+                while _time.monotonic() < deadline:
+                    st = client.get(
+                        f"/api/clips/clp_w2/nle-kit/status?job_id={job_id}",
+                        headers=headers_user_a,
+                    )
+                    assert st.status_code == 200, st.text
+                    nle_json = st.json()
+                    if nle_json.get("status") in ("ready", "failed"):
+                        break
+                    _time.sleep(0.05)
+            assert nle_json.get("status") == "ready", nle_json
             assert nle_json["nle_unlocked"] is True
             assert any(f.endswith(".otio") for f in nle_json["files"])
             assert any(f.endswith("_premiere.xml") for f in nle_json["files"])

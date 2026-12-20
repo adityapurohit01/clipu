@@ -222,6 +222,8 @@ def _process_single_clip_sync(
         clip_path=source_clip_path,
         clip_words=working_words,
         language=transcript.language,
+        use_wav2vec2=(hw.stt_device == "cuda"),
+        device=hw.stt_device,
     )
     if caption_script == "hinglish":
         aligned_words = asyncio.run(
@@ -313,6 +315,7 @@ def _process_single_clip_sync(
             template_overrides=dict(template_overrides or {}),
             script=caption_script,
             enabled=True,
+            confidence_available=bool(getattr(transcript, "confidence_available", False)),
             words=aligned_words,
         ),
         audio=AudioConfig(
@@ -414,6 +417,14 @@ def _process_single_clip_sync(
         manifest=manifest,
         scene_layout_map=manifest.scene_layout_map,
     )
+    actual_clip_dur = max(0.2, float(clip_meta.duration or cand.duration_sec or 0.0))
+    if manifest.text_layout.emoji_overlays:
+        manifest.text_layout.emoji_overlays = [
+            em.model_copy(update={"end_sec": min(float(em.end_sec), round(actual_clip_dur, 3))})
+            for em in manifest.text_layout.emoji_overlays
+            if em.start_sec < actual_clip_dur - 0.05
+            and min(float(em.end_sec), round(actual_clip_dur, 3)) > em.start_sec + 0.05
+        ]
     from worker.manifest import PolishFxConfig
 
     manifest.text_layout.fx = PolishFxConfig(

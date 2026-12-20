@@ -121,6 +121,10 @@ class ClipRecord(Base):
     fcpxml_object_key: Mapped[str] = mapped_column(Text, default="", nullable=False)
     nle_unlocked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     include_nle_kit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    nle_built_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    render_state: Mapped[str] = mapped_column(String(24), default="preview_ready", nullable=False)
+    layout_revision: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    baked_revision: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     depth_mode: Mapped[str] = mapped_column(String(24), default="selective_burst", nullable=False)
     depth_applied: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     depth_fallback_reason: Mapped[str] = mapped_column(String(128), default="", nullable=False)
@@ -288,6 +292,10 @@ async def _migrate_sqlite_schema(conn) -> None:
         "fcpxml_object_key": "TEXT NOT NULL DEFAULT ''",
         "nle_unlocked": "BOOLEAN NOT NULL DEFAULT 0",
         "include_nle_kit": "BOOLEAN NOT NULL DEFAULT 0",
+        "nle_built_revision": "INTEGER NOT NULL DEFAULT 0",
+        "render_state": "VARCHAR(24) NOT NULL DEFAULT 'preview_ready'",
+        "layout_revision": "INTEGER NOT NULL DEFAULT 1",
+        "baked_revision": "INTEGER NOT NULL DEFAULT 0",
         "depth_mode": "VARCHAR(24) NOT NULL DEFAULT 'selective_burst'",
         "depth_applied": "BOOLEAN NOT NULL DEFAULT 0",
         "depth_fallback_reason": "VARCHAR(128) NOT NULL DEFAULT ''",

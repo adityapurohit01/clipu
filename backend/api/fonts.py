@@ -36,7 +36,7 @@ def sanitize_font_filename(filename: str) -> tuple[str, str]:
     ext = Path(raw).suffix.lower().lstrip(".")
     if ext not in ("ttf", "otf"):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Only .ttf and .otf custom font files are supported.",
         )
     stem = _SAFE_NAME_RE.sub("", Path(raw).stem).strip() or "CustomFont"
@@ -97,7 +97,7 @@ def extract_sfnt_family_name(data: bytes) -> str | None:
 def validate_font_magic_bytes(data: bytes) -> None:
     if len(data) < 12 or data[:4] not in _SFNT_MAGIC:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid font file header: expected TrueType (00010000/true) or OpenType (OTTO) magic bytes.",
         )
 
@@ -157,7 +157,7 @@ async def upload_custom_font(
         total += len(chunk)
         if total > MAX_CUSTOM_FONT_BYTES:
             raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                 detail="Custom font file exceeds the 5 MB maximum upload limit.",
             )
         chunks.append(chunk)

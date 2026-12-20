@@ -90,28 +90,31 @@ def test_official_clipu_png_watermark_render_ffprobe_and_frame_extraction(tmp_pa
     free_mp4 = render_clip_from_manifest(m_free, src, free_dir / "rendered.mp4", settings=settings, generate_thumbnails=True)
     paid_mp4 = render_clip_from_manifest(m_paid, src, paid_dir / "rendered.mp4", settings=settings, generate_thumbnails=True)
 
-    # Zero drawtext anywhere in generated FFmpeg filtergraph; uses PNG asset overlay
+    # Zero drawtext anywhere in generated FFmpeg filtergraph; uses PNG asset overlay (single watermark, zero ASS duplicate)
     fc = (free_dir / "filter_complex.txt").read_text(encoding="utf-8")
     assert "drawtext" not in fc
-    assert "overlay=x=W-w-36:y=135" in fc
-    assert "clipu_watermark.png" in " ".join(fc) or "[wm_badge]overlay=x=W-w-36:y=135" in fc
+    assert "[wm_badge]overlay=x=48:y=130" in fc
+    ass_free = (free_dir / "clip.ass").read_text(encoding="utf-8")
+    assert "Made with Clipu" not in ass_free
 
-    # ffprobe checks on Free watermarked output
+    # ffprobe checks on Free & Paid outputs (broadcast tv BT.709 range on BOTH)
     info = probe_media(free_mp4)
     assert info.width == 1080 and info.height == 1920
     assert info.has_audio is True and info.duration <= 180.0
-    ffp = json.loads(
-        subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(free_mp4)],
-            text=True,
+    for target_mp4 in (free_mp4, paid_mp4):
+        ffp = json.loads(
+            subprocess.check_output(
+                ["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(target_mp4)],
+                text=True,
+            )
         )
-    )
-    v_stream = next(s for s in ffp["streams"] if s["codec_type"] == "video")
-    a_stream = next(s for s in ffp["streams"] if s["codec_type"] == "audio")
-    assert v_stream["pix_fmt"] == "yuv420p"
-    assert a_stream["sample_rate"] == "48000"
+        v_stream = next(s for s in ffp["streams"] if s["codec_type"] == "video")
+        a_stream = next(s for s in ffp["streams"] if s["codec_type"] == "audio")
+        assert v_stream["pix_fmt"] == "yuv420p"
+        assert v_stream.get("color_range") == "tv"
+        assert a_stream["sample_rate"] == "48000"
 
-    # Extract actual PNG frame at t=1.5s via FFmpeg and compare top-right PNG badge region vs Paid clean frame
+    # Extract actual PNG frame at t=1.5s via FFmpeg and compare top-left PNG badge region vs Paid clean frame
     free_frame_png = tmp_path / "free_frame.png"
     paid_frame_png = tmp_path / "paid_frame.png"
     for vid, png_out in ((free_mp4, free_frame_png), (paid_mp4, paid_frame_png)):
@@ -126,11 +129,11 @@ def test_official_clipu_png_watermark_render_ffprobe_and_frame_extraction(tmp_pa
     fr_img = cv2.imread(str(free_frame_png))
     pd_img = cv2.imread(str(paid_frame_png))
     assert fr_img is not None and pd_img is not None
-    # Top-right PNG badge occupies x=[872..1044], y=[135..189]
-    badge_diff = np.abs(fr_img[135:189, 872:1044].astype(np.int16) - pd_img[135:189, 872:1044].astype(np.int16))
+    # Top-left PNG badge occupies x=[48..220], y=[130..184]
+    badge_diff = np.abs(fr_img[130:184, 48:220].astype(np.int16) - pd_img[130:184, 48:220].astype(np.int16))
     assert int(np.sum(np.max(badge_diff, axis=2) > 15)) > 1500
     # Vermilion Clipu play-frame icon mark visible inside badge
-    vermilion_patch = fr_img[144:180, 882:918]
+    vermilion_patch = fr_img[139:175, 58:94]
     assert float(np.mean(vermilion_patch[:, :, 2])) > float(np.mean(vermilion_patch[:, :, 0])) + 30.0
 
     # clean_reframed.mp4 and thumbnail_clean.jpg must stay 100% watermark-free

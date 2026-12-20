@@ -387,19 +387,51 @@ def test_3_nle_upgrade_atomic_refund_zip_stored_and_tenant_isolation(
 
         asyncio.run(_seed_job_and_clip())
 
-        # 1) Failing matte backend triggers atomic +5 credit refund
+        import time as _time
+
+        def _poll_nle_status(target_statuses: set[str], timeout_s: float = 15.0) -> dict:
+            deadline = _time.monotonic() + timeout_s
+            last_body: dict = {}
+            while _time.monotonic() < deadline:
+                rs = client.get("/api/clips/job_nle1:c1/nle-kit/status", headers=headers_a)
+                assert rs.status_code == 200, rs.text
+                last_body = rs.json()
+                if last_body.get("status") in target_statuses:
+                    return last_body
+                _time.sleep(0.05)
+            raise AssertionError(f"NLE status poll timed out; last={last_body}")
+
+        # 1) Failing matte backend returns 202 and async failure triggers atomic +5 credit refund
         monkeypatch.setattr("worker.nle_export.select_matting_backend", lambda **_kw: _MockPortraitMatting(fail=True))
         r_fail = client.post("/api/clips/job_nle1:c1/nle-kit", headers=headers_a)
-        assert r_fail.status_code == 500
+        assert r_fail.status_code == 202, r_fail.text
+        assert r_fail.json()["status"] == "processing"
+        fail_status = _poll_nle_status({"failed"})
+        assert fail_status["status"] == "failed"
+        assert fail_status["error"]
         assert asyncio.run(_get_user_credits(DEV_USER_ID)) == 20
 
-        # 2) Working matte backend atomically debits +5 credits & builds NLE assets
+        # 2) Working matte backend returns 202, dedups concurrent POST, debits +5 credits, and transitions to ready
         monkeypatch.setattr("worker.nle_export.select_matting_backend", lambda **_kw: _MockPortraitMatting(fail=False))
         r_ok = client.post("/api/clips/job_nle1:c1/nle-kit", headers=headers_a)
-        assert r_ok.status_code == 200
-        assert r_ok.json()["nle_unlocked"] is True
+        assert r_ok.status_code == 202, r_ok.text
+        assert r_ok.json()["status"] == "processing"
         assert r_ok.json()["credits_charged"] == 5
+
+        r_dup = client.post("/api/clips/job_nle1:c1/nle-kit", headers=headers_a)
+        assert r_dup.status_code in (200, 202)
+        assert r_dup.json()["credits_charged"] == 0
+
+        ok_status = _poll_nle_status({"ready"}, timeout_s=30.0)
+        assert ok_status["nle_unlocked"] is True
         assert asyncio.run(_get_user_credits(DEV_USER_ID)) == 15
+
+        # Cached subsequent call returns 200 immediately at 0 cost
+        r_cached = client.post("/api/clips/job_nle1:c1/nle-kit", headers=headers_a)
+        assert r_cached.status_code == 200
+        assert r_cached.json()["status"] == "ready"
+        assert r_cached.json()["nle_unlocked"] is True
+        assert r_cached.json()["credits_charged"] == 0
 
         # Calling bundle?include_nle=true streams ZIP_STORED archive containing all NLE deliverables & cleans temp ZIP
         before_zips = set(Path(tempfile.gettempdir()).glob("clipu_bundle_*.zip"))
@@ -549,8 +581,8 @@ def test_5_stacked_depth_proxy_dimensions_and_signed_url_security(
     proxy_path = clip_dir / "stacked_depth_proxy.mp4"
     assert proxy_path.exists()
     proxy_probe = probe_media(proxy_path)
-    assert proxy_probe.width == 360
-    assert proxy_probe.height == 1280
+    assert proxy_probe.width == 540
+    assert proxy_probe.height == 1920
     assert proxy_probe.has_audio is True
 
     app = create_app()

@@ -288,7 +288,7 @@ async def test_2_e2e_youtube_url_depth_job_clip_first_and_cleanup(tmp_path: Path
     assert 30 <= counting_matte.calls <= 65
     assert (clip_dir / "stacked_depth_proxy.mp4").exists()
     proxy_p = probe_media(clip_dir / "stacked_depth_proxy.mp4")
-    assert proxy_p.width == 360 and proxy_p.height == 1280
+    assert proxy_p.width == 540 and proxy_p.height == 1920
 
     # Immediate finally cleanup removed matte_temp.mp4 & reframed_clip.mp4 while preserving deliverables
     assert not (clip_dir / "matte_temp.mp4").exists()
