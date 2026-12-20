@@ -63,8 +63,21 @@ def _solve_single_pane_trajectory(
         box = _clamp_crop_box(src_w / 2.0, src_h / 2.0, crop_w, crop_h, src_w, src_h)
         return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=[])
 
-    # Rule 4 (Cut Snap): hard-reset active track selection at frame 0 of this shot
-    active_track = tracks[0]
+    # Rule 4 (Cut Snap): hard-reset active track selection at frame 0 of this shot,
+    # preferring a track actually visible in the opening 0.6s so we never frame an empty spot.
+    early_end = min(ef, sf + max(3, int(0.6 * fps)))
+    visible_early = [
+        t for t in tracks
+        if any(sf <= kf <= early_end for kf in t.boxes_by_frame)
+    ]
+    if visible_early:
+        active_track = max(
+            visible_early,
+            key=lambda t: sum(t.asd_scores_by_frame.get(kf, t.mean_score) for kf in t.boxes_by_frame if sf <= kf <= early_end)
+            / max(1, sum(1 for kf in t.boxes_by_frame if sf <= kf <= early_end)),
+        )
+    else:
+        active_track = tracks[0]
     sustained_challenger_id: int | None = None
     challenger_streak = 0
     hysteresis_frames = max(3, int(0.4 * fps))  # sustained window for 50% hysteresis
@@ -73,7 +86,8 @@ def _solve_single_pane_trajectory(
     raw_centers_y: list[float] = []
 
     for f_idx in range(sf, ef):
-        inc_score = active_track.asd_scores_by_frame.get(f_idx, active_track.mean_score)
+        inc_present = f_idx in active_track.boxes_by_frame
+        inc_score = active_track.asd_scores_by_frame.get(f_idx, active_track.mean_score) if inc_present else 0.0
         best_cand = active_track
         best_score = inc_score
 
@@ -81,8 +95,9 @@ def _solve_single_pane_trajectory(
             if cand.track_id == active_track.track_id or f_idx not in cand.boxes_by_frame:
                 continue
             cs = cand.asd_scores_by_frame.get(f_idx, cand.mean_score)
-            # Rule 2 (50% Sticky Speaker Hysteresis): challenger must exceed incumbent by >=50%
-            if cs >= inc_score * 1.50 and cs > best_score:
+            # If incumbent exited frame, immediately yield to highest visible speaker;
+            # otherwise require >=50% sticky speaker hysteresis.
+            if (not inc_present and cs > best_score) or (inc_present and cs >= inc_score * 1.50 and cs > best_score):
                 best_cand = cand
                 best_score = cs
 
@@ -171,41 +186,52 @@ def _solve_split_panes(
     if len(tracks) < 2:
         return "TRACK", {}
 
-    # Identify left and right speaker tracks by median x position
-    track_centers: list[tuple[float, TrackedFace]] = []
-    for t in tracks[:4]:
+    # Identify top active speakers with meaningful horizontal separation
+    track_centers: list[tuple[float, float, TrackedFace]] = []
+    for t in tracks[:5]:
         boxes = list(t.boxes_by_frame.values())
         if not boxes:
             continue
         med_x = float(sorted((b[0] + b[2]) / 2.0 for b in boxes)[len(boxes) // 2])
         med_y = float(sorted((b[1] + b[3]) / 2.0 for b in boxes)[len(boxes) // 2])
-        track_centers.append((med_x, t))
+        med_h = float(sorted((b[3] - b[1]) for b in boxes)[len(boxes) // 2])
+        track_centers.append((med_x, med_y + med_h * 0.14, t))
     if len(track_centers) < 2:
         return "TRACK", {}
 
     track_centers.sort(key=lambda item: item[0])
-    left_track = track_centers[0][1]
-    right_track = track_centers[-1][1]
+    left_cx, left_cy, left_track = track_centers[0]
+    right_cx, right_cy, right_track = track_centers[-1]
 
-    # Guard: if both speakers fit inside a single 9:16 crop, TRACK is better
+    # Guard: if both speakers fit inside a single 9:16 crop (or too close to isolate), TRACK is better
     crop_w_full, _ = _target_crop_size_for_aspect(src_w, src_h, 9.0 / 16.0)
-    if abs(track_centers[-1][0] - track_centers[0][0]) < crop_w_full * 0.65:
+    sep = abs(right_cx - left_cx)
+    if sep < crop_w_full * 0.72:
         return "TRACK", {}
 
     pane_aspect = 1080.0 / 960.0  # 1.125
-    pw, ph = _target_crop_size_for_aspect(src_w, src_h, pane_aspect)
+    max_pw, max_ph = _target_crop_size_for_aspect(src_w, src_h, pane_aspect)
+    # Keep SPLIT panes zoomed tight around each speaker so middle co-panelists aren't duplicated in both panes
+    ideal_pw = min(max_pw, max(int(round(src_w * 0.36)), int(round(sep * 0.92))))
+    ideal_pw = max(2, ideal_pw - (ideal_pw % 2))
+    ideal_ph = max(2, int(round(ideal_pw / pane_aspect)))
+    ideal_ph = min(src_h - (src_h % 2), ideal_ph - (ideal_ph % 2))
+    ideal_pw = min(src_w - (src_w % 2), int(round(ideal_ph * pane_aspect)) - (int(round(ideal_ph * pane_aspect)) % 2))
 
-    def _center_of(tr: TrackedFace) -> tuple[float, float]:
-        vals = list(tr.boxes_by_frame.values())
-        cx = sum((b[0] + b[2]) / 2.0 for b in vals) / len(vals)
-        cy = sum((b[1] + b[3]) / 2.0 for b in vals) / len(vals)
-        return cx, cy
+    # Clamp horizontally away from the partner's face center when speakers sit close on a multi-seat bench
+    mid_x = (left_cx + right_cx) / 2.0
+    top_box = _clamp_crop_box(left_cx, left_cy, ideal_pw, ideal_ph, src_w, src_h)
+    bot_box = _clamp_crop_box(right_cx, right_cy, ideal_pw, ideal_ph, src_w, src_h)
+    if top_box[2] > right_cx - 40 and sep > ideal_pw * 0.55:
+        shifted_x2 = max(ideal_pw, int(round(min(float(src_w), mid_x + ideal_pw * 0.2))))
+        top_box = [shifted_x2 - ideal_pw, top_box[1], shifted_x2, top_box[3]]
+    if bot_box[0] < left_cx + 40 and sep > ideal_pw * 0.55:
+        shifted_x1 = min(src_w - ideal_pw, int(round(max(0.0, mid_x - ideal_pw * 0.2))))
+        bot_box = [shifted_x1, bot_box[1], shifted_x1 + ideal_pw, bot_box[3]]
 
-    lx, ly = _center_of(left_track)
-    rx, ry = _center_of(right_track)
     return "SPLIT", {
-        "top": PaneSpec(mode="STATIONARY", crop_box=_clamp_crop_box(lx, ly, pw, ph, src_w, src_h)),
-        "bottom": PaneSpec(mode="STATIONARY", crop_box=_clamp_crop_box(rx, ry, pw, ph, src_w, src_h)),
+        "top": PaneSpec(mode="STATIONARY", crop_box=top_box),
+        "bottom": PaneSpec(mode="STATIONARY", crop_box=bot_box),
     }
 
 
@@ -226,6 +252,10 @@ def solve_camera_shots(
         decision = layout_decisions.get(shot.shot_id)
         layout: LayoutType = decision.layout if decision else "TRACK"
         tracks = tracks_by_shot.get(shot.shot_id, [])
+
+        # Avoid <1.6s SPLIT layout whiplash between TRACK shots
+        if layout == "SPLIT" and (shot.end - shot.start) < 1.6 and len(shots) > 1:
+            layout = "TRACK"
 
         if layout == "SPLIT":
             resolved_layout, split_panes = _solve_split_panes(shot, tracks, src_w, src_h)
@@ -295,12 +325,16 @@ def solve_camera_shots(
             continue
 
         if layout == "WIDE_BLUR":
-            # Full-width (or 1.25x centered) foreground over blurred background
-            fg_box = (
-                box_2d_to_pixels(decision.box_2d, src_w, src_h)
-                if (decision and decision.box_2d)
-                else [0, 0, src_w - (src_w % 2), src_h - (src_h % 2)]
-            )
+            # Full-width (or cleanly bounded wide graphic) foreground over blurred background.
+            # Avoid thin horizontal letterbox strips returned by VLM on 16:9 panels.
+            full_box = [0, 0, src_w - (src_w % 2), src_h - (src_h % 2)]
+            if decision and decision.box_2d:
+                cand_box = box_2d_to_pixels(decision.box_2d, src_w, src_h)
+                bw = cand_box[2] - cand_box[0]
+                bh = cand_box[3] - cand_box[1]
+                fg_box = cand_box if (bh >= src_h * 0.65 and bw >= src_w * 0.45) else full_box
+            else:
+                fg_box = full_box
             out_specs.append(
                 ShotSpec(
                     shot_id=shot.shot_id,

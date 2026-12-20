@@ -142,7 +142,7 @@ function BillingContent() {
         <div>
           <Link
             href="/dashboard"
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#5E5A53] hover:text-[#181715]"
+            className="inline-flex min-h-[44px] items-center gap-1.5 text-xs font-semibold text-[#5E5A53] hover:text-[#181715]"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to Studio
@@ -156,7 +156,7 @@ function BillingContent() {
           <button
             type="button"
             onClick={() => setCurrency("INR")}
-            className={`rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
+            className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
               currency === "INR"
                 ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                 : "text-[#5E5A53]"
@@ -167,7 +167,7 @@ function BillingContent() {
           <button
             type="button"
             onClick={() => setCurrency("USD")}
-            className={`rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
+            className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
               currency === "USD"
                 ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                 : "text-[#5E5A53]"
@@ -211,32 +211,32 @@ function BillingContent() {
           </p>
         </div>
 
-        <div className="clay-well p-4 space-y-2 min-w-[240px]">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#5E5A53]">Current Tier</span>
+        <div className="clay-well p-4 space-y-2.5 w-full sm:w-auto sm:min-w-[270px]">
+          <div className="flex items-center justify-between gap-4 text-xs">
+            <span className="text-[#5E5A53] shrink-0">Current Tier</span>
             <span className="rounded-full bg-[#181715] px-2.5 py-0.5 font-mono text-[11px] font-bold uppercase text-[#FCFBF8]">
               {user?.plan_tier || "free"}
             </span>
           </div>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#5E5A53]">Max Source Video</span>
-            <span className="font-mono font-semibold text-[#181715]">
+          <div className="flex items-center justify-between gap-4 text-xs">
+            <span className="text-[#5E5A53] shrink-0">Max Source Video</span>
+            <span className="font-mono font-semibold text-[#181715] text-right">
               {limits?.max_minutes ?? 15} min
             </span>
           </div>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#5E5A53]">Export Quality</span>
+          <div className="flex items-center justify-between gap-4 text-xs">
+            <span className="text-[#5E5A53] shrink-0">Export Quality</span>
             <span
-              className={`font-mono font-semibold ${
+              className={`font-mono font-semibold text-right ${
                 limits?.watermark ? "text-[#D97706]" : "text-[#168457]"
               }`}
             >
               {limits?.watermark ? "Watermarked" : "Clean HD (No Watermark)"}
             </span>
           </div>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-[#5E5A53]">Kit Retention</span>
-            <span className="font-mono font-semibold text-[#181715]">
+          <div className="flex items-center justify-between gap-4 text-xs">
+            <span className="text-[#5E5A53] shrink-0">Kit Retention</span>
+            <span className="font-mono font-semibold text-[#181715] text-right">
               {limits?.retention_days ?? 7} days
             </span>
           </div>
@@ -312,7 +312,7 @@ function BillingContent() {
                     type="button"
                     disabled={buyingPack !== null}
                     onClick={() => void handleBuy(pack.code)}
-                    className={`clay-button mt-6 w-full py-3 text-xs ${
+                    className={`clay-button mt-6 w-full min-h-[44px] py-3 text-xs ${
                       isFeatured ? "clay-button-rec" : "clay-button-paper"
                     }`}
                   >
@@ -350,7 +350,7 @@ function BillingContent() {
                 key={f.id}
                 type="button"
                 onClick={() => setReasonFilter(f.id)}
-                className={`rounded-full px-3 py-1 font-mono text-[11px] font-medium transition-colors ${
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 py-1.5 sm:py-1 font-mono text-[11px] font-medium transition-colors ${
                   reasonFilter === f.id
                     ? "bg-[#181715] text-[#FCFBF8]"
                     : "bg-[#EAE5DC] text-[#5E5A53] hover:text-[#181715]"
@@ -367,48 +367,86 @@ function BillingContent() {
             No transactions matching this filter.
           </p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-[#181715]/10 font-mono text-[10px] uppercase tracking-wider text-[#5E5A53]">
-                  <th className="py-2.5 pr-4">Date</th>
-                  <th className="py-2.5 pr-4">Reason</th>
-                  <th className="py-2.5 pr-4">Reference</th>
-                  <th className="py-2.5 text-right">Delta</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#181715]/8">
-                {filteredTx.map((tx) => {
-                  const positive = tx.delta >= 0;
-                  return (
-                    <tr key={tx.id}>
-                      <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53] whitespace-nowrap">
-                        {new Date(tx.created_at).toLocaleString()}
-                      </td>
-                      <td className="py-3 pr-4 font-medium text-[#181715]">
-                        <span className="inline-flex items-center gap-1.5">
-                          {tx.reason === "job_refund" && (
-                            <RotateCcw className="h-3 w-3 text-[#168457]" />
-                          )}
-                          {tx.reason.replace(/_/g, " ")}
-                        </span>
-                      </td>
-                      <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53]">
-                        {tx.job_id || tx.external_payment_id || "—"}
-                      </td>
-                      <td
-                        className={`py-3 text-right font-mono font-bold tabular-nums ${
+          <>
+            {/* Mobile Stacked Ledger Cards (<768px — zero horizontal table overflow) */}
+            <div className="space-y-2.5 md:hidden" data-testid="billing-ledger-mobile-cards">
+              {filteredTx.map((tx) => {
+                const positive = tx.delta >= 0;
+                return (
+                  <div
+                    key={tx.id}
+                    className="clay-well p-3.5 space-y-1.5 text-xs"
+                  >
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-[#181715] capitalize">
+                        {tx.reason === "job_refund" && (
+                          <RotateCcw className="h-3.5 w-3.5 text-[#168457]" />
+                        )}
+                        {tx.reason.replace(/_/g, " ")}
+                      </span>
+                      <span
+                        className={`font-mono text-sm font-bold tabular-nums ${
                           positive ? "text-[#168457]" : "text-[#181715]"
                         }`}
                       >
-                        {positive ? `+${tx.delta}` : tx.delta}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                        {positive ? `+${tx.delta}` : tx.delta} cr
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-[#5E5A53]">
+                      <span className="truncate max-w-[190px]">
+                        {tx.job_id || tx.external_payment_id || "—"}
+                      </span>
+                      <span>{new Date(tx.created_at).toLocaleDateString()}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Desktop Ledger Table (>=768px) */}
+            <div className="hidden md:block overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-[#181715]/10 font-mono text-[10px] uppercase tracking-wider text-[#5E5A53]">
+                    <th className="py-2.5 pr-4">Date</th>
+                    <th className="py-2.5 pr-4">Reason</th>
+                    <th className="py-2.5 pr-4">Reference</th>
+                    <th className="py-2.5 text-right">Delta</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#181715]/8">
+                  {filteredTx.map((tx) => {
+                    const positive = tx.delta >= 0;
+                    return (
+                      <tr key={tx.id}>
+                        <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53] whitespace-nowrap">
+                          {new Date(tx.created_at).toLocaleString()}
+                        </td>
+                        <td className="py-3 pr-4 font-medium text-[#181715]">
+                          <span className="inline-flex items-center gap-1.5">
+                            {tx.reason === "job_refund" && (
+                              <RotateCcw className="h-3 w-3 text-[#168457]" />
+                            )}
+                            {tx.reason.replace(/_/g, " ")}
+                          </span>
+                        </td>
+                        <td className="py-3 pr-4 font-mono text-[11px] text-[#5E5A53]">
+                          {tx.job_id || tx.external_payment_id || "—"}
+                        </td>
+                        <td
+                          className={`py-3 text-right font-mono font-bold tabular-nums ${
+                            positive ? "text-[#168457]" : "text-[#181715]"
+                          }`}
+                        >
+                          {positive ? `+${tx.delta}` : tx.delta}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </>
         )}
       </section>
     </div>

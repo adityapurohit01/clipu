@@ -283,7 +283,7 @@ export default function LandingPage() {
             <button
               type="button"
               onClick={() => setCurrency("INR")}
-              className={`rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
+              className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
                 currency === "INR"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53]"
@@ -294,7 +294,7 @@ export default function LandingPage() {
             <button
               type="button"
               onClick={() => setCurrency("USD")}
-              className={`rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
+              className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
                 currency === "USD"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53]"
@@ -341,7 +341,7 @@ export default function LandingPage() {
 
             <Link
               href={authenticated ? "/dashboard" : "/signup"}
-              className="clay-button clay-button-paper mt-6 w-full py-2.5 text-xs"
+              className="clay-button clay-button-paper mt-6 min-h-[44px] w-full py-2.5 text-xs"
             >
               Start Free
             </Link>
@@ -394,7 +394,7 @@ export default function LandingPage() {
 
                 <Link
                   href={authenticated ? `/billing?pack=${pack.code}` : "/signup"}
-                  className={`clay-button mt-6 w-full py-2.5 text-xs ${
+                  className={`clay-button mt-6 min-h-[44px] w-full py-2.5 text-xs ${
                     isFeatured ? "clay-button-rec" : "clay-button-paper"
                   }`}
                 >

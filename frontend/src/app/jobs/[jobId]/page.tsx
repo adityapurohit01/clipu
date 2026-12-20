@@ -8,20 +8,26 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
+  ChevronDown,
+  Clapperboard,
   Clock,
   Copy,
   Download,
   Edit3,
+  Eye,
   FileText,
   Film,
-  Image as ImageIcon,
   Loader2,
   Package,
+  Redo2,
   RefreshCw,
   RotateCcw,
+  ScanFace,
   Sliders,
-  Layers,
+  Sparkles,
   Trash2,
+  Type,
+  Undo2,
 } from "lucide-react";
 import {
   bakeClip,
@@ -34,14 +40,13 @@ import {
   fetchProtectedAssetUrl,
   formatCopyForInstagram,
   formatCopyForYouTube,
-  generateAiClipThumbnail,
+  getClipNleKitStatus,
   getJob,
   getTemplates,
   listBrandKits,
   listCustomFonts,
   listNotoEmojis,
   mediaUrl,
-  patchClipTextLayout,
   rerenderClipWithTemplate,
   updateClipManifestAndRerender,
   upgradeClipNleKit,
@@ -50,8 +55,13 @@ import {
 import { DepthPreviewPlayer } from "@/components/DepthPreviewPlayer";
 import { DepthStyleDrawer } from "@/components/DepthStyleDrawer";
 import { InteractiveItemKind } from "@/components/InteractiveStageOverlay";
+import { MobileClipSheet } from "@/components/MobileClipSheet";
+import { ProcessingStageTheater } from "@/components/ProcessingStageTheater";
+import { StudioExportPanel } from "@/components/StudioExportPanel";
+import { formatProcessDuration } from "@/lib/time";
 import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
 import { TranscriptConfidenceEditor } from "@/components/TranscriptConfidenceEditor";
+import { useClipStudioState } from "@/hooks/useClipStudioState";
 import { useAuth } from "@/lib/supabase";
 import {
   BrandKit,
@@ -59,18 +69,19 @@ import {
   ClipManifest,
   ClipSummary,
   CustomFontItem,
-  DepthHeroBeat,
   DepthRenderMode,
   EmojiOverlaySpec,
   HookBarLayout,
   HookBarStyle,
   JobRecord,
   MusicBedType,
+  NleKitStatusResponse,
   PolishFxConfig,
   TemplateMode,
-  TextLayoutConfig,
   WordItem,
 } from "@/types/manifest";
+
+type MobileTab = "clips" | "director" | "transcript" | "polish" | "export";
 
 function formatDurationMMSS(sec: number): string {
   const clamped = Math.min(180, Math.max(0, Math.round(sec)));
@@ -112,6 +123,10 @@ export default function JobStudioPage() {
   const [includeCredit, setIncludeCredit] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  // Mobile Studio Navigation State (<1024px)
+  const [mobileTab, setMobileTab] = useState<MobileTab>("director");
+  const [mobileClipSheetOpen, setMobileClipSheetOpen] = useState(false);
+
   const [hookDraft, setHookDraft] = useState("");
   const [rerenderingHook, setRerenderingHook] = useState(false);
   const [templateMode, setTemplateMode] = useState<TemplateMode>("single");
@@ -125,7 +140,7 @@ export default function JobStudioPage() {
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
-  // Sprint 3: Depth Preview & 5-Slider Drawer + Brand Kits + Pro NLE
+  // Depth Preview & 5-Slider Drawer + Brand Kits + Pro NLE
   const [templates, setTemplates] = useState<CaptionTemplateSpec[]>([]);
   const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
   const [customFonts, setCustomFonts] = useState<CustomFontItem[]>([]);
@@ -150,22 +165,20 @@ export default function JobStudioPage() {
     active_hex: "#FEF08A",
     outline: 4,
   });
-  const [heroBeatsDraft, setHeroBeatsDraft] = useState<DepthHeroBeat[]>([]);
   const [rerenderingDepth, setRerenderingDepth] = useState(false);
   const [unlockingNle, setUnlockingNle] = useState(false);
-  const [generatingAiThumb, setGeneratingAiThumb] = useState(false);
+  const [nleStatus, setNleStatus] = useState<NleKitStatusResponse | null>(null);
+  const nlePollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
   const [transcriptOpen, setTranscriptOpen] = useState(false);
-  const [manifestDraft, setManifestDraft] = useState<ClipManifest | null>(null);
   const [savingTranscript, setSavingTranscript] = useState(false);
 
   // Decoupled Live Interactive Drag-and-Slide Text Canvas & Deferred HD Bake
   const [interactiveEditMode, setInteractiveEditMode] = useState(false);
-  const [textLayoutDraft, setTextLayoutDraft] = useState<TextLayoutConfig | null>(null);
-  const [selectedCue, setSelectedCue] = useState<{ id: string; kind: InteractiveItemKind } | null>(null);
-  const [savingTextLayout, setSavingTextLayout] = useState(false);
-  const [textLayoutDirty, setTextLayoutDirty] = useState(false);
+  const [selectedCue, setSelectedCue] = useState<{ id: string; kind: InteractiveItemKind } | null>(
+    null
+  );
   const [bakingHd, setBakingHd] = useState(false);
-  const layoutSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -217,7 +230,7 @@ export default function JobStudioPage() {
           );
           if (already) continue;
           const blobUrl = await fetchProtectedAssetUrl(cf.file_url);
-          if (cancelled) return;
+          if (cancelled || !blobUrl) return;
           const face = new FontFace(cf.font_name, `url(${blobUrl})`);
           const loaded = await face.load();
           document.fonts.add(loaded);
@@ -242,10 +255,56 @@ export default function JobStudioPage() {
     return () => clearInterval(id);
   }, [job, loadJob]);
 
+  // Clean up NLE poll timer on unmount
+  useEffect(() => {
+    return () => {
+      if (nlePollTimerRef.current) clearInterval(nlePollTimerRef.current);
+    };
+  }, []);
+
   const clips: ClipSummary[] = job?.clips || [];
   const selectedClip: ClipSummary | null = clips[selectedIndex] ?? clips[0] ?? null;
+  const resolvedJobId = job?.id || job?.job_id || jobId;
+
+  const studioState = useClipStudioState({
+    jobId: resolvedJobId,
+    clipId: selectedClip?.clip_id || "",
+    initialTextLayout:
+      selectedClip?.text_layout || selectedClip?.manifest?.text_layout || null,
+    initialManifest: selectedClip?.manifest || null,
+    initialHeroBeats: selectedClip?.manifest?.depth_hero_beats || [],
+    initialRenderState: selectedClip?.render_state || "preview_ready",
+    clipKey: `${selectedClip?.clip_id || "none"}:${selectedClip?.render_version ?? 0}`,
+  });
+
+  const {
+    textLayoutDraft,
+    manifestDraft,
+    heroBeatsDraft,
+    renderState,
+    setRenderState,
+    savingTextLayout,
+    textLayoutDirty,
+    setTextLayoutDirty,
+    showPersonMap,
+    setShowPersonMap,
+    canUndo,
+    canRedo,
+    undo,
+    redo,
+    beginDragGesture,
+    endDragGesture,
+    updateTextLayout,
+    updateManifest,
+    updateHeroBeats,
+  } = studioState;
 
   useEffect(() => {
+    if (nlePollTimerRef.current) {
+      clearInterval(nlePollTimerRef.current);
+      nlePollTimerRef.current = null;
+    }
+    setNleStatus(null);
     if (selectedClip) {
       setHookDraft(selectedClip.on_screen_hook || selectedClip.hook_title || "");
       const tpl =
@@ -276,13 +335,8 @@ export default function JobStudioPage() {
       setHeroScale(selectedClip.manifest?.hero_scale ?? 1.0);
       setFeather(selectedClip.manifest?.matte_feather_px ?? 1.5);
       setChoke(selectedClip.manifest?.matte_choke_px ?? 0);
-      setHeroBeatsDraft(selectedClip.manifest?.depth_hero_beats || []);
+
       const tl = selectedClip.text_layout || selectedClip.manifest?.text_layout || null;
-      setTextLayoutDraft(tl);
-      setTextLayoutDirty(false);
-      setManifestDraft(
-        selectedClip.manifest ? structuredClone(selectedClip.manifest) : null
-      );
       if (tl?.foreground_cues?.length) {
         setSelectedCue({ id: tl.foreground_cues[0].id, kind: "fg" });
       } else if (tl?.depth_beats?.length) {
@@ -290,7 +344,10 @@ export default function JobStudioPage() {
       } else {
         setSelectedCue(null);
       }
-      const ov = (selectedClip.manifest?.captions?.template_overrides || {}) as Record<string, unknown>;
+      const ov = (selectedClip.manifest?.captions?.template_overrides || {}) as Record<
+        string,
+        unknown
+      >;
       setBrandOverrides({
         font_name: typeof ov.font_name === "string" ? ov.font_name : "Anton",
         primary_hex: typeof ov.primary_hex === "string" ? ov.primary_hex : "#FFFFFF",
@@ -309,6 +366,7 @@ export default function JobStudioPage() {
   // Arrow Left / Right filmstrip keyboard navigation
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.metaKey || e.ctrlKey) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (clips.length <= 1) return;
@@ -331,25 +389,6 @@ export default function JobStudioPage() {
     setTimeout(() => setCopiedKey(null), 1600);
   }
 
-  function scheduleTextLayoutSave(nextLayout: TextLayoutConfig) {
-    setTextLayoutDraft(nextLayout);
-    setTextLayoutDirty(true);
-    if (layoutSaveTimerRef.current) clearTimeout(layoutSaveTimerRef.current);
-    if (!job || !selectedClip) return;
-    const jidLocal = job.id || job.job_id || jobId;
-    const cidLocal = selectedClip.clip_id;
-    layoutSaveTimerRef.current = setTimeout(async () => {
-      setSavingTextLayout(true);
-      try {
-        await patchClipTextLayout(jidLocal, cidLocal, nextLayout);
-      } catch {
-        // Non-blocking save; Bake HD sends full draft anyway
-      } finally {
-        setSavingTextLayout(false);
-      }
-    }, 350);
-  }
-
   function handleUpdateCuePosition(
     id: string,
     kind: InteractiveItemKind,
@@ -358,36 +397,60 @@ export default function JobStudioPage() {
   ) {
     if (!textLayoutDraft) return;
     if (kind === "fg") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        foreground_cues: textLayoutDraft.foreground_cues.map((c) =>
-          c.id === id ? { ...c, x_px: xPx, y_px: yPx, is_user_overridden: true } : c
-        ),
-      });
+      updateTextLayout(
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                foreground_cues: prev.foreground_cues.map((c) =>
+                  c.id === id ? { ...c, x_px: xPx, y_px: yPx, is_user_overridden: true } : c
+                ),
+              }
+            : prev,
+        { isDragging: true }
+      );
     } else if (kind === "depth") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        depth_beats: textLayoutDraft.depth_beats.map((b) =>
-          b.id === id ? { ...b, x_px: xPx, y_px: yPx, is_user_overridden: true } : b
-        ),
-      });
+      updateTextLayout(
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                depth_beats: prev.depth_beats.map((b) =>
+                  b.id === id ? { ...b, x_px: xPx, y_px: yPx, is_user_overridden: true } : b
+                ),
+              }
+            : prev,
+        { isDragging: true }
+      );
     } else if (kind === "hook" && textLayoutDraft.hook_bar) {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        hook_bar: {
-          ...textLayoutDraft.hook_bar,
-          x_px: xPx,
-          y_px: yPx,
-          is_user_overridden: true,
-        },
-      });
+      updateTextLayout(
+        (prev) =>
+          prev && prev.hook_bar
+            ? {
+                ...prev,
+                hook_bar: {
+                  ...prev.hook_bar,
+                  x_px: xPx,
+                  y_px: yPx,
+                  is_user_overridden: true,
+                },
+              }
+            : prev,
+        { isDragging: true }
+      );
     } else if (kind === "emoji") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        emoji_overlays: (textLayoutDraft.emoji_overlays || []).map((em) =>
-          em.id === id ? { ...em, x_px: xPx, y_px: yPx, is_user_overridden: true } : em
-        ),
-      });
+      updateTextLayout(
+        (prev) =>
+          prev
+            ? {
+                ...prev,
+                emoji_overlays: (prev.emoji_overlays || []).map((em) =>
+                  em.id === id ? { ...em, x_px: xPx, y_px: yPx, is_user_overridden: true } : em
+                ),
+              }
+            : prev,
+        { isDragging: true }
+      );
     }
   }
 
@@ -408,101 +471,156 @@ export default function JobStudioPage() {
   }) {
     if (!textLayoutDraft || !selectedCue) return;
     if (selectedCue.kind === "fg") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        foreground_cues: textLayoutDraft.foreground_cues.map((c) => {
-          if (c.id !== selectedCue.id) return c;
-          if (patch.resetToAi) {
-            return {
-              ...c,
-              x_px: c.ai_x_px,
-              y_px: c.ai_y_px,
-              scale: 1.0,
-              rotation_deg: 0.0,
-              is_user_overridden: false,
-            };
-          }
-          return {
-            ...c,
-            ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
-            ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
-            ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
-            ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
-            ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
-            is_user_overridden: true,
-          };
-        }),
-      });
-    } else if (selectedCue.kind === "depth") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        depth_beats: textLayoutDraft.depth_beats.map((b) => {
-          if (b.id !== selectedCue.id) return b;
-          if (patch.resetToAi) {
-            return {
-              ...b,
-              x_px: b.ai_x_px,
-              y_px: b.ai_y_px,
-              scale: 1.0,
-              rotation_deg: 0.0,
-              is_user_overridden: false,
-            };
-          }
-          return {
-            ...b,
-            ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
-            ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
-            ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
-            ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
-            ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
-            is_user_overridden: true,
-          };
-        }),
-      });
-    } else if (selectedCue.kind === "hook" && textLayoutDraft.hook_bar) {
-      const hb = textLayoutDraft.hook_bar;
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        hook_bar: patch.resetToAi
+      updateTextLayout((prev) =>
+        prev
           ? {
-              ...hb,
+              ...prev,
+              foreground_cues: prev.foreground_cues.map((c) => {
+                if (c.id !== selectedCue.id) return c;
+                if (patch.resetToAi) {
+                  return {
+                    ...c,
+                    x_px: c.ai_x_px,
+                    y_px: c.ai_y_px,
+                    scale: 1.0,
+                    rotation_deg: 0.0,
+                    is_user_overridden: false,
+                  };
+                }
+                return {
+                  ...c,
+                  ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+                  ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+                  ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+                  ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+                  ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
+                  is_user_overridden: true,
+                };
+              }),
+            }
+          : prev
+      );
+    } else if (selectedCue.kind === "depth") {
+      updateTextLayout((prev) =>
+        prev
+          ? {
+              ...prev,
+              depth_beats: prev.depth_beats.map((b) => {
+                if (b.id !== selectedCue.id) return b;
+                if (patch.resetToAi) {
+                  return {
+                    ...b,
+                    x_px: b.ai_x_px,
+                    y_px: b.ai_y_px,
+                    scale: 1.0,
+                    rotation_deg: 0.0,
+                    is_user_overridden: false,
+                  };
+                }
+                return {
+                  ...b,
+                  ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+                  ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+                  ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+                  ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+                  ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
+                  is_user_overridden: true,
+                };
+              }),
+            }
+          : prev
+      );
+    } else if (selectedCue.kind === "hook" && textLayoutDraft.hook_bar) {
+      if (patch.title !== undefined) {
+        setHookDraft(patch.title);
+      }
+      updateTextLayout((prev) => {
+        if (!prev?.hook_bar) return prev;
+        const hb = prev.hook_bar;
+        return {
+          ...prev,
+          hook_bar: patch.resetToAi
+            ? {
+                ...hb,
+                x_px: 540,
+                y_px: 330,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                is_user_overridden: false,
+              }
+            : {
+                ...hb,
+                ...(patch.kicker !== undefined ? { kicker: patch.kicker } : {}),
+                ...(patch.title !== undefined ? { title: patch.title } : {}),
+                ...(patch.hookStyle !== undefined ? { style: patch.hookStyle } : {}),
+                ...(patch.hookEnabled !== undefined ? { enabled: patch.hookEnabled } : {}),
+                ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
+                ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+                ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+                ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+                is_user_overridden: true,
+              },
+        };
+      });
+    } else if (selectedCue.kind === "emoji") {
+      updateTextLayout((prev) =>
+        prev
+          ? {
+              ...prev,
+              emoji_overlays: (prev.emoji_overlays || []).map((em) =>
+                em.id === selectedCue.id
+                  ? {
+                      ...em,
+                      ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+                      ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+                      ...(patch.size_px !== undefined ? { size_px: patch.size_px } : {}),
+                      ...(patch.start_sec !== undefined ? { start_sec: patch.start_sec } : {}),
+                      ...(patch.end_sec !== undefined ? { end_sec: patch.end_sec } : {}),
+                      is_user_overridden: true,
+                    }
+                  : em
+              ),
+            }
+          : prev
+      );
+    }
+  }
+
+  function handleResetStagePositions() {
+    if (!textLayoutDraft) return;
+    updateTextLayout((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        foreground_cues: prev.foreground_cues.map((c) => ({
+          ...c,
+          x_px: c.ai_x_px,
+          y_px: c.ai_y_px,
+          scale: 1.0,
+          rotation_deg: 0.0,
+          is_user_overridden: false,
+        })),
+        depth_beats: prev.depth_beats.map((b) => ({
+          ...b,
+          x_px: b.ai_x_px,
+          y_px: b.ai_y_px,
+          scale: 1.0,
+          rotation_deg: 0.0,
+          is_user_overridden: false,
+        })),
+        hook_bar: prev.hook_bar
+          ? {
+              ...prev.hook_bar,
               x_px: 540,
               y_px: 330,
               scale: 1.0,
               rotation_deg: 0.0,
               is_user_overridden: false,
             }
-          : {
-              ...hb,
-              ...(patch.kicker !== undefined ? { kicker: patch.kicker } : {}),
-              ...(patch.title !== undefined ? { title: patch.title } : {}),
-              ...(patch.hookStyle !== undefined ? { style: patch.hookStyle } : {}),
-              ...(patch.hookEnabled !== undefined ? { enabled: patch.hookEnabled } : {}),
-              ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
-              ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
-              ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
-              ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
-              is_user_overridden: true,
-            },
-      });
-    } else if (selectedCue.kind === "emoji") {
-      scheduleTextLayoutSave({
-        ...textLayoutDraft,
-        emoji_overlays: (textLayoutDraft.emoji_overlays || []).map((em) =>
-          em.id === selectedCue.id
-            ? {
-                ...em,
-                ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
-                ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
-                ...(patch.size_px !== undefined ? { size_px: patch.size_px } : {}),
-                ...(patch.start_sec !== undefined ? { start_sec: patch.start_sec } : {}),
-                ...(patch.end_sec !== undefined ? { end_sec: patch.end_sec } : {}),
-                is_user_overridden: true,
-              }
-            : em
-        ),
-      });
-    }
+          : prev.hook_bar,
+      };
+    });
+    setToast("Reset overlay positions to AI placement.");
   }
 
   function handleSelectOrEnableHookBar() {
@@ -511,7 +629,10 @@ export default function JobStudioPage() {
       const nextHb: HookBarLayout = {
         enabled: true,
         kicker: (job?.source_channel_name || "HIGHLIGHT").slice(0, 24).toUpperCase(),
-        title: (selectedClip.on_screen_hook || selectedClip.hook_title || "Watch this").slice(0, 65),
+        title: (selectedClip.on_screen_hook || selectedClip.hook_title || "Watch this").slice(
+          0,
+          65
+        ),
         x_px: 540,
         y_px: 330,
         scale: 1.0,
@@ -519,17 +640,16 @@ export default function JobStudioPage() {
         style: "shamani_dark",
         is_user_overridden: true,
       };
-      scheduleTextLayoutSave({ ...textLayoutDraft, hook_bar: nextHb });
+      updateTextLayout((prev) => (prev ? { ...prev, hook_bar: nextHb } : prev));
     }
     setSelectedCue({ id: "hook_bar", kind: "hook" });
   }
 
   function handleToggleProgressBar() {
     if (!textLayoutDraft) return;
-    scheduleTextLayoutSave({
-      ...textLayoutDraft,
-      progress_bar_enabled: !(textLayoutDraft.progress_bar_enabled ?? true),
-    });
+    updateTextLayout((prev) =>
+      prev ? { ...prev, progress_bar_enabled: !(prev.progress_bar_enabled ?? true) } : prev
+    );
   }
 
   function handleAddEmojiOverlay(shortcode: string) {
@@ -548,17 +668,19 @@ export default function JobStudioPage() {
       size_px: 96,
       is_user_overridden: true,
     };
-    scheduleTextLayoutSave({
-      ...textLayoutDraft,
-      emoji_overlays: [...(textLayoutDraft.emoji_overlays || []), newEmoji],
-    });
+    updateTextLayout((prev) =>
+      prev ? { ...prev, emoji_overlays: [...(prev.emoji_overlays || []), newEmoji] } : prev
+    );
     setSelectedCue({ id: newEmoji.id, kind: "emoji" });
   }
 
   function handleRemoveEmojiOverlay(id: string) {
     if (!textLayoutDraft) return;
-    const remaining = (textLayoutDraft.emoji_overlays || []).filter((e) => e.id !== id);
-    scheduleTextLayoutSave({ ...textLayoutDraft, emoji_overlays: remaining });
+    updateTextLayout((prev) =>
+      prev
+        ? { ...prev, emoji_overlays: (prev.emoji_overlays || []).filter((e) => e.id !== id) }
+        : prev
+    );
     setSelectedCue(null);
   }
 
@@ -579,7 +701,12 @@ export default function JobStudioPage() {
     setCustomFonts((prev) => prev.filter((f) => f.id !== fontId));
     setBrandOverrides((prev) =>
       prev.custom_font_id === fontId
-        ? { ...prev, custom_font_id: undefined, custom_font_object_key: undefined, font_name: "Anton" }
+        ? {
+            ...prev,
+            custom_font_id: undefined,
+            custom_font_object_key: undefined,
+            font_name: "Anton",
+          }
         : prev
     );
     setToast("Custom font deleted.");
@@ -587,34 +714,37 @@ export default function JobStudioPage() {
 
   function handleUpdatePolishFx(patch: Partial<PolishFxConfig>) {
     if (!textLayoutDraft) return;
-    const prevFx: PolishFxConfig = textLayoutDraft.fx || {
-      enable_dynamic_zooms: true,
-      enable_sfx: true,
-      music_bed: "none",
-      enable_broll: false,
-    };
-    scheduleTextLayoutSave({
-      ...textLayoutDraft,
-      fx: { ...prevFx, ...patch },
+    updateTextLayout((prev) => {
+      if (!prev) return prev;
+      const prevFx: PolishFxConfig = prev.fx || {
+        enable_dynamic_zooms: true,
+        enable_sfx: true,
+        music_bed: "none",
+        enable_broll: false,
+      };
+      return { ...prev, fx: { ...prevFx, ...patch } };
     });
   }
 
   function handleRemoveBrollBeat(beatId: string) {
     if (!textLayoutDraft) return;
-    scheduleTextLayoutSave({
-      ...textLayoutDraft,
-      broll_beats: (textLayoutDraft.broll_beats || []).filter((b) => b.id !== beatId),
-    });
+    updateTextLayout((prev) =>
+      prev
+        ? { ...prev, broll_beats: (prev.broll_beats || []).filter((b) => b.id !== beatId) }
+        : prev
+    );
   }
 
   async function handleBakeHd() {
     if (!job || !selectedClip) return;
     setBakingHd(true);
+    setRenderState("baking");
     setToast(null);
     try {
       const jidLocal = job.id || job.job_id || jobId;
       const res = await bakeClip(jidLocal, selectedClip.clip_id, textLayoutDraft);
       setTextLayoutDirty(false);
+      setRenderState(res.render_state || "baked_current");
       await loadJob();
       setInteractiveEditMode(false);
       const modeLabel = res.used_fast_bake
@@ -624,30 +754,59 @@ export default function JobStudioPage() {
         : "Full HD Render";
       setToast(`${modeLabel} complete (v${res.render_version}).`);
     } catch (err) {
+      setRenderState("bake_failed");
       setToast(err instanceof Error ? err.message : "Failed to bake HD clip");
     } finally {
       setBakingHd(false);
     }
   }
 
-  async function handleGenerateAiThumbnail() {
-    if (!job || !selectedClip) return;
-    setGeneratingAiThumb(true);
-    setToast(null);
-    try {
-      const jidLocal = job.id || job.job_id || jobId;
-      const res = await generateAiClipThumbnail(jidLocal, selectedClip.clip_id, {
-        headline_override: hookDraft.trim() || undefined,
-      });
-      setStageView("thumb_text");
-      await loadJob();
-      setToast(
-        `AI Thumbnail #${res.ai_generation_count} ready (${res.model_used} · ${res.remaining_for_clip} left for this clip).`
-      );
-    } catch (err) {
-      setToast(err instanceof Error ? err.message : "AI thumbnail generation failed");
-    } finally {
-      setGeneratingAiThumb(false);
+  function buildMergedManifest(baseManifest?: ClipManifest | null): ClipManifest {
+    const base = (baseManifest || manifestDraft || selectedClip!.manifest) as ClipManifest;
+    const mergedOverrides: Record<string, unknown> = {
+      ...(base?.captions?.template_overrides || {}),
+      ...brandOverrides,
+    };
+    if (selectedTemplateId === "monument_kumar_depth") {
+      mergedOverrides.variant = selectedVariant;
+    }
+    return {
+      ...base,
+      depth_render_mode: depthRenderMode,
+      hero_y_offset: heroYOffset,
+      hero_scale: heroScale,
+      matte_choke_px: choke,
+      matte_feather_px: feather,
+      depth_hero_beats: heroBeatsDraft,
+      ...(textLayoutDraft ? { text_layout: textLayoutDraft } : {}),
+      captions: {
+        ...base.captions,
+        template_id: selectedTemplateId,
+        template_overrides: mergedOverrides,
+      },
+    };
+  }
+
+  function applyReturnedManifestState(returned?: ClipManifest | null, nextRenderState?: string) {
+    if (nextRenderState) {
+      setRenderState(nextRenderState);
+    }
+    if (!returned) return;
+    updateManifest(returned, { recordHistory: false });
+    if (returned.depth_render_mode) {
+      setDepthRenderMode(returned.depth_render_mode);
+    }
+    if (typeof returned.hero_y_offset === "number") {
+      setHeroYOffset(returned.hero_y_offset);
+    }
+    if (typeof returned.hero_scale === "number") {
+      setHeroScale(returned.hero_scale);
+    }
+    if (typeof returned.matte_feather_px === "number") {
+      setFeather(returned.matte_feather_px);
+    }
+    if (typeof returned.matte_choke_px === "number") {
+      setChoke(returned.matte_choke_px);
     }
   }
 
@@ -656,14 +815,16 @@ export default function JobStudioPage() {
     setRerenderingHook(true);
     setToast(null);
     try {
-      const updatedManifest = {
-        ...selectedClip.manifest,
+      const merged = buildMergedManifest();
+      const updatedManifest: ClipManifest = {
+        ...merged,
         on_screen_hook: hookDraft.trim(),
-        hook_title: hookDraft.trim() || selectedClip.manifest.hook_title,
+        hook_title: hookDraft.trim() || merged.hook_title,
         show_hook_banner: Boolean(hookDraft.trim()),
       };
       const jid = job.id || job.job_id || jobId;
-      await updateClipManifestAndRerender(jid, selectedClip.clip_id, updatedManifest);
+      const res = await updateClipManifestAndRerender(jid, selectedClip.clip_id, updatedManifest);
+      applyReturnedManifestState(res.manifest ?? updatedManifest, res.render_state || "baked_current");
       await loadJob();
       setToast("On-screen hook saved and clip re-rendered.");
     } catch (err) {
@@ -732,42 +893,82 @@ export default function JobStudioPage() {
     }
   }
 
-  async function handleUnlockAndDownloadNle() {
+  // Async Pro NLE Kit (POST /nle-kit -> 202 Accepted -> Poll /nle-kit/status every 2s)
+  async function handleStartOrDownloadNle() {
     if (!job || !selectedClip) return;
     const jidLocal = job.id || job.job_id || jobId;
-    if (selectedClip.nle_unlocked) {
-      await handleDownloadZip(true);
-      return;
-    }
+    const cidLocal = selectedClip.clip_id;
     setUnlockingNle(true);
     setToast(null);
     try {
-      const res = await upgradeClipNleKit(jidLocal, selectedClip.clip_id);
-      await loadJob();
-      await refreshBilling();
-      setToast(
-        res.credits_charged > 0
-          ? `Pro NLE Kit unlocked (-${res.credits_charged} credits). Downloading ZIP…`
-          : "Pro NLE Kit ready. Downloading ZIP…"
-      );
-      await downloadExportKitZip(jidLocal, selectedClip.clip_id, undefined, true);
+      const res = await upgradeClipNleKit(jidLocal, cidLocal);
+      if (res.status === "ready") {
+        await loadJob();
+        await refreshBilling();
+        setToast(
+          res.credits_charged > 0
+            ? `Pro NLE Kit unlocked (-${res.credits_charged} credits). Downloading ZIP…`
+            : "Pro NLE Kit ready. Downloading ZIP…"
+        );
+        await downloadExportKitZip(jidLocal, cidLocal, undefined, true);
+        setUnlockingNle(false);
+        return;
+      }
+
+      setNleStatus({
+        job_id: jidLocal,
+        clip_id: cidLocal,
+        status: "processing",
+        nle_unlocked: res.nle_unlocked,
+        nle_built_revision: 0,
+        credits_charged: res.credits_charged,
+        progress_pct: 5,
+        message: "Generating luma matte…",
+        bundle_url: res.bundle_url,
+        files: res.files,
+      });
+
+      if (nlePollTimerRef.current) clearInterval(nlePollTimerRef.current);
+      nlePollTimerRef.current = setInterval(async () => {
+        try {
+          const st = await getClipNleKitStatus(jidLocal, cidLocal);
+          setNleStatus(st);
+          if (st.status === "ready") {
+            if (nlePollTimerRef.current) {
+              clearInterval(nlePollTimerRef.current);
+              nlePollTimerRef.current = null;
+            }
+            setUnlockingNle(false);
+            await loadJob();
+            await refreshBilling();
+            setToast("Pro NLE Kit ready! Downloading ZIP…");
+            await downloadExportKitZip(jidLocal, cidLocal, undefined, true);
+          } else if (st.status === "failed") {
+            if (nlePollTimerRef.current) {
+              clearInterval(nlePollTimerRef.current);
+              nlePollTimerRef.current = null;
+            }
+            setUnlockingNle(false);
+            setToast(st.error || "Pro NLE Kit generation failed.");
+          }
+        } catch {
+          // Keep polling on transient error
+        }
+      }, 2000);
     } catch (err) {
-      setToast(err instanceof Error ? err.message : "Failed to unlock Pro NLE Kit");
-    } finally {
       setUnlockingNle(false);
+      setToast(err instanceof Error ? err.message : "Failed to unlock Pro NLE Kit");
     }
   }
 
   function handleToggleBeatWord(w: WordItem) {
     const startKey = Math.round(w.start * 10);
-    setHeroBeatsDraft((prev) => {
+    updateHeroBeats((prev) => {
       const idx = prev.findIndex((b) => Math.round(b.start_sec * 10) === startKey);
       if (idx >= 0) {
         return prev.filter((_, i) => i !== idx);
       }
-      if (prev.length >= 6) {
-        return prev;
-      }
+      if (prev.length >= 6) return prev;
       return [
         ...prev,
         {
@@ -782,7 +983,7 @@ export default function JobStudioPage() {
   }
 
   function handleToggleExistingBeat(idx: number) {
-    setHeroBeatsDraft((prev) =>
+    updateHeroBeats((prev) =>
       prev.map((b, i) => (i === idx ? { ...b, promote_to_front: !b.promote_to_front } : b))
     );
   }
@@ -812,28 +1013,17 @@ export default function JobStudioPage() {
     setToast(null);
     try {
       const jidLocal = job.id || job.job_id || jobId;
-      const mergedOverrides: Record<string, unknown> = {
-        ...(selectedClip.manifest?.captions?.template_overrides || {}),
-        ...brandOverrides,
-      };
-      if (selectedTemplateId === "monument_kumar_depth") {
-        mergedOverrides.variant = selectedVariant;
-      }
-      const updatedManifest = {
-        ...selectedClip.manifest,
-        depth_render_mode: depthRenderMode,
-        hero_y_offset: heroYOffset,
-        hero_scale: heroScale,
-        matte_choke_px: choke,
-        matte_feather_px: feather,
-        depth_hero_beats: heroBeatsDraft,
-        captions: {
-          ...selectedClip.manifest.captions,
-          template_id: selectedTemplateId,
-          template_overrides: mergedOverrides,
-        },
-      };
-      await updateClipManifestAndRerender(jidLocal, selectedClip.clip_id, updatedManifest, true);
+      const updatedManifest = buildMergedManifest();
+      const res = await updateClipManifestAndRerender(
+        jidLocal,
+        selectedClip.clip_id,
+        updatedManifest,
+        true
+      );
+      applyReturnedManifestState(
+        res.manifest ?? updatedManifest,
+        res.render_state || "baked_current"
+      );
       await loadJob();
       setToast("Depth & Brand Kit overrides burned into HD MP4.");
     } catch (err) {
@@ -849,18 +1039,21 @@ export default function JobStudioPage() {
     setToast(null);
     try {
       const jidLocal = job.id || job.job_id || jobId;
-      await updateClipManifestAndRerender(
+      const updatedManifest = buildMergedManifest(manifestDraft);
+      const res = await updateClipManifestAndRerender(
         jidLocal,
         selectedClip.clip_id,
-        manifestDraft,
+        updatedManifest,
         true
+      );
+      applyReturnedManifestState(
+        res.manifest ?? updatedManifest,
+        res.render_state || "baked_current"
       );
       await loadJob();
       setToast("Transcript edits & Trim-by-Text applied to HD video.");
     } catch (err) {
-      setToast(
-        err instanceof Error ? err.message : "Failed to re-render transcript edits"
-      );
+      setToast(err instanceof Error ? err.message : "Failed to re-render transcript edits");
     } finally {
       setSavingTranscript(false);
     }
@@ -901,7 +1094,7 @@ export default function JobStudioPage() {
           <p className="font-display text-lg font-bold text-[#181715]">
             {errorMsg || "Job not found"}
           </p>
-          <Link href="/dashboard" className="clay-button clay-button-paper px-5 py-2.5 text-xs">
+          <Link href="/dashboard" className="clay-button clay-button-paper min-h-[44px] px-5 py-2.5 text-xs">
             <ArrowLeft className="h-3.5 w-3.5" />
             Back to Studio
           </Link>
@@ -917,6 +1110,9 @@ export default function JobStudioPage() {
   const pct = Math.min(100, Math.max(0, Math.round(job.progress || 0)));
   const isExpired = Boolean(job.assets_expired || selectedClip?.assets_expired);
   const expText = expiryLabel(job.expires_at, isExpired);
+  const processTimeText = !isActive
+    ? formatProcessDuration(job.created_at, job.updated_at)
+    : null;
   const titleText =
     job.source_title ||
     job.source_metadata?.source_title ||
@@ -925,17 +1121,17 @@ export default function JobStudioPage() {
     job.source_value ||
     jid;
 
-  const activeVideoUrl = mediaUrl(
-    selectedClip?.preview_video_url || selectedClip?.video_url
-  );
+  const rawVideoUrl = mediaUrl(selectedClip?.preview_video_url || selectedClip?.video_url);
+  const rv = selectedClip?.render_version || 1;
+  const activeVideoUrl = rawVideoUrl
+    ? `${rawVideoUrl}${rawVideoUrl.includes("?") ? "&" : "?"}rv=${rv}`
+    : "";
   const activeCleanVideoUrl = mediaUrl(selectedClip?.preview_clean_video_url);
   const activeDepthProxyUrl = mediaUrl(
     selectedClip?.preview_depth_proxy_url || selectedClip?.depth_proxy_url
   );
   const activeSceneLayoutMap =
-    selectedClip?.scene_layout_map ||
-    selectedClip?.manifest?.scene_layout_map ||
-    null;
+    selectedClip?.scene_layout_map || selectedClip?.manifest?.scene_layout_map || null;
   const activeSelectedCueObj =
     selectedCue && (selectedCue.kind === "fg" || selectedCue.kind === "depth")
       ? selectedCue.kind === "fg"
@@ -949,11 +1145,8 @@ export default function JobStudioPage() {
       ? (textLayoutDraft?.emoji_overlays || []).find((e) => e.id === selectedCue.id) || null
       : null;
   const activePlan =
-    selectedClip?.template_plan ||
-    selectedClip?.manifest?.captions?.template_plan ||
-    null;
-  const activeDepthTplId =
-    activePlan?.depth_beats?.[0]?.template_id || selectedTemplateId;
+    selectedClip?.template_plan || selectedClip?.manifest?.captions?.template_plan || null;
+  const activeDepthTplId = activePlan?.depth_beats?.[0]?.template_id || selectedTemplateId;
   const activeTemplateSpec =
     templates.find((t) => t.template_id === activeDepthTplId) ||
     templates.find((t) => t.template_id === selectedTemplateId) ||
@@ -975,6 +1168,16 @@ export default function JobStudioPage() {
       selectedClip?.thumb_clean_url ||
       selectedClip?.thumbnail_clean_url
   );
+  const isWatermarkedClip = Boolean(
+    selectedClip?.is_watermarked ?? selectedClip?.watermark ?? job.is_watermarked
+  );
+  const watermarkRect =
+    selectedClip?.watermark_rect || textLayoutDraft?.watermark_rect || null;
+  const confidenceAvailable = Boolean(
+    selectedClip?.confidence_available ??
+      manifestDraft?.captions?.confidence_available ??
+      false
+  );
 
   const ytCopy = selectedClip ? formatCopyForYouTube(selectedClip, includeCredit) : null;
   const igCopy = selectedClip ? formatCopyForInstagram(selectedClip, includeCredit) : "";
@@ -982,177 +1185,1187 @@ export default function JobStudioPage() {
     (selectedClip?.scraped_tags_used || []).map((t) => t.toLowerCase())
   );
 
-  return (
-    <div className="mx-auto max-w-7xl space-y-5 sm:space-y-6 px-3 sm:px-6 pt-5 sm:pt-6 pb-24 md:pb-16">
-      {/* Top Breadcrumb & Job Status Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 w-full sm:w-auto">
-          <Link
-            href="/dashboard"
-            className="clay-pill shrink-0 min-h-[36px] px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-[#181715]"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" />
-            Studio
-          </Link>
-          <div className="min-w-0 flex-1">
-            <h1 className="font-display text-base sm:text-lg font-bold text-[#181715] truncate max-w-full sm:max-w-xl">
-              {titleText}
-            </h1>
-            <p className="font-mono text-[11px] text-[#5E5A53]">
-              {jid} • {job.credits_reserved ?? 0} cr •{" "}
-              {job.is_watermarked ? "Watermark (Free)" : "Clean 1080p HD"}
-            </p>
-          </div>
-        </div>
+  // Shared Interactive Cue Controls Block (used in Desktop Stage & Mobile Polish tab)
+  const interactiveCueControls = !isExpired && interactiveEditMode && textLayoutDraft && (
+    <div className="w-full rounded-2xl bg-[#23211E] border border-white/10 p-3.5 space-y-3 text-[#FCFBF8]">
+      <div className="flex items-center justify-between text-[11px]">
+        <span className="font-mono font-semibold text-[#FEF08A]">
+          {selectedCue
+            ? selectedCue.kind === "depth"
+              ? `Depth Beat (${selectedCue.id})`
+              : selectedCue.kind === "hook"
+                ? "Top Hook Bar"
+                : selectedCue.kind === "emoji"
+                  ? `Emoji (${activeSelectedEmoji?.shortcode || selectedCue.id})`
+                  : `Caption (${selectedCue.id})`
+            : "Tap text, hook bar, or emoji"}
+        </span>
+        <span className="font-mono text-[10px] text-[#FCFBF8]/65">
+          {savingTextLayout ? "Saving…" : textLayoutDirty ? "Layout ready to bake" : "Saved"}
+        </span>
+      </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {job.credits_refunded && (
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-xs font-semibold text-[#168457]">
-              <RotateCcw className="h-3.5 w-3.5" />
-              Credits Refunded
-            </span>
-          )}
-          {expText && (
-            <span
-              className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-xs font-medium ${
-                isExpired
-                  ? "bg-[#E54826]/15 text-[#E54826]"
-                  : "bg-[#EAE5DC] text-[#5E5A53]"
+      <div className="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          onClick={handleSelectOrEnableHookBar}
+          className={`min-h-[44px] lg:min-h-0 rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+            selectedCue?.kind === "hook"
+              ? "bg-[#E54826] text-white"
+              : "bg-white/10 text-[#FCFBF8]/80 hover:bg-white/20"
+          }`}
+        >
+          Hook Bar
+        </button>
+        <button
+          type="button"
+          onClick={handleToggleProgressBar}
+          className={`min-h-[44px] lg:min-h-0 rounded-lg px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+            (textLayoutDraft.progress_bar_enabled ?? true)
+              ? "bg-[#168457] text-white"
+              : "bg-white/10 text-[#FCFBF8]/65 hover:bg-white/20"
+          }`}
+        >
+          Progress {(textLayoutDraft.progress_bar_enabled ?? true) ? "ON" : "OFF"}
+        </button>
+        {notoEmojis.length > 0 && (
+          <select
+            value=""
+            onChange={(e) => {
+              if (e.target.value) handleAddEmojiOverlay(e.target.value);
+            }}
+            aria-label="Add Noto Color Emoji PNG"
+            className="min-h-[44px] lg:min-h-0 rounded-lg bg-white/10 px-2.5 py-1 font-mono text-base sm:text-[11px] text-[#FCFBF8] outline-none hover:bg-white/20"
+          >
+            <option value="" className="bg-[#171614]">
+              + Add Emoji PNG…
+            </option>
+            {notoEmojis.slice(0, 30).map((em) => (
+              <option key={em.shortcode} value={em.shortcode} className="bg-[#171614]">
+                {em.shortcode}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+
+      {(textLayoutDraft.emoji_overlays?.length || 0) > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {(textLayoutDraft.emoji_overlays || []).map((em) => (
+            <button
+              key={em.id}
+              type="button"
+              onClick={() => setSelectedCue({ id: em.id, kind: "emoji" })}
+              className={`inline-flex min-h-[44px] lg:min-h-0 items-center gap-1 rounded-lg px-2.5 py-1 font-mono text-[10px] ${
+                selectedCue?.id === em.id
+                  ? "bg-[#FEF08A]/25 text-[#FEF08A] ring-1 ring-[#FEF08A]/60"
+                  : "bg-white/10 text-[#FCFBF8]/80"
               }`}
             >
-              <Clock className="h-3.5 w-3.5" />
-              {expText}
+              <img
+                src={emojiPngUrl(em.shortcode)}
+                alt={em.shortcode}
+                className="h-3.5 w-3.5 object-contain"
+              />
+              {em.start_sec.toFixed(1)}s
+            </button>
+          ))}
+        </div>
+      )}
+
+      {activeSelectedCueObj && (
+        <div className="space-y-2.5 text-xs">
+          <input
+            type="text"
+            value={activeSelectedCueObj.lines.join(" | ")}
+            onChange={(e) =>
+              handleUpdateSelectedCueProps({
+                lines: e.target.value
+                  .split("|")
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              })
+            }
+            placeholder="Line 1 | Line 2"
+            className="w-full min-h-[44px] lg:min-h-0 rounded-xl bg-[#171614] border border-white/15 px-3 py-1.5 text-base sm:text-xs text-[#FCFBF8] outline-none focus:border-[#E54826]"
+          />
+          <div className="grid grid-cols-2 gap-2 text-[11px]">
+            <label className="space-y-1">
+              <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
+                <span>Scale</span>
+                <span>{(activeSelectedCueObj.scale || 1).toFixed(2)}x</span>
+              </span>
+              <input
+                type="range"
+                min={0.6}
+                max={1.8}
+                step={0.05}
+                value={activeSelectedCueObj.scale || 1}
+                onChange={(e) =>
+                  handleUpdateSelectedCueProps({ scale: parseFloat(e.target.value) })
+                }
+                className="w-full accent-[#E54826]"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
+                <span>Rotate</span>
+                <span>{Math.round(activeSelectedCueObj.rotation_deg || 0)}°</span>
+              </span>
+              <input
+                type="range"
+                min={-25}
+                max={25}
+                step={1}
+                value={activeSelectedCueObj.rotation_deg || 0}
+                onChange={(e) =>
+                  handleUpdateSelectedCueProps({ rotation_deg: parseFloat(e.target.value) })
+                }
+                className="w-full accent-[#E54826]"
+              />
+            </label>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              onClick={() => handleUpdateSelectedCueProps({ x_px: 540 })}
+              className="min-h-[44px] lg:min-h-0 rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
+            >
+              Snap Center
+            </button>
+            <button
+              type="button"
+              onClick={() => handleUpdateSelectedCueProps({ resetToAi: true })}
+              className="min-h-[44px] lg:min-h-0 rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
+            >
+              Reset to AI
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeSelectedHookBar && (
+        <div className="space-y-2 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <select
+              value={activeSelectedHookBar.style}
+              onChange={(e) =>
+                handleUpdateSelectedCueProps({ hookStyle: e.target.value as HookBarStyle })
+              }
+              className="min-h-[44px] lg:min-h-0 rounded-lg bg-[#171614] border border-white/15 px-2.5 py-1 font-mono text-base sm:text-[10px] text-[#FCFBF8]"
+            >
+              <option value="shamani_dark">Shamani Dark</option>
+              <option value="vermilion_pill">Vermilion Pill</option>
+              <option value="minimal_paper">Minimal Paper</option>
+            </select>
+            <label className="inline-flex min-h-[44px] lg:min-h-0 items-center gap-1.5 font-mono text-[10px] text-[#FCFBF8]/80">
+              <input
+                type="checkbox"
+                checked={activeSelectedHookBar.enabled}
+                onChange={(e) =>
+                  handleUpdateSelectedCueProps({ hookEnabled: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#E54826]"
+              />
+              Visible
+            </label>
+          </div>
+          <input
+            type="text"
+            value={activeSelectedHookBar.kicker}
+            onChange={(e) => handleUpdateSelectedCueProps({ kicker: e.target.value })}
+            placeholder="Kicker (e.g. PODCAST)"
+            className="w-full min-h-[44px] lg:min-h-0 rounded-xl bg-[#171614] border border-white/15 px-3 py-1 text-base sm:text-[11px] text-[#FCFBF8] outline-none focus:border-[#E54826]"
+          />
+          <input
+            type="text"
+            value={activeSelectedHookBar.title}
+            onChange={(e) => handleUpdateSelectedCueProps({ title: e.target.value })}
+            placeholder="Top Hook Title"
+            className="w-full min-h-[44px] lg:min-h-0 rounded-xl bg-[#171614] border border-white/15 px-3 py-1.5 text-base sm:text-xs text-[#FCFBF8] outline-none focus:border-[#E54826]"
+          />
+        </div>
+      )}
+
+      {activeSelectedEmoji && (
+        <div className="space-y-2 text-xs">
+          <label className="block space-y-1">
+            <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
+              <span>Emoji Size</span>
+              <span>{Math.round(activeSelectedEmoji.size_px)}px</span>
             </span>
-          )}
+            <input
+              type="range"
+              min={56}
+              max={160}
+              step={4}
+              value={activeSelectedEmoji.size_px}
+              onChange={(e) =>
+                handleUpdateSelectedCueProps({ size_px: parseFloat(e.target.value) })
+              }
+              className="w-full accent-[#E54826]"
+            />
+          </label>
+          <div className="grid grid-cols-2 gap-2 font-mono text-[10px]">
+            <label className="space-y-0.5">
+              <span className="text-[#FCFBF8]/70">Start (s)</span>
+              <input
+                type="number"
+                step={0.1}
+                min={0}
+                value={activeSelectedEmoji.start_sec}
+                onChange={(e) =>
+                  handleUpdateSelectedCueProps({
+                    start_sec: Math.max(0, parseFloat(e.target.value) || 0),
+                  })
+                }
+                className="w-full min-h-[44px] lg:min-h-0 rounded-lg bg-[#171614] border border-white/15 px-2 py-1 text-base sm:text-xs text-[#FCFBF8]"
+              />
+            </label>
+            <label className="space-y-0.5">
+              <span className="text-[#FCFBF8]/70">End (s)</span>
+              <input
+                type="number"
+                step={0.1}
+                min={0.2}
+                value={activeSelectedEmoji.end_sec}
+                onChange={(e) =>
+                  handleUpdateSelectedCueProps({
+                    end_sec: Math.max(
+                      activeSelectedEmoji.start_sec + 0.2,
+                      parseFloat(e.target.value) || 0.5
+                    ),
+                  })
+                }
+                className="w-full min-h-[44px] lg:min-h-0 rounded-lg bg-[#171614] border border-white/15 px-2 py-1 text-base sm:text-xs text-[#FCFBF8]"
+              />
+            </label>
+          </div>
           <button
             type="button"
-            onClick={() => void loadJob()}
-            className="clay-pill px-3 py-1.5 text-xs font-medium text-[#5E5A53] hover:text-[#181715]"
+            onClick={() => handleRemoveEmojiOverlay(activeSelectedEmoji.id)}
+            className="inline-flex min-h-[44px] lg:min-h-0 items-center gap-1 rounded-lg bg-[#E54826]/20 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#FCA5A5] hover:bg-[#E54826]/35"
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            Refresh
+            <Trash2 className="h-3 w-3" />
+            Remove Emoji
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  // Shared Hook Banner & Director Controls
+  const directorSection = selectedClip && (
+    <div className="space-y-4">
+      {/* On-Screen Hook Banner */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between">
+          <label className="flex items-center gap-1.5 text-xs font-semibold text-[#181715]">
+            <Edit3 className="h-3.5 w-3.5 text-[#E54826]" />
+            3.5s On-Screen Hook Banner
+          </label>
+          <span className="font-mono text-[10px] text-[#5E5A53]">{hookDraft.length}/55 chars</span>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="text"
+            maxLength={80}
+            value={hookDraft}
+            onChange={(e) => setHookDraft(e.target.value)}
+            placeholder="Opening hook text burned in for 3.5s…"
+            className="flex-1 min-h-[44px] sm:min-h-0 min-w-[180px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826]"
+          />
+          <button
+            type="button"
+            disabled={rerenderingHook || isExpired}
+            onClick={() => void handleSaveHookAndRerender()}
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs"
+          >
+            {rerenderingHook ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5 text-[#E54826]" />
+            )}
+            Update &amp; Re-Render
           </button>
         </div>
       </div>
 
-      {/* Processing State Banner */}
-      {isActive && (
-        <div className="clay-card p-6 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2.5">
-              <Loader2 className="h-5 w-5 animate-spin text-[#E54826]" />
-              <div>
-                <p className="font-display text-base font-bold text-[#181715]">
-                  {job.stage || "Processing video…"}
-                </p>
-                <p className="text-xs text-[#5E5A53]">
-                  Clips appear below as soon as rendering finishes. Polling automatically.
-                </p>
-              </div>
+      {/* Template Switcher & Director Plan */}
+      <div className="clay-well p-4 space-y-3">
+        {activePlan && (
+          <div className="rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#E54826]">
+                Director Plan •{" "}
+                {activePlan.mode === "auto_preferred" ? "Multi-Pick Auto" : "Auto Director"}
+              </span>
+              <span className="font-mono text-[10px] text-[#5E5A53]">
+                {activePlan.detected_category} · {activePlan.detected_tone}
+              </span>
             </div>
-            <span className="font-mono text-sm font-bold tabular-nums text-[#E54826]">
-              {pct}%
-            </span>
+            {activePlan.reasoning_summary && (
+              <p className="text-xs leading-relaxed text-[#181715]">
+                {activePlan.reasoning_summary}
+              </p>
+            )}
+            <div className="flex flex-wrap gap-1.5">
+              {activePlan.foreground_segments.map((seg, i) => (
+                <span
+                  key={`${seg.template_id}-${i}`}
+                  title={seg.reason || ""}
+                  className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#181715]"
+                >
+                  {seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s · {seg.role}:{" "}
+                  {seg.template_id}
+                </span>
+              ))}
+              {activePlan.depth_beats.map((b, i) => (
+                <span
+                  key={`db-${i}`}
+                  className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]"
+                >
+                  Depth {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s: “{b.text}”
+                </span>
+              ))}
+            </div>
           </div>
-          <div className="h-2 overflow-hidden rounded-full bg-[#EAE5DC]">
-            <div
-              className="h-full bg-[#E54826] transition-all duration-300"
-              style={{ width: `${Math.max(4, pct)}%` }}
+        )}
+
+        <TemplatePickerGrid
+          compact
+          selectedTemplateId={selectedTemplateId}
+          onSelectTemplate={setSelectedTemplateId}
+          templateMode={templateMode}
+          onChangeTemplateMode={setTemplateMode}
+          preferredTemplateIds={preferredTemplateIds}
+          onChangePreferredTemplateIds={setPreferredTemplateIds}
+          planTier={planTier}
+          selectedVariant={selectedVariant}
+          onSelectVariant={setSelectedVariant}
+        />
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={rerenderingTemplate || isExpired}
+            onClick={() => void handleApplyTemplateAndRerender()}
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-4 py-2 text-xs"
+          >
+            {rerenderingTemplate ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5 text-[#E54826]" />
+            )}
+            {templateMode === "single"
+              ? "Apply Style & Re-Render"
+              : "Run Auto Director & Re-Render"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+
+  // Shared Platform Copy Section
+  const platformCopySection = selectedClip && (
+    <div className="clay-well p-4 space-y-3.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex rounded-xl bg-[#EAE5DC] p-1">
+          <button
+            type="button"
+            onClick={() => setCopyTab("youtube")}
+            className={`min-h-[44px] sm:min-h-0 rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
+              copyTab === "youtube"
+                ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
+                : "text-[#5E5A53]"
+            }`}
+          >
+            YouTube Shorts
+          </button>
+          <button
+            type="button"
+            onClick={() => setCopyTab("instagram")}
+            className={`min-h-[44px] sm:min-h-0 rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
+              copyTab === "instagram"
+                ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
+                : "text-[#5E5A53]"
+            }`}
+          >
+            Instagram Reels
+          </button>
+        </div>
+
+        {selectedClip.credit_line && (
+          <label className="flex min-h-[44px] sm:min-h-0 items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeCredit}
+              onChange={(e) => setIncludeCredit(e.target.checked)}
+              className="h-4 w-4 accent-[#E54826]"
             />
+            Include Creator Credit
+          </label>
+        )}
+      </div>
+
+      {copyTab === "youtube" && ytCopy ? (
+        <div className="space-y-3">
+          <div>
+            <p className="font-mono text-[10px] uppercase text-[#5E5A53]">YT Shorts Title</p>
+            <p className="mt-0.5 text-sm font-bold text-[#181715]">{ytCopy.title}</p>
           </div>
+          <div>
+            <p className="font-mono text-[10px] uppercase text-[#5E5A53]">Description &amp; Tags</p>
+            <p className="mt-0.5 whitespace-pre-line text-xs text-[#181715]">
+              {ytCopy.description}
+            </p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(selectedClip.yt_hashtags || []).map((tag) => {
+              const isScraped = scrapedSet.has(tag.toLowerCase());
+              return (
+                <span
+                  key={tag}
+                  className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
+                    isScraped
+                      ? "bg-[#168457]/12 text-[#168457] font-semibold"
+                      : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/10"
+                  }`}
+                >
+                  {tag}
+                </span>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopy("yt", ytCopy.full)}
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs"
+          >
+            {copiedKey === "yt" ? (
+              <Check className="h-3.5 w-3.5 text-[#168457]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            {copiedKey === "yt" ? "Copied YouTube Copy!" : "Copy for YouTube"}
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          <div>
+            <p className="font-mono text-[10px] uppercase text-[#5E5A53]">
+              Instagram Reels Caption &amp; Tags
+            </p>
+            <p className="mt-0.5 whitespace-pre-line text-xs text-[#181715]">{igCopy}</p>
+          </div>
+          <div className="flex flex-wrap gap-1.5">
+            {(selectedClip.ig_hashtags || []).map((tag) => {
+              const isScraped = scrapedSet.has(tag.toLowerCase());
+              return (
+                <span
+                  key={tag}
+                  className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
+                    isScraped
+                      ? "bg-[#168457]/12 text-[#168457] font-semibold"
+                      : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/10"
+                  }`}
+                >
+                  {tag}
+                </span>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCopy("ig", igCopy)}
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs"
+          >
+            {copiedKey === "ig" ? (
+              <Check className="h-3.5 w-3.5 text-[#168457]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            {copiedKey === "ig" ? "Copied Instagram Copy!" : "Copy for Instagram"}
+          </button>
         </div>
       )}
+    </div>
+  );
 
-      {/* Failed State */}
-      {isFailed && (
-        <div className="clay-card border-[#E54826]/30 p-6 flex flex-wrap items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#E54826]" />
-            <div>
-              <p className="font-display text-base font-bold text-[#181715]">
-                Job could not complete
-              </p>
-              <p className="text-xs text-[#5E5A53]">
-                {job.error || "Pipeline stopped before any clips finished."}
-              </p>
-            </div>
-          </div>
-          {job.credits_refunded && (
-            <span className="rounded-full bg-[#168457]/12 px-3 py-1.5 font-mono text-xs font-semibold text-[#168457]">
-              Full Credit Refund Applied
+  // Shared Polish FX & Depth Drawer
+  const polishSection = selectedClip && (
+    <div className="space-y-4">
+      <DepthStyleDrawer
+        planTier={planTier}
+        isDepthTemplate={isDepthTemplate}
+        isExpired={isExpired}
+        depthRenderMode={depthRenderMode}
+        onChangeDepthRenderMode={setDepthRenderMode}
+        heroYOffset={heroYOffset}
+        onChangeHeroYOffset={setHeroYOffset}
+        heroScale={heroScale}
+        onChangeHeroScale={setHeroScale}
+        feather={feather}
+        onChangeFeather={setFeather}
+        choke={choke}
+        onChangeChoke={setChoke}
+        showSafeZones={showSafeZones}
+        onToggleSafeZones={() => setShowSafeZones((s) => !s)}
+        brandOverrides={brandOverrides}
+        onChangeBrandOverrides={setBrandOverrides}
+        brandKits={brandKits}
+        onSaveBrandKit={handleSaveBrandKit}
+        onDeleteBrandKit={handleDeleteBrandKit}
+        customFonts={customFonts}
+        onUploadCustomFont={handleUploadCustomFont}
+        onDeleteCustomFont={handleDeleteCustomFont}
+        beats={heroBeatsDraft}
+        words={selectedClip.manifest?.captions?.words || []}
+        onToggleBeatWord={handleToggleBeatWord}
+        onToggleExistingBeat={handleToggleExistingBeat}
+        onRerenderHd={handleRerenderDepthAndStyle}
+        rerendering={rerenderingDepth}
+      />
+
+      {textLayoutDraft && (
+        <div className="clay-well p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#181715]">
+              Polish FX &amp; Smart Stock B-Roll
             </span>
+            <button
+              type="button"
+              disabled={bakingHd || isExpired}
+              onClick={() => void handleBakeHd()}
+              className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3 py-1.5 text-[11px] disabled:opacity-50"
+            >
+              {bakingHd ? (
+                <Loader2 className="h-3 w-3 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3 w-3 text-[#E54826]" />
+              )}
+              {bakingHd ? "Baking FX…" : "Bake FX & B-Roll"}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs">
+            <label className="flex min-h-[44px] sm:min-h-0 items-center gap-2 font-medium text-[#181715] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={textLayoutDraft.fx?.enable_dynamic_zooms ?? true}
+                onChange={(e) =>
+                  handleUpdatePolishFx({ enable_dynamic_zooms: e.target.checked })
+                }
+                className="h-4 w-4 accent-[#E54826]"
+              />
+              Dynamic Zooms
+            </label>
+            <label className="flex min-h-[44px] sm:min-h-0 items-center gap-2 font-medium text-[#181715] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={textLayoutDraft.fx?.enable_sfx ?? true}
+                onChange={(e) => handleUpdatePolishFx({ enable_sfx: e.target.checked })}
+                className="h-4 w-4 accent-[#E54826]"
+              />
+              Cue SFX
+            </label>
+            <label className="flex min-h-[44px] sm:min-h-0 items-center gap-2 font-medium text-[#181715] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={textLayoutDraft.fx?.enable_broll ?? false}
+                onChange={(e) => handleUpdatePolishFx({ enable_broll: e.target.checked })}
+                className="h-4 w-4 accent-[#E54826]"
+              />
+              Smart Stock B-Roll
+            </label>
+            <label className="flex items-center gap-2 font-medium text-[#181715]">
+              <span>Music:</span>
+              <select
+                value={textLayoutDraft.fx?.music_bed || "none"}
+                onChange={(e) =>
+                  handleUpdatePolishFx({ music_bed: e.target.value as MusicBedType })
+                }
+                className="min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-base sm:text-xs text-[#181715]"
+              >
+                <option value="none">Off</option>
+                <option value="auto">Auto Subtle</option>
+                <option value="lofi_podcast">Lo-Fi Podcast</option>
+                <option value="tech_minimal">Tech Minimal</option>
+                <option value="cinematic_tension">Cinematic</option>
+              </select>
+            </label>
+          </div>
+
+          {(textLayoutDraft.broll_beats?.length || 0) > 0 && (
+            <div className="space-y-1.5 pt-1">
+              <p className="font-mono text-[10px] uppercase tracking-wider text-[#5E5A53]">
+                Accepted B-Roll Cutaways ({textLayoutDraft.broll_beats?.length})
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(textLayoutDraft.broll_beats || []).map((b) => (
+                  <span
+                    key={b.id}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[#181715]/12 bg-[#FCFBF8] px-2.5 py-1 font-mono text-[11px] text-[#181715]"
+                  >
+                    <span>{b.query}</span>
+                    <span className="text-[#5E5A53]">
+                      {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s
+                    </span>
+                    <span className="text-[#168457] font-semibold">{b.score.toFixed(0)}/10</span>
+                    <button
+                      type="button"
+                      disabled={isExpired}
+                      onClick={() => handleRemoveBrollBeat(b.id)}
+                      aria-label={`Remove B-roll ${b.query}`}
+                      className="ml-0.5 rounded-full px-1.5 py-0.5 text-[#5E5A53] hover:bg-[#E54826]/15 hover:text-[#E54826]"
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+            </div>
           )}
         </div>
       )}
+    </div>
+  );
 
-      {/* Empty Completed State */}
-      {!isActive && !isFailed && clips.length === 0 && (
-        <div className="clay-card p-10 text-center space-y-2">
-          <Film className="mx-auto h-8 w-8 text-[#5E5A53]" />
-          <p className="font-display text-base font-bold text-[#181715]">
-            No usable clips were extracted
-          </p>
-          <p className="text-xs text-[#5E5A53]">
-            Any reserved credits are automatically refunded when 0 clips render.
-          </p>
-        </div>
-      )}
+  // Shared Export Panel
+  const exportSection = selectedClip && (
+    <StudioExportPanel
+      jobId={jid}
+      clip={selectedClip}
+      planTier={planTier}
+      isExpired={isExpired}
+      renderState={renderState}
+      bakingHd={bakingHd}
+      downloadingKey={downloadingKey}
+      nleStatus={nleStatus}
+      unlockingNle={unlockingNle}
+      onBakeHd={handleBakeHd}
+      onDownloadAsset={handleDownloadAsset}
+      onDownloadZip={handleDownloadZip}
+      onStartOrDownloadNle={handleStartOrDownloadNle}
+      onRefreshClip={loadJob}
+      onToast={(m) => setToast(m)}
+    />
+  );
 
-      {/* Main Split Studio: Left Cinema Stage + Right Paper Inspector */}
+  return (
+    <>
+      {/* ===================================================================== */}
+      {/* NATIVE MOBILE VIDEO STUDIO (< 1024px) — 100dvh, zero vertical bloat   */}
+      {/* ===================================================================== */}
       {selectedClip && (
-        <>
-          <div className="grid gap-6 lg:grid-cols-12 items-start">
-            {/* LEFT: Warm Cinema-Charcoal Stage */}
-            <div className="lg:col-span-5 rounded-[22px] sm:rounded-[26px] bg-[#171614] p-3.5 sm:p-6 shadow-clay border border-[#181715]/20 flex flex-col items-center space-y-3.5 sm:space-y-4">
-              {/* Top Stage Bar: Media Switcher */}
-              <div className="w-full flex flex-wrap items-center justify-between gap-2">
-                <div className="glass-stage-hud inline-flex flex-wrap rounded-full p-1 text-[11px] font-medium">
-                  {(
-                    [
-                      { id: "video", label: "Video" },
-                      { id: "thumb_text", label: "Text Thumb" },
-                      { id: "thumb_clean", label: "Clean Thumb" },
-                    ] as const
-                  ).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setStageView(tab.id)}
-                      className={`rounded-full px-3 py-1 transition-colors ${
-                        stageView === tab.id
-                          ? "bg-[#FCFBF8] text-[#181715] font-semibold"
-                          : "text-[#FCFBF8]/75 hover:text-[#FCFBF8]"
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
+        <div
+          data-testid="mobile-studio-shell"
+          className="lg:hidden fixed inset-0 z-40 flex flex-col h-[100dvh] overflow-hidden bg-[#F5F2EB]"
+        >
+          {/* 1. Compact Top Bar (48px) */}
+          <header className="flex min-h-[52px] shrink-0 items-center justify-between gap-1.5 border-b border-[#181715]/10 bg-[#FCFBF8] px-2">
+            <div className="flex items-center gap-1 min-w-0">
+              <Link
+                href="/dashboard"
+                aria-label="Back to Studio"
+                className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl text-[#181715] hover:bg-[#EAE5DC]"
+              >
+                <ArrowLeft className="h-4 w-4" />
+              </Link>
+              <button
+                type="button"
+                onClick={() => setMobileClipSheetOpen(true)}
+                data-testid="mobile-clip-switcher-btn"
+                className="clay-pill min-h-[44px] px-3 py-1 text-xs font-bold text-[#181715] truncate"
+              >
+                <span>
+                  Clip {selectedIndex + 1}/{clips.length}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 text-[#5E5A53]" />
+              </button>
+            </div>
 
-                <div className="flex items-center gap-2">
-                  {stageView === "video" && textLayoutDraft && !isExpired && (
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                disabled={!canUndo}
+                onClick={undo}
+                aria-label="Undo"
+                className="flex h-[44px] w-[44px] items-center justify-center rounded-xl text-[#181715] hover:bg-[#EAE5DC] disabled:opacity-35"
+              >
+                <Undo2 className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={!canRedo}
+                onClick={redo}
+                aria-label="Redo"
+                className="flex h-[44px] w-[44px] items-center justify-center rounded-xl text-[#181715] hover:bg-[#EAE5DC] disabled:opacity-35"
+              >
+                <Redo2 className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                disabled={bakingHd}
+                onClick={() => {
+                  if (renderState === "dirty_layout" || renderState === "preview_ready") {
+                    void handleBakeHd();
+                  } else {
+                    setMobileTab("export");
+                  }
+                }}
+                className="clay-button clay-button-rec min-h-[44px] px-3 text-xs font-bold"
+              >
+                {bakingHd ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : renderState === "dirty_layout" ? (
+                  "Re-Bake"
+                ) : (
+                  "Export"
+                )}
+              </button>
+            </div>
+          </header>
+
+          {/* 2. Center 9:16 Stage + Floating Pills + 44px Scrubber (max-h-[46dvh]) */}
+          <div className="shrink-0 max-h-[46dvh] bg-[#171614] px-2.5 pt-2 pb-1.5 flex flex-col items-center justify-between border-b border-[#181715]/20">
+            <div className="relative flex w-full items-center justify-center gap-2 min-h-0">
+              {/* Centered 9:16 Stage sized cleanly inside <=36dvh */}
+              <div className="w-full max-w-[185px] xs:max-w-[205px]">
+                {isExpired ? (
+                  <div className="aspect-[9/16] flex flex-col items-center justify-center rounded-2xl bg-[#23211E] p-4 text-center text-xs text-[#FCFBF8]/70">
+                    Assets Expired
+                  </div>
+                ) : (
+                  <DepthPreviewPlayer
+                    depthProxyUrl={activeDepthProxyUrl}
+                    cleanVideoUrl={activeCleanVideoUrl}
+                    fallbackVideoUrl={activeVideoUrl}
+                    isDepthTemplate={isDepthTemplate}
+                    template={activeTemplateSpec}
+                    templates={templates}
+                    variant={selectedVariant}
+                    beats={heroBeatsDraft}
+                    heroYOffset={heroYOffset}
+                    heroScale={heroScale}
+                    choke={choke}
+                    feather={feather}
+                    depthRenderMode={depthRenderMode}
+                    showSafeZones={showSafeZones}
+                    showPersonMap={showPersonMap}
+                    interactiveEditMode={interactiveEditMode}
+                    textLayout={textLayoutDraft}
+                    sceneLayoutMap={activeSceneLayoutMap}
+                    selectedItemId={selectedCue?.id || null}
+                    onSelectItem={(id, kind) => setSelectedCue({ id, kind })}
+                    onUpdateCuePosition={handleUpdateCuePosition}
+                    onBeginDrag={beginDragGesture}
+                    onEndDrag={endDragGesture}
+                    isWatermarked={isWatermarkedClip}
+                    watermarkRect={watermarkRect}
+                    renderState={renderState}
+                    durationSecHint={selectedClip.duration_sec}
+                    brandOverrides={brandOverrides}
+                    isMuted={isMuted}
+                    onToggleMute={() => setIsMuted((m) => !m)}
+                    fallbackVideoRef={videoRef}
+                  />
+                )}
+              </div>
+
+              {/* Compact Floating Stage Tool Rail (44x44 touch pills) */}
+              {!isExpired && (
+                <div className="flex flex-col gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowPersonMap((v) => !v)}
+                    aria-label="Toggle Person Map"
+                    title="Person Map"
+                    className={`flex h-[44px] w-[44px] flex-col items-center justify-center rounded-xl text-[9px] font-mono font-bold transition-colors ${
+                      showPersonMap
+                        ? "bg-[#38BDF8] text-[#171614]"
+                        : "bg-[#23211E] text-[#FCFBF8]/80 border border-white/10"
+                    }`}
+                  >
+                    <ScanFace className="h-4 w-4" />
+                    <span>Map</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowSafeZones((v) => !v)}
+                    aria-label="Toggle Safe Zones"
+                    title="Safe Zones"
+                    className={`flex h-[44px] w-[44px] flex-col items-center justify-center rounded-xl text-[9px] font-mono font-bold transition-colors ${
+                      showSafeZones
+                        ? "bg-[#168457] text-white"
+                        : "bg-[#23211E] text-[#FCFBF8]/80 border border-white/10"
+                    }`}
+                  >
+                    <Eye className="h-4 w-4" />
+                    <span>Safe</span>
+                  </button>
+                  {textLayoutDraft && (
                     <button
                       type="button"
                       onClick={() => setInteractiveEditMode((v) => !v)}
-                      className={`rounded-full px-3 py-1 font-mono text-[10px] font-semibold transition-colors ${
+                      aria-label="Toggle Text Drag"
+                      title="Edit Text & Position"
+                      className={`flex h-[44px] w-[44px] flex-col items-center justify-center rounded-xl text-[9px] font-mono font-bold transition-colors ${
                         interactiveEditMode
                           ? "bg-[#E54826] text-white"
-                          : "bg-white/10 text-[#FCFBF8]/85 hover:bg-white/20"
+                          : "bg-[#23211E] text-[#FCFBF8]/80 border border-white/10"
                       }`}
                     >
-                      {interactiveEditMode ? "Exit Text Drag" : "Edit Text & Position"}
+                      <Edit3 className="h-4 w-4" />
+                      <span>Drag</span>
                     </button>
                   )}
-                  <span className="font-mono text-xs tabular-nums text-[#FCFBF8]/75">
-                    {formatDurationMMSS(selectedClip.duration_sec)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={handleResetStagePositions}
+                    aria-label="Reset Overlay Positions"
+                    title="Reset to AI"
+                    className="flex h-[44px] w-[44px] flex-col items-center justify-center rounded-xl bg-[#23211E] text-[9px] font-mono font-bold text-[#FCFBF8]/80 border border-white/10"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    <span>Reset</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 3. Scrollable Bottom Inspector Panel */}
+          <div className="flex-1 min-h-0 overflow-y-auto px-3 py-3 space-y-3">
+            {toast && (
+              <p className="rounded-xl bg-[#168457]/10 px-3 py-2 text-xs font-medium text-[#168457]">
+                {toast}
+              </p>
+            )}
+
+            {mobileTab === "clips" && (
+              <div className="space-y-3">
+                <div className="clay-card p-3.5 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-[11px] font-bold text-[#E54826]">
+                      YT {selectedClip.yt_shorts_score ?? selectedClip.virality_score} • IG{" "}
+                      {selectedClip.ig_reels_score ?? selectedClip.virality_score}
+                    </span>
+                    <span className="font-mono text-[10px] text-[#5E5A53]">
+                      {formatPlatformBadge(selectedClip.best_platform)}
+                    </span>
+                  </div>
+                  <h2 className="font-display text-sm font-bold text-[#181715]">
+                    {selectedClip.hook_title}
+                  </h2>
+                  <p className="text-xs text-[#5E5A53]">{selectedClip.virality_reason}</p>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMobileClipSheetOpen(true)}
+                    className="clay-button clay-button-paper min-h-[44px] flex-1 px-3 py-2 text-xs"
+                  >
+                    <Film className="h-3.5 w-3.5 text-[#E54826]" />
+                    Switch Clip / Episode Pack
+                  </button>
+                  {!isExpired && (
+                    <Link
+                      href={`/jobs/${jid}/clips/${selectedClip.clip_id}`}
+                      className="clay-button clay-button-paper min-h-[44px] px-3 py-2 text-xs"
+                    >
+                      <Sliders className="h-3.5 w-3.5 text-[#E54826]" />
+                      Crop Editor
+                    </Link>
+                  )}
                 </div>
               </div>
+            )}
 
-              {/* Centered 9:16 Preview Frame */}
-              <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">
+            {mobileTab === "director" && (
+              <div className="space-y-3">
+                {interactiveCueControls}
+                {directorSection}
+              </div>
+            )}
+
+            {mobileTab === "transcript" && (
+              <div className="space-y-4">
+                {manifestDraft && (
+                  <div className="clay-well p-3.5">
+                    <TranscriptConfidenceEditor
+                      compact
+                      manifest={manifestDraft}
+                      originalWords={selectedClip.manifest?.captions?.words}
+                      confidenceAvailable={confidenceAvailable}
+                      onChangeManifest={(next) => updateManifest(next)}
+                      onApplyAndRerender={handleSaveTranscriptAndRerender}
+                      applying={savingTranscript}
+                      disabled={isExpired}
+                    />
+                  </div>
+                )}
+                {platformCopySection}
+              </div>
+            )}
+
+            {mobileTab === "polish" && (
+              <div className="space-y-3">
+                {interactiveCueControls}
+                {polishSection}
+              </div>
+            )}
+
+            {mobileTab === "export" && exportSection}
+          </div>
+
+          {/* 4. Fixed 5-Tab Bottom Tool Dock (56px + safe-area-inset-bottom) */}
+          <nav
+            data-testid="mobile-5tab-dock"
+            aria-label="Mobile Studio Tools"
+            className="shrink-0 grid grid-cols-5 border-t border-[#181715]/10 bg-[#FCFBF8] px-1 pt-1 pb-[max(0.25rem,env(safe-area-inset-bottom))]"
+          >
+            {(
+              [
+                { id: "clips", label: "Clips", Icon: Film },
+                { id: "director", label: "Director", Icon: Clapperboard },
+                { id: "transcript", label: "Transcript", Icon: Type },
+                { id: "polish", label: "Polish", Icon: Sparkles },
+                { id: "export", label: "Export", Icon: Download },
+              ] as const
+            ).map(({ id, label, Icon }) => {
+              const active = mobileTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setMobileTab(id)}
+                  className={`flex min-h-[48px] min-w-[44px] flex-col items-center justify-center gap-0.5 rounded-xl px-1 py-1 text-[10px] font-semibold transition-colors ${
+                    active
+                      ? "bg-[#181715] text-[#FCFBF8]"
+                      : "text-[#5E5A53] hover:text-[#181715]"
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <MobileClipSheet
+            open={mobileClipSheetOpen}
+            onClose={() => setMobileClipSheetOpen(false)}
+            clips={clips}
+            selectedIndex={selectedIndex}
+            onSelectClip={setSelectedIndex}
+            episodePack={job.episode_pack}
+            copiedKey={copiedKey}
+            onCopy={handleCopy}
+          />
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* DESKTOP STUDIO (>= 1024px) & NON-CLIP STATUS STATES                   */}
+      {/* ===================================================================== */}
+      <div
+        className={`${
+          selectedClip ? "hidden lg:block" : "block"
+        } mx-auto max-w-7xl space-y-5 sm:space-y-6 px-3 sm:px-6 pt-5 sm:pt-6 pb-24 md:pb-16`}
+      >
+        {/* Top Breadcrumb & Job Status Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 w-full sm:w-auto">
+            <Link
+              href="/dashboard"
+              className="clay-pill shrink-0 min-h-[44px] px-3 sm:px-3.5 py-1.5 text-xs font-semibold text-[#181715]"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              Studio
+            </Link>
+            <div className="min-w-0 flex-1">
+              <h1 className="font-display text-base sm:text-lg font-bold text-[#181715] truncate max-w-full sm:max-w-xl">
+                {titleText}
+              </h1>
+              <p className="font-mono text-[11px] text-[#5E5A53]">
+                {jid} • {job.credits_reserved ?? 0} cr •{" "}
+                {job.is_watermarked ? "Watermark (Free)" : "Clean 1080p HD"}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedClip && (
+              <>
+                <button
+                  type="button"
+                  disabled={!canUndo}
+                  onClick={undo}
+                  title="Undo (Ctrl/Cmd+Z)"
+                  className="clay-pill min-h-[44px] sm:min-h-[36px] px-3 py-1.5 text-xs font-semibold text-[#181715] disabled:opacity-40"
+                >
+                  <Undo2 className="h-3.5 w-3.5" />
+                  <span>Undo</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!canRedo}
+                  onClick={redo}
+                  title="Redo (Ctrl/Cmd+Shift+Z)"
+                  className="clay-pill min-h-[44px] sm:min-h-[36px] px-3 py-1.5 text-xs font-semibold text-[#181715] disabled:opacity-40"
+                >
+                  <Redo2 className="h-3.5 w-3.5" />
+                  <span>Redo</span>
+                </button>
+              </>
+            )}
+            {job.credits_refunded && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-xs font-semibold text-[#168457]">
+                <RotateCcw className="h-3.5 w-3.5" />
+                Credits Refunded
+              </span>
+            )}
+            {processTimeText && (
+              <span
+                data-testid="job-total-duration-pill"
+                className="inline-flex items-center gap-1 rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-xs font-semibold text-[#168457]"
+                title="Total processing duration from creation to completion"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                Took {processTimeText}
+              </span>
+            )}
+            {expText && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-mono text-xs font-medium ${
+                  isExpired ? "bg-[#E54826]/15 text-[#E54826]" : "bg-[#EAE5DC] text-[#5E5A53]"
+                }`}
+              >
+                <Clock className="h-3.5 w-3.5" />
+                {expText}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadJob()}
+              className="clay-pill min-h-[44px] sm:min-h-[36px] px-3 py-1.5 text-xs font-medium text-[#5E5A53] hover:text-[#181715]"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+          </div>
+        </div>
+
+        {/* Engaging Animated Processing Stage Theater */}
+        {isActive && <ProcessingStageTheater job={job} />}
+
+        {/* Failed State */}
+        {isFailed && (
+          <div className="clay-card border-[#E54826]/30 p-6 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[#E54826]" />
+              <div>
+                <p className="font-display text-base font-bold text-[#181715]">
+                  Job could not complete
+                </p>
+                <p className="text-xs text-[#5E5A53]">
+                  {job.error || "Pipeline stopped before any clips finished."}
+                </p>
+              </div>
+            </div>
+            {job.credits_refunded && (
+              <span className="rounded-full bg-[#168457]/12 px-3 py-1.5 font-mono text-xs font-semibold text-[#168457]">
+                Full Credit Refund Applied
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Empty Completed State */}
+        {!isActive && !isFailed && clips.length === 0 && (
+          <div className="clay-card p-10 text-center space-y-2">
+            <Film className="mx-auto h-8 w-8 text-[#5E5A53]" />
+            <p className="font-display text-base font-bold text-[#181715]">
+              No usable clips were extracted
+            </p>
+            <p className="text-xs text-[#5E5A53]">
+              Any reserved credits are automatically refunded when 0 clips render.
+            </p>
+          </div>
+        )}
+
+        {/* Main Split Studio: Left Cinema Stage + Right Paper Inspector */}
+        {selectedClip && (
+          <>
+            <div className="grid gap-6 lg:grid-cols-12 items-start">
+              {/* LEFT: Warm Cinema-Charcoal Stage */}
+              <div className="lg:col-span-5 rounded-[26px] bg-[#171614] p-6 shadow-clay border border-[#181715]/20 flex flex-col items-center space-y-4">
+                {/* Top Stage Bar: Media Switcher + Person Map + Edit Text */}
+                <div className="w-full flex flex-wrap items-center justify-between gap-2">
+                  <div className="glass-stage-hud inline-flex flex-wrap rounded-full p-1 text-[11px] font-medium">
+                    {(
+                      [
+                        { id: "video", label: "Video" },
+                        { id: "thumb_text", label: "Text Thumb" },
+                        { id: "thumb_clean", label: "Clean Thumb" },
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setStageView(tab.id)}
+                        className={`rounded-full px-3 py-1 transition-colors ${
+                          stageView === tab.id
+                            ? "bg-[#FCFBF8] text-[#181715] font-semibold"
+                            : "text-[#FCFBF8]/75 hover:text-[#FCFBF8]"
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {stageView === "video" && !isExpired && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setShowPersonMap((v) => !v)}
+                          data-testid="desktop-person-map-btn"
+                          className={`rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold transition-colors inline-flex items-center gap-1 ${
+                            showPersonMap
+                              ? "bg-[#38BDF8] text-[#171614]"
+                              : "bg-white/10 text-[#FCFBF8]/85 hover:bg-white/20"
+                          }`}
+                        >
+                          <ScanFace className="h-3 w-3" />
+                          Person Map
+                        </button>
+                        {textLayoutDraft && (
+                          <button
+                            type="button"
+                            onClick={() => setInteractiveEditMode((v) => !v)}
+                            className={`rounded-full px-3 py-1 font-mono text-[10px] font-semibold transition-colors ${
+                              interactiveEditMode
+                                ? "bg-[#E54826] text-white"
+                                : "bg-white/10 text-[#FCFBF8]/85 hover:bg-white/20"
+                            }`}
+                          >
+                            {interactiveEditMode ? "Exit Text Drag" : "Edit Text & Position"}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <span className="font-mono text-xs tabular-nums text-[#FCFBF8]/75">
+                      {formatDurationMMSS(selectedClip.duration_sec)}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Centered 9:16 Preview Frame + Integrated 44px Scrubber */}
                 {isExpired ? (
-                  <div className="flex h-full flex-col items-center justify-center p-6 text-center text-[#FCFBF8]/70 space-y-2">
+                  <div className="w-full max-w-[330px] aspect-[9/16] rounded-2xl bg-[#23211E] border border-white/10 flex flex-col items-center justify-center p-6 text-center text-[#FCFBF8]/70 space-y-2">
                     <Clock className="h-7 w-7 text-[#E54826]" />
                     <p className="font-display text-sm font-bold text-[#FCFBF8]">
                       Export Assets Expired
@@ -1177,1162 +2390,431 @@ export default function JobStudioPage() {
                     feather={feather}
                     depthRenderMode={depthRenderMode}
                     showSafeZones={showSafeZones}
+                    showPersonMap={showPersonMap}
                     interactiveEditMode={interactiveEditMode}
                     textLayout={textLayoutDraft}
                     sceneLayoutMap={activeSceneLayoutMap}
                     selectedItemId={selectedCue?.id || null}
                     onSelectItem={(id, kind) => setSelectedCue({ id, kind })}
                     onUpdateCuePosition={handleUpdateCuePosition}
+                    onBeginDrag={beginDragGesture}
+                    onEndDrag={endDragGesture}
+                    isWatermarked={isWatermarkedClip}
+                    watermarkRect={watermarkRect}
+                    renderState={renderState}
+                    durationSecHint={selectedClip.duration_sec}
                     brandOverrides={brandOverrides}
                     isMuted={isMuted}
                     onToggleMute={() => setIsMuted((m) => !m)}
                     fallbackVideoRef={videoRef}
                   />
                 ) : stageView === "thumb_text" ? (
-                  activeThumbTextUrl ? (
-                    <img
-                      src={activeThumbTextUrl}
-                      alt="9:16 Thumbnail with text overlay"
-                      className="h-full w-full object-cover"
-                    />
-                  ) : (
-                    <div className="flex h-full items-center justify-center text-xs text-[#FCFBF8]/60">
-                      Text thumbnail unavailable
-                    </div>
-                  )
-                ) : activeThumbCleanUrl ? (
-                  <img
-                    src={activeThumbCleanUrl}
-                    alt="Clean 9:16 Thumbnail"
-                    className="h-full w-full object-cover"
-                  />
+                  <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">
+                    {activeThumbTextUrl ? (
+                      <img
+                        src={activeThumbTextUrl}
+                        alt="9:16 Thumbnail with text overlay"
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full items-center justify-center text-xs text-[#FCFBF8]/60">
+                        Text thumbnail unavailable
+                      </div>
+                    )}
+                  </div>
                 ) : (
-                  <div className="flex h-full items-center justify-center text-xs text-[#FCFBF8]/60">
-                    Clean thumbnail unavailable
-                  </div>
-                )}
-              </div>
-
-              {!isExpired && (stageView === "thumb_text" || stageView === "thumb_clean") && (
-                <div className="flex flex-wrap items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    disabled={generatingAiThumb || (selectedClip.thumbnail?.ai_generation_count || 0) >= 3}
-                    onClick={() => void handleGenerateAiThumbnail()}
-                    className="rounded-full bg-[#FCFBF8] px-3.5 py-1.5 font-mono text-[11px] font-semibold text-[#181715] shadow hover:bg-[#EAE5DC] disabled:opacity-50 inline-flex items-center gap-1.5"
-                  >
-                    {generatingAiThumb ? (
-                      <Loader2 className="h-3 w-3 animate-spin text-[#E54826]" />
-                    ) : (
-                      <ImageIcon className="h-3 w-3 text-[#E54826]" />
-                    )}
-                    {generatingAiThumb
-                      ? "Generating AI Cover…"
-                      : `Generate AI Cover (${Math.max(0, 3 - (selectedClip.thumbnail?.ai_generation_count || 0))}/3 left)`}
-                  </button>
-                </div>
-              )}
-
-              {/* Decoupled Live Interactive Drag Controls + Bake HD Video */}
-              {!isExpired && interactiveEditMode && textLayoutDraft && (
-                <div className="w-full max-w-[330px] rounded-2xl bg-[#23211E] border border-white/10 p-3.5 space-y-3 text-[#FCFBF8]">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-mono font-semibold text-[#FEF08A]">
-                      {selectedCue
-                        ? selectedCue.kind === "depth"
-                          ? `Depth Beat (${selectedCue.id})`
-                          : selectedCue.kind === "hook"
-                            ? "Top Hook Bar"
-                            : selectedCue.kind === "emoji"
-                              ? `Emoji (${activeSelectedEmoji?.shortcode || selectedCue.id})`
-                              : `Caption (${selectedCue.id})`
-                        : "Tap text, hook bar, or emoji"}
-                    </span>
-                    <span className="font-mono text-[10px] text-[#FCFBF8]/65">
-                      {savingTextLayout
-                        ? "Saving…"
-                        : textLayoutDirty
-                          ? "Layout ready to bake"
-                          : "Saved"}
-                    </span>
-                  </div>
-
-                  {/* Quick toggles: Hook Bar + Progress Bar + Noto Emoji Picker */}
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleSelectOrEnableHookBar}
-                      className={`rounded-lg px-2 py-1 font-mono text-[10px] font-semibold transition-colors ${
-                        selectedCue?.kind === "hook"
-                          ? "bg-[#E54826] text-white"
-                          : "bg-white/10 text-[#FCFBF8]/80 hover:bg-white/20"
-                      }`}
-                    >
-                      Hook Bar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleToggleProgressBar}
-                      className={`rounded-lg px-2 py-1 font-mono text-[10px] font-semibold transition-colors ${
-                        (textLayoutDraft.progress_bar_enabled ?? true)
-                          ? "bg-[#168457] text-white"
-                          : "bg-white/10 text-[#FCFBF8]/65 hover:bg-white/20"
-                      }`}
-                    >
-                      Progress Bar {(textLayoutDraft.progress_bar_enabled ?? true) ? "ON" : "OFF"}
-                    </button>
-                    {notoEmojis.length > 0 && (
-                      <select
-                        value=""
-                        onChange={(e) => {
-                          if (e.target.value) handleAddEmojiOverlay(e.target.value);
-                        }}
-                        aria-label="Add Noto Color Emoji PNG"
-                        className="rounded-lg bg-white/10 px-2 py-1 font-mono text-[10px] text-[#FCFBF8] outline-none hover:bg-white/20"
-                      >
-                        <option value="" className="bg-[#171614]">
-                          + Add Emoji PNG…
-                        </option>
-                        {notoEmojis.slice(0, 30).map((em) => (
-                          <option key={em.shortcode} value={em.shortcode} className="bg-[#171614]">
-                            {em.shortcode}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-
-                  {/* Emoji quick strip when clip has overlays */}
-                  {(textLayoutDraft.emoji_overlays?.length || 0) > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {(textLayoutDraft.emoji_overlays || []).map((em) => (
-                        <button
-                          key={em.id}
-                          type="button"
-                          onClick={() => setSelectedCue({ id: em.id, kind: "emoji" })}
-                          className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-mono text-[10px] ${
-                            selectedCue?.id === em.id
-                              ? "bg-[#FEF08A]/25 text-[#FEF08A] ring-1 ring-[#FEF08A]/60"
-                              : "bg-white/10 text-[#FCFBF8]/80"
-                          }`}
-                        >
-                          <img
-                            src={emojiPngUrl(em.shortcode)}
-                            alt={em.shortcode}
-                            className="h-3.5 w-3.5 object-contain"
-                          />
-                          {em.start_sec.toFixed(1)}s
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {activeSelectedCueObj && (
-                    <div className="space-y-2.5 text-xs">
-                      <input
-                        type="text"
-                        value={activeSelectedCueObj.lines.join(" | ")}
-                        onChange={(e) =>
-                          handleUpdateSelectedCueProps({
-                            lines: e.target.value
-                              .split("|")
-                              .map((s) => s.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                        placeholder="Line 1 | Line 2"
-                        className="w-full rounded-xl bg-[#171614] border border-white/15 px-3 py-1.5 text-xs text-[#FCFBF8] outline-none focus:border-[#E54826]"
+                  <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">
+                    {activeThumbCleanUrl ? (
+                      <img
+                        src={activeThumbCleanUrl}
+                        alt="Clean 9:16 Thumbnail"
+                        className="h-full w-full object-cover"
                       />
-                      <div className="grid grid-cols-2 gap-2 text-[11px]">
-                        <label className="space-y-1">
-                          <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
-                            <span>Scale</span>
-                            <span>{(activeSelectedCueObj.scale || 1).toFixed(2)}x</span>
-                          </span>
-                          <input
-                            type="range"
-                            min={0.6}
-                            max={1.8}
-                            step={0.05}
-                            value={activeSelectedCueObj.scale || 1}
-                            onChange={(e) =>
-                              handleUpdateSelectedCueProps({
-                                scale: parseFloat(e.target.value),
-                              })
-                            }
-                            className="w-full accent-[#E54826]"
-                          />
-                        </label>
-                        <label className="space-y-1">
-                          <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
-                            <span>Rotate</span>
-                            <span>{Math.round(activeSelectedCueObj.rotation_deg || 0)}°</span>
-                          </span>
-                          <input
-                            type="range"
-                            min={-25}
-                            max={25}
-                            step={1}
-                            value={activeSelectedCueObj.rotation_deg || 0}
-                            onChange={(e) =>
-                              handleUpdateSelectedCueProps({
-                                rotation_deg: parseFloat(e.target.value),
-                              })
-                            }
-                            className="w-full accent-[#E54826]"
-                          />
-                        </label>
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateSelectedCueProps({ x_px: 540 })}
-                          className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
-                        >
-                          Snap Center
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateSelectedCueProps({ resetToAi: true })}
-                          className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
-                        >
-                          Reset to AI
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {activeSelectedHookBar && (
-                    <div className="space-y-2 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <select
-                          value={activeSelectedHookBar.style}
-                          onChange={(e) =>
-                            handleUpdateSelectedCueProps({
-                              hookStyle: e.target.value as HookBarStyle,
-                            })
-                          }
-                          className="rounded-lg bg-[#171614] border border-white/15 px-2.5 py-1 font-mono text-[10px] text-[#FCFBF8]"
-                        >
-                          <option value="shamani_dark">Shamani Dark</option>
-                          <option value="vermilion_pill">Vermilion Pill</option>
-                          <option value="minimal_paper">Minimal Paper</option>
-                        </select>
-                        <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[#FCFBF8]/80">
-                          <input
-                            type="checkbox"
-                            checked={activeSelectedHookBar.enabled}
-                            onChange={(e) =>
-                              handleUpdateSelectedCueProps({ hookEnabled: e.target.checked })
-                            }
-                            className="accent-[#E54826]"
-                          />
-                          Visible
-                        </label>
-                      </div>
-                      <input
-                        type="text"
-                        value={activeSelectedHookBar.kicker}
-                        onChange={(e) =>
-                          handleUpdateSelectedCueProps({ kicker: e.target.value })
-                        }
-                        placeholder="Kicker (e.g. PODCAST)"
-                        className="w-full rounded-xl bg-[#171614] border border-white/15 px-3 py-1 text-[11px] text-[#FCFBF8] outline-none focus:border-[#E54826]"
-                      />
-                      <input
-                        type="text"
-                        value={activeSelectedHookBar.title}
-                        onChange={(e) =>
-                          handleUpdateSelectedCueProps({ title: e.target.value })
-                        }
-                        placeholder="Top Hook Title"
-                        className="w-full rounded-xl bg-[#171614] border border-white/15 px-3 py-1.5 text-xs text-[#FCFBF8] outline-none focus:border-[#E54826]"
-                      />
-                      <div className="flex flex-wrap gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleUpdateSelectedCueProps({ x_px: 540, y_px: 330 })}
-                          className="rounded-lg bg-white/10 px-2.5 py-1 font-mono text-[10px] hover:bg-white/20"
-                        >
-                          Snap Top Center
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {activeSelectedEmoji && (
-                    <div className="space-y-2 text-xs">
-                      <label className="block space-y-1">
-                        <span className="flex justify-between font-mono text-[10px] text-[#FCFBF8]/70">
-                          <span>Emoji Size</span>
-                          <span>{Math.round(activeSelectedEmoji.size_px)}px</span>
-                        </span>
-                        <input
-                          type="range"
-                          min={56}
-                          max={160}
-                          step={4}
-                          value={activeSelectedEmoji.size_px}
-                          onChange={(e) =>
-                            handleUpdateSelectedCueProps({
-                              size_px: parseFloat(e.target.value),
-                            })
-                          }
-                          className="w-full accent-[#E54826]"
-                        />
-                      </label>
-                      <div className="grid grid-cols-2 gap-2 font-mono text-[10px]">
-                        <label className="space-y-0.5">
-                          <span className="text-[#FCFBF8]/70">Start (s)</span>
-                          <input
-                            type="number"
-                            step={0.1}
-                            min={0}
-                            value={activeSelectedEmoji.start_sec}
-                            onChange={(e) =>
-                              handleUpdateSelectedCueProps({
-                                start_sec: Math.max(0, parseFloat(e.target.value) || 0),
-                              })
-                            }
-                            className="w-full rounded-lg bg-[#171614] border border-white/15 px-2 py-1 text-[#FCFBF8]"
-                          />
-                        </label>
-                        <label className="space-y-0.5">
-                          <span className="text-[#FCFBF8]/70">End (s)</span>
-                          <input
-                            type="number"
-                            step={0.1}
-                            min={0.2}
-                            value={activeSelectedEmoji.end_sec}
-                            onChange={(e) =>
-                              handleUpdateSelectedCueProps({
-                                end_sec: Math.max(
-                                  activeSelectedEmoji.start_sec + 0.2,
-                                  parseFloat(e.target.value) || 0.5
-                                ),
-                              })
-                            }
-                            className="w-full rounded-lg bg-[#171614] border border-white/15 px-2 py-1 text-[#FCFBF8]"
-                          />
-                        </label>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveEmojiOverlay(activeSelectedEmoji.id)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-[#E54826]/20 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#FCA5A5] hover:bg-[#E54826]/35"
-                      >
-                        <Trash2 className="h-3 w-3" />
-                        Remove Emoji
-                      </button>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    disabled={bakingHd}
-                    onClick={() => void handleBakeHd()}
-                    className="w-full rounded-xl bg-[#E54826] px-4 py-2 text-xs font-bold text-white shadow hover:bg-[#d13f1f] disabled:opacity-60 flex items-center justify-center gap-2"
-                  >
-                    {bakingHd ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
+                      <div className="flex h-full items-center justify-center text-xs text-[#FCFBF8]/60">
+                        Clean thumbnail unavailable
+                      </div>
                     )}
-                    {bakingHd ? "Baking HD Video…" : "Bake HD Video"}
-                  </button>
-                </div>
-              )}
-
-              {/* Crop & Caption Deep Editor Link */}
-              {!isExpired && (
-                <Link
-                  href={`/jobs/${jid}/clips/${selectedClip.clip_id}`}
-                  className="glass-stage-hud inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-[#FCFBF8] hover:bg-white/15"
-                >
-                  <Sliders className="h-3.5 w-3.5 text-[#E54826]" />
-                  Open Shot Crop &amp; Caption Editor
-                </Link>
-              )}
-            </div>
-
-            {/* RIGHT: Warm-Paper Export Inspector */}
-            <div className="lg:col-span-7 clay-card p-6 sm:p-7 space-y-6">
-              {/* Scores & Arc Badges */}
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181715]/10 pb-4">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="rounded-full bg-[#E54826]/12 px-3 py-1 font-mono text-xs font-bold tabular-nums text-[#E54826]">
-                    YT Shorts {selectedClip.yt_shorts_score ?? selectedClip.virality_score}
-                  </span>
-                  <span className="rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-xs font-bold tabular-nums text-[#168457]">
-                    IG Reels {selectedClip.ig_reels_score ?? selectedClip.virality_score}
-                  </span>
-                  {selectedClip.arc_type && (
-                    <span className="rounded-full bg-[#EAE5DC] px-2.5 py-1 font-mono text-[11px] font-semibold uppercase text-[#181715]">
-                      {selectedClip.arc_type}
-                    </span>
-                  )}
-                </div>
-
-                <span className="font-mono text-xs font-semibold text-[#5E5A53]">
-                  {formatPlatformBadge(selectedClip.best_platform)}
-                </span>
-              </div>
-
-              {/* Story Summary & Virality Reason */}
-              <div className="space-y-1.5">
-                <h2 className="font-display text-xl font-bold text-[#181715]">
-                  {selectedClip.hook_title}
-                </h2>
-                <p className="text-xs leading-relaxed text-[#5E5A53]">
-                  {selectedClip.virality_reason}
-                </p>
-                {(selectedClip.setup_summary || selectedClip.payoff_summary) && (
-                  <p className="clay-well px-3.5 py-2 text-xs text-[#181715]">
-                    <span className="font-semibold">Arc:</span>{" "}
-                    {selectedClip.setup_summary || "Setup"} →{" "}
-                    {selectedClip.payoff_summary || "Payoff"}
-                  </p>
-                )}
-              </div>
-
-              {/* Real On-Screen Hook Banner Editor (Zero dead hook_variants UI) */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="flex items-center gap-1.5 text-xs font-semibold text-[#181715]">
-                    <Edit3 className="h-3.5 w-3.5 text-[#E54826]" />
-                    3.5s On-Screen Hook Banner
-                  </label>
-                  <span className="font-mono text-[10px] text-[#5E5A53]">
-                    {hookDraft.length}/55 chars
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  <input
-                    type="text"
-                    maxLength={80}
-                    value={hookDraft}
-                    onChange={(e) => setHookDraft(e.target.value)}
-                    placeholder="Opening hook text burned in for 3.5s…"
-                    className="flex-1 min-w-[200px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-xs text-[#181715] outline-none focus:border-[#E54826]"
-                  />
-                  <button
-                    type="button"
-                    disabled={rerenderingHook || isExpired}
-                    onClick={() => void handleSaveHookAndRerender()}
-                    className="clay-button clay-button-paper px-3.5 py-2 text-xs"
-                  >
-                    {rerenderingHook ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5 text-[#E54826]" />
-                    )}
-                    Update &amp; Re-Render
-                  </button>
-                </div>
-              </div>
-
-              {/* Template Switcher & Fast Re-Render */}
-              <div className="clay-well p-4 space-y-3">
-                {activePlan && (
-                  <div className="rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-3.5 space-y-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="font-mono text-[10px] font-bold uppercase tracking-wider text-[#E54826]">
-                        Director Plan • {activePlan.mode === "auto_preferred" ? "Multi-Pick Auto" : "Auto Director"}
-                      </span>
-                      <span className="font-mono text-[10px] text-[#5E5A53]">
-                        {activePlan.detected_category} · {activePlan.detected_tone}
-                      </span>
-                    </div>
-                    {activePlan.reasoning_summary && (
-                      <p className="text-xs leading-relaxed text-[#181715]">
-                        {activePlan.reasoning_summary}
-                      </p>
-                    )}
-                    <div className="flex flex-wrap gap-1.5">
-                      {activePlan.foreground_segments.map((seg, i) => (
-                        <span
-                          key={`${seg.template_id}-${i}`}
-                          title={seg.reason || ""}
-                          className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#181715]"
-                        >
-                          {seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s · {seg.role}: {seg.template_id}
-                        </span>
-                      ))}
-                      {activePlan.depth_beats.map((b, i) => (
-                        <span
-                          key={`db-${i}`}
-                          className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]"
-                        >
-                          Depth {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s: “{b.text}”
-                        </span>
-                      ))}
-                    </div>
                   </div>
                 )}
 
-                <TemplatePickerGrid
-                  compact
-                  selectedTemplateId={selectedTemplateId}
-                  onSelectTemplate={setSelectedTemplateId}
-                  templateMode={templateMode}
-                  onChangeTemplateMode={setTemplateMode}
-                  preferredTemplateIds={preferredTemplateIds}
-                  onChangePreferredTemplateIds={setPreferredTemplateIds}
-                  planTier={planTier}
-                  selectedVariant={selectedVariant}
-                  onSelectVariant={setSelectedVariant}
-                />
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={rerenderingTemplate || isExpired}
-                    onClick={() => void handleApplyTemplateAndRerender()}
-                    className="clay-button clay-button-paper px-4 py-2 text-xs"
-                  >
-                    {rerenderingTemplate ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5 text-[#E54826]" />
-                    )}
-                    {templateMode === "single"
-                      ? "Apply Style & Re-Render"
-                      : "Run Auto Director & Re-Render"}
-                  </button>
-                </div>
-              </div>
-
-              {/* Collapsible Warm Studio Craft "Adjust Depth & Style" 5-Slider Drawer */}
-              <DepthStyleDrawer
-                planTier={planTier}
-                isDepthTemplate={isDepthTemplate}
-                isExpired={isExpired}
-                depthRenderMode={depthRenderMode}
-                onChangeDepthRenderMode={setDepthRenderMode}
-                heroYOffset={heroYOffset}
-                onChangeHeroYOffset={setHeroYOffset}
-                heroScale={heroScale}
-                onChangeHeroScale={setHeroScale}
-                feather={feather}
-                onChangeFeather={setFeather}
-                choke={choke}
-                onChangeChoke={setChoke}
-                showSafeZones={showSafeZones}
-                onToggleSafeZones={() => setShowSafeZones((s) => !s)}
-                brandOverrides={brandOverrides}
-                onChangeBrandOverrides={setBrandOverrides}
-                brandKits={brandKits}
-                onSaveBrandKit={handleSaveBrandKit}
-                onDeleteBrandKit={handleDeleteBrandKit}
-                customFonts={customFonts}
-                onUploadCustomFont={handleUploadCustomFont}
-                onDeleteCustomFont={handleDeleteCustomFont}
-                beats={heroBeatsDraft}
-                words={selectedClip.manifest?.captions?.words || []}
-                onToggleBeatWord={handleToggleBeatWord}
-                onToggleExistingBeat={handleToggleExistingBeat}
-                onRerenderHd={handleRerenderDepthAndStyle}
-                rerendering={rerenderingDepth}
-              />
-
-              {/* Transcript Confidence Flagging & Trim-by-Text Editor */}
-              {manifestDraft && (
-                <div className="clay-well p-4 space-y-3">
-                  <button
-                    type="button"
-                    onClick={() => setTranscriptOpen((o) => !o)}
-                    className="flex w-full items-center justify-between text-left text-xs font-bold text-[#181715]"
-                  >
-                    <span>
-                      Transcript Confidence &amp; Trim-by-Text
-                      {(() => {
-                        const low = (manifestDraft.captions?.words || []).filter(
-                          (w) => typeof w.confidence === "number" && w.confidence < 0.75
-                        ).length;
-                        return low > 0 ? ` (${low} flagged)` : "";
-                      })()}
-                    </span>
-                    <span className="font-mono text-[10px] font-semibold text-[#E54826]">
-                      {transcriptOpen ? "Hide" : "Edit & Trim"}
-                    </span>
-                  </button>
-
-                  {transcriptOpen && (
-                    <TranscriptConfidenceEditor
-                      compact
-                      manifest={manifestDraft}
-                      originalWords={selectedClip.manifest?.captions?.words}
-                      onChangeManifest={setManifestDraft}
-                      onApplyAndRerender={handleSaveTranscriptAndRerender}
-                      applying={savingTranscript}
-                      disabled={isExpired}
-                    />
-                  )}
-                </div>
-              )}
-
-              {/* Wave 3: Dynamic Zooms, Cue SFX, Background Music & Smart Stock B-Roll */}
-              {textLayoutDraft && (
-                <div className="clay-well p-4 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#181715]">
-                      Polish FX &amp; Smart Stock B-Roll
-                    </span>
+                {interactiveCueControls && (
+                  <div className="w-full max-w-[330px] space-y-2">
+                    {interactiveCueControls}
                     <button
                       type="button"
-                      disabled={bakingHd || isExpired}
+                      disabled={bakingHd}
                       onClick={() => void handleBakeHd()}
-                      className="clay-button clay-button-paper px-3 py-1.5 text-[11px] disabled:opacity-50"
+                      className="w-full rounded-xl bg-[#E54826] px-4 py-2 text-xs font-bold text-white shadow hover:bg-[#d13f1f] disabled:opacity-60 flex items-center justify-center gap-2"
                     >
                       {bakingHd ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
-                        <RefreshCw className="h-3 w-3 text-[#E54826]" />
+                        <RefreshCw className="h-3.5 w-3.5" />
                       )}
-                      {bakingHd ? "Baking FX…" : "Bake FX & B-Roll"}
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-4 text-xs">
-                    <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={textLayoutDraft.fx?.enable_dynamic_zooms ?? true}
-                        onChange={(e) =>
-                          handleUpdatePolishFx({ enable_dynamic_zooms: e.target.checked })
-                        }
-                        className="accent-[#E54826]"
-                      />
-                      Dynamic Zooms
-                    </label>
-                    <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={textLayoutDraft.fx?.enable_sfx ?? true}
-                        onChange={(e) =>
-                          handleUpdatePolishFx({ enable_sfx: e.target.checked })
-                        }
-                        className="accent-[#E54826]"
-                      />
-                      Cue SFX
-                    </label>
-                    <label className="flex items-center gap-2 font-medium text-[#181715] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={textLayoutDraft.fx?.enable_broll ?? false}
-                        onChange={(e) =>
-                          handleUpdatePolishFx({ enable_broll: e.target.checked })
-                        }
-                        className="accent-[#E54826]"
-                      />
-                      Smart Stock B-Roll
-                    </label>
-                    <label className="flex items-center gap-2 font-medium text-[#181715]">
-                      <span>Music:</span>
-                      <select
-                        value={textLayoutDraft.fx?.music_bed || "none"}
-                        onChange={(e) =>
-                          handleUpdatePolishFx({
-                            music_bed: e.target.value as MusicBedType,
-                          })
-                        }
-                        className="rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-xs text-[#181715]"
-                      >
-                        <option value="none">Off</option>
-                        <option value="auto">Auto Subtle</option>
-                        <option value="lofi_podcast">Lo-Fi Podcast</option>
-                        <option value="tech_minimal">Tech Minimal</option>
-                        <option value="cinematic_tension">Cinematic</option>
-                      </select>
-                    </label>
-                  </div>
-
-                  {(textLayoutDraft.broll_beats?.length || 0) > 0 && (
-                    <div className="space-y-1.5 pt-1">
-                      <p className="font-mono text-[10px] uppercase tracking-wider text-[#5E5A53]">
-                        Accepted B-Roll Cutaways ({textLayoutDraft.broll_beats?.length})
-                      </p>
-                      <div className="flex flex-wrap gap-1.5">
-                        {(textLayoutDraft.broll_beats || []).map((b) => (
-                          <span
-                            key={b.id}
-                            className="inline-flex items-center gap-1.5 rounded-full border border-[#181715]/12 bg-[#FCFBF8] px-2.5 py-1 font-mono text-[11px] text-[#181715]"
-                          >
-                            <span>{b.query}</span>
-                            <span className="text-[#5E5A53]">
-                              {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s
-                            </span>
-                            <span className="text-[#168457] font-semibold">
-                              {b.score.toFixed(0)}/10
-                            </span>
-                            <button
-                              type="button"
-                              disabled={isExpired}
-                              onClick={() => handleRemoveBrollBeat(b.id)}
-                              aria-label={`Remove B-roll ${b.query}`}
-                              className="ml-0.5 rounded-full px-1 text-[#5E5A53] hover:bg-[#E54826]/15 hover:text-[#E54826]"
-                            >
-                              ×
-                            </button>
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Platform Copy Tabs + Credit Line Toggle */}
-              <div className="clay-well p-4 space-y-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="inline-flex rounded-xl bg-[#EAE5DC] p-1">
-                    <button
-                      type="button"
-                      onClick={() => setCopyTab("youtube")}
-                      className={`rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
-                        copyTab === "youtube"
-                          ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
-                          : "text-[#5E5A53]"
-                      }`}
-                    >
-                      YouTube Shorts
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setCopyTab("instagram")}
-                      className={`rounded-lg px-3 py-1 text-xs font-semibold transition-colors ${
-                        copyTab === "instagram"
-                          ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
-                          : "text-[#5E5A53]"
-                      }`}
-                    >
-                      Instagram Reels
-                    </button>
-                  </div>
-
-                  {selectedClip.credit_line && (
-                    <label className="flex items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={includeCredit}
-                        onChange={(e) => setIncludeCredit(e.target.checked)}
-                        className="accent-[#E54826]"
-                      />
-                      Include Creator Credit
-                    </label>
-                  )}
-                </div>
-
-                {copyTab === "youtube" && ytCopy ? (
-                  <div className="space-y-3">
-                    <div>
-                      <p className="font-mono text-[10px] uppercase text-[#5E5A53]">
-                        YT Shorts Title
-                      </p>
-                      <p className="mt-0.5 text-sm font-bold text-[#181715]">
-                        {ytCopy.title}
-                      </p>
-                    </div>
-                    <div>
-                      <p className="font-mono text-[10px] uppercase text-[#5E5A53]">
-                        Description &amp; Tags
-                      </p>
-                      <p className="mt-0.5 whitespace-pre-line text-xs text-[#181715]">
-                        {ytCopy.description}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(selectedClip.yt_hashtags || []).map((tag) => {
-                        const isScraped = scrapedSet.has(tag.toLowerCase());
-                        return (
-                          <span
-                            key={tag}
-                            className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
-                              isScraped
-                                ? "bg-[#168457]/12 text-[#168457] font-semibold"
-                                : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/10"
-                            }`}
-                          >
-                            {tag}
-                          </span>
-                        );
-                      })}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy("yt", ytCopy.full)}
-                      className="clay-button clay-button-paper px-3.5 py-2 text-xs"
-                    >
-                      {copiedKey === "yt" ? (
-                        <Check className="h-3.5 w-3.5 text-[#168457]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      {copiedKey === "yt" ? "Copied YouTube Copy!" : "Copy for YouTube"}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <div>
-                      <p className="font-mono text-[10px] uppercase text-[#5E5A53]">
-                        Instagram Reels Caption &amp; Tags
-                      </p>
-                      <p className="mt-0.5 whitespace-pre-line text-xs text-[#181715]">
-                        {igCopy}
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(selectedClip.ig_hashtags || []).map((tag) => {
-                        const isScraped = scrapedSet.has(tag.toLowerCase());
-                        return (
-                          <span
-                            key={tag}
-                            className={`rounded-full px-2.5 py-0.5 font-mono text-[11px] ${
-                              isScraped
-                                ? "bg-[#168457]/12 text-[#168457] font-semibold"
-                                : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/10"
-                            }`}
-                          >
-                            {tag}
-                          </span>
-                        );
-                      })}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy("ig", igCopy)}
-                      className="clay-button clay-button-paper px-3.5 py-2 text-xs"
-                    >
-                      {copiedKey === "ig" ? (
-                        <Check className="h-3.5 w-3.5 text-[#168457]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      {copiedKey === "ig" ? "Copied Instagram Copy!" : "Copy for Instagram"}
+                      {bakingHd
+                        ? "Baking HD Video…"
+                        : renderState === "dirty_layout"
+                          ? "Re-Bake Edits — Fast"
+                          : "Bake HD MP4"}
                     </button>
                   </div>
                 )}
-              </div>
 
-              {toast && (
-                <p className="rounded-xl bg-[#168457]/10 px-3.5 py-2 text-xs font-medium text-[#168457]">
-                  {toast}
-                </p>
-              )}
-
-              {/* Primary Export Actions (All Authenticated Fetch / Signed URLs) */}
-              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 pt-1">
-                <button
-                  type="button"
-                  disabled={isExpired || downloadingKey !== null}
-                  onClick={() => void handleDownloadZip(false)}
-                  className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-5 py-3 text-sm"
-                >
-                  {downloadingKey === "zip" ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Package className="h-4 w-4" />
-                  )}
-                  Download Full Kit (.zip)
-                </button>
-
-                {planTier !== "free" && (
-                  <button
-                    type="button"
-                    disabled={isExpired || downloadingKey !== null || unlockingNle}
-                    onClick={() => void handleUnlockAndDownloadNle()}
-                    className="clay-button clay-button-paper px-4 py-3 text-xs border-[#E54826]/30"
+                {!isExpired && (
+                  <Link
+                    href={`/jobs/${jid}/clips/${selectedClip.clip_id}`}
+                    className="glass-stage-hud inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-semibold text-[#FCFBF8] hover:bg-white/15"
                   >
-                    {unlockingNle || downloadingKey === "nle_zip" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E54826]" />
-                    ) : (
-                      <Layers className="h-3.5 w-3.5 text-[#E54826]" />
-                    )}
-                    {selectedClip.nle_unlocked
-                      ? "Pro NLE Kit (.zip)"
-                      : "Unlock Pro NLE Kit (+5 cr)"}
-                  </button>
+                    <Sliders className="h-3.5 w-3.5 text-[#E54826]" />
+                    Open Shot Crop &amp; Caption Editor
+                  </Link>
                 )}
-
-                <button
-                  type="button"
-                  disabled={isExpired || downloadingKey !== null}
-                  onClick={() => void handleDownloadAsset("video")}
-                  className="clay-button clay-button-paper px-4 py-3 text-xs"
-                >
-                  {downloadingKey === "video" ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Download className="h-3.5 w-3.5" />
-                  )}
-                  MP4
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isExpired || downloadingKey !== null}
-                  onClick={() =>
-                    void handleDownloadAsset(
-                      stageView === "thumb_clean" ? "thumb_clean" : "thumb_text"
-                    )
-                  }
-                  className="clay-button clay-button-paper px-4 py-3 text-xs"
-                >
-                  {downloadingKey?.startsWith("thumb") ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <ImageIcon className="h-3.5 w-3.5" />
-                  )}
-                  Thumb .jpg
-                </button>
               </div>
-            </div>
-          </div>
 
-          {/* Source Episode Pack (Chapters, Show Notes, LinkedIn, X Thread) */}
-          {job.episode_pack && (
-            <section className="clay-card p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <FileText className="h-4 w-4 text-[#E54826]" />
-                  <h2 className="font-display text-base font-bold text-[#181715]">
-                    Source Episode Pack
-                  </h2>
-                  <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#5E5A53]">
-                    Chapters · Show Notes · LinkedIn · X
+              {/* RIGHT: Warm-Paper Export Inspector */}
+              <div className="lg:col-span-7 clay-card p-6 sm:p-7 space-y-6">
+                {/* Scores & Arc Badges */}
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181715]/10 pb-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-[#E54826]/12 px-3 py-1 font-mono text-xs font-bold tabular-nums text-[#E54826]">
+                      YT Shorts {selectedClip.yt_shorts_score ?? selectedClip.virality_score}
+                    </span>
+                    <span className="rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-xs font-bold tabular-nums text-[#168457]">
+                      IG Reels {selectedClip.ig_reels_score ?? selectedClip.virality_score}
+                    </span>
+                    {selectedClip.arc_type && (
+                      <span className="rounded-full bg-[#EAE5DC] px-2.5 py-1 font-mono text-[11px] font-semibold uppercase text-[#181715]">
+                        {selectedClip.arc_type}
+                      </span>
+                    )}
+                  </div>
+
+                  <span className="font-mono text-xs font-semibold text-[#5E5A53]">
+                    {formatPlatformBadge(selectedClip.best_platform)}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setEpisodePackOpen((v) => !v)}
-                  className="clay-pill px-3 py-1 font-mono text-[10px] font-semibold text-[#181715]"
-                >
-                  {episodePackOpen ? "Collapse" : "Expand"}
-                </button>
-              </div>
 
-              {episodePackOpen && (
-                <div className="grid gap-4 lg:grid-cols-3">
-                  {/* YouTube Chapters */}
-                  <div className="clay-well p-4 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
-                        YouTube Chapters
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopy(
-                            "ep_chapters",
-                            (job.episode_pack?.youtube_chapters || [])
-                              .map((c) => `${c.timestamp} ${c.title}`)
-                              .join("\n")
-                          )
-                        }
-                        className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
-                      >
-                        {copiedKey === "ep_chapters" ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                    <ul className="space-y-1 text-xs text-[#181715]">
-                      {(job.episode_pack.youtube_chapters || []).map((ch, idx) => (
-                        <li key={`${ch.timestamp}-${idx}`} className="flex gap-2">
-                          <span className="font-mono text-[11px] font-semibold text-[#E54826] tabular-nums">
-                            {ch.timestamp}
-                          </span>
-                          <span>{ch.title}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-
-                  {/* Show Notes & Key Takeaways */}
-                  <div className="clay-well p-4 space-y-2.5">
-                    <div className="flex items-center justify-between">
-                      <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
-                        Show Notes &amp; Takeaways
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopy(
-                            "ep_notes",
-                            `${job.episode_pack?.show_notes || ""}\n\n${(
-                              job.episode_pack?.key_takeaways || []
-                            )
-                              .map((t) => `- ${t}`)
-                              .join("\n")}`.trim()
-                          )
-                        }
-                        className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
-                      >
-                        {copiedKey === "ep_notes" ? "Copied" : "Copy"}
-                      </button>
-                    </div>
-                    <p className="text-xs leading-relaxed text-[#181715]">
-                      {job.episode_pack.show_notes}
+                {/* Story Summary & Virality Reason */}
+                <div className="space-y-1.5">
+                  <h2 className="font-display text-xl font-bold text-[#181715]">
+                    {selectedClip.hook_title}
+                  </h2>
+                  <p className="text-xs leading-relaxed text-[#5E5A53]">
+                    {selectedClip.virality_reason}
+                  </p>
+                  {(selectedClip.setup_summary || selectedClip.payoff_summary) && (
+                    <p className="clay-well px-3.5 py-2 text-xs text-[#181715]">
+                      <span className="font-semibold">Arc:</span>{" "}
+                      {selectedClip.setup_summary || "Setup"} →{" "}
+                      {selectedClip.payoff_summary || "Payoff"}
                     </p>
-                    {(job.episode_pack.key_takeaways || []).length > 0 && (
-                      <ul className="list-disc pl-4 space-y-1 text-xs text-[#5E5A53]">
-                        {job.episode_pack.key_takeaways.map((tk, idx) => (
-                          <li key={idx}>{tk}</li>
-                        ))}
-                      </ul>
+                  )}
+                </div>
+
+                {directorSection}
+                {polishSection}
+
+                {/* Transcript Confidence Flagging & Trim-by-Text Editor */}
+                {manifestDraft && (
+                  <div className="clay-well p-4 space-y-3">
+                    <button
+                      type="button"
+                      onClick={() => setTranscriptOpen((o) => !o)}
+                      className="flex w-full items-center justify-between text-left text-xs font-bold text-[#181715]"
+                    >
+                      <span>
+                        Transcript Confidence &amp; Trim-by-Text
+                        {confidenceAvailable &&
+                          (() => {
+                            const low = (manifestDraft.captions?.words || []).filter(
+                              (w) => typeof w.confidence === "number" && w.confidence < 0.65
+                            ).length;
+                            return low > 0 ? ` (${low} flagged)` : "";
+                          })()}
+                      </span>
+                      <span className="font-mono text-[10px] font-semibold text-[#E54826]">
+                        {transcriptOpen ? "Hide" : "Edit & Trim"}
+                      </span>
+                    </button>
+
+                    {transcriptOpen && (
+                      <TranscriptConfidenceEditor
+                        compact
+                        manifest={manifestDraft}
+                        originalWords={selectedClip.manifest?.captions?.words}
+                        confidenceAvailable={confidenceAvailable}
+                        onChangeManifest={(next) => updateManifest(next)}
+                        onApplyAndRerender={handleSaveTranscriptAndRerender}
+                        applying={savingTranscript}
+                        disabled={isExpired}
+                      />
                     )}
                   </div>
+                )}
 
-                  {/* LinkedIn & X Thread */}
-                  <div className="clay-well p-4 space-y-3">
-                    <div className="space-y-1.5">
+                {platformCopySection}
+
+                {toast && (
+                  <p className="rounded-xl bg-[#168457]/10 px-3.5 py-2 text-xs font-medium text-[#168457]">
+                    {toast}
+                  </p>
+                )}
+
+                {exportSection}
+              </div>
+            </div>
+
+            {/* Source Episode Pack (Chapters, Show Notes, LinkedIn, X Thread) */}
+            {job.episode_pack && (
+              <section className="clay-card p-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FileText className="h-4 w-4 text-[#E54826]" />
+                    <h2 className="font-display text-base font-bold text-[#181715]">
+                      Source Episode Pack
+                    </h2>
+                    <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#5E5A53]">
+                      Chapters · Show Notes · LinkedIn · X
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setEpisodePackOpen((v) => !v)}
+                    className="clay-pill px-3 py-1 font-mono text-[10px] font-semibold text-[#181715]"
+                  >
+                    {episodePackOpen ? "Collapse" : "Expand"}
+                  </button>
+                </div>
+
+                {episodePackOpen && (
+                  <div className="grid gap-4 lg:grid-cols-3">
+                    {/* YouTube Chapters */}
+                    <div className="clay-well p-4 space-y-2.5">
                       <div className="flex items-center justify-between">
                         <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
-                          LinkedIn Post
+                          YouTube Chapters
                         </p>
                         <button
                           type="button"
                           onClick={() =>
-                            void handleCopy("ep_li", job.episode_pack?.linkedin_post || "")
+                            void handleCopy(
+                              "ep_chapters",
+                              (job.episode_pack?.youtube_chapters || [])
+                                .map((c) => `${c.timestamp} ${c.title}`)
+                                .join("\n")
+                            )
                           }
                           className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
                         >
-                          {copiedKey === "ep_li" ? "Copied" : "Copy"}
+                          {copiedKey === "ep_chapters" ? "Copied" : "Copy"}
                         </button>
                       </div>
-                      <p className="whitespace-pre-line text-xs text-[#181715]">
-                        {job.episode_pack.linkedin_post}
-                      </p>
+                      <ul className="space-y-1 text-xs text-[#181715]">
+                        {(job.episode_pack.youtube_chapters || []).map((ch, idx) => (
+                          <li key={`${ch.timestamp}-${idx}`} className="flex gap-2">
+                            <span className="font-mono text-[11px] font-semibold text-[#E54826] tabular-nums">
+                              {ch.timestamp}
+                            </span>
+                            <span>{ch.title}</span>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
 
-                    {(job.episode_pack.x_thread || []).length > 0 && (
-                      <div className="space-y-1.5 border-t border-[#181715]/10 pt-2.5">
+                    {/* Show Notes & Key Takeaways */}
+                    <div className="clay-well p-4 space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
+                          Show Notes &amp; Takeaways
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(
+                              "ep_notes",
+                              `${job.episode_pack?.show_notes || ""}\n\n${(
+                                job.episode_pack?.key_takeaways || []
+                              )
+                                .map((t) => `- ${t}`)
+                                .join("\n")}`.trim()
+                            )
+                          }
+                          className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
+                        >
+                          {copiedKey === "ep_notes" ? "Copied" : "Copy"}
+                        </button>
+                      </div>
+                      <p className="text-xs leading-relaxed text-[#181715]">
+                        {job.episode_pack.show_notes}
+                      </p>
+                      {(job.episode_pack.key_takeaways || []).length > 0 && (
+                        <ul className="list-disc pl-4 space-y-1 text-xs text-[#5E5A53]">
+                          {job.episode_pack.key_takeaways.map((tk, idx) => (
+                            <li key={idx}>{tk}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+
+                    {/* LinkedIn & X Thread */}
+                    <div className="clay-well p-4 space-y-3">
+                      <div className="space-y-1.5">
                         <div className="flex items-center justify-between">
                           <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
-                            X Thread ({job.episode_pack.x_thread.length})
+                            LinkedIn Post
                           </p>
                           <button
                             type="button"
                             onClick={() =>
-                              void handleCopy(
-                                "ep_x",
-                                (job.episode_pack?.x_thread || []).join("\n\n")
-                              )
+                              void handleCopy("ep_li", job.episode_pack?.linkedin_post || "")
                             }
                             className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
                           >
-                            {copiedKey === "ep_x" ? "Copied" : "Copy"}
+                            {copiedKey === "ep_li" ? "Copied" : "Copy"}
                           </button>
                         </div>
-                        <ol className="space-y-1 text-xs text-[#5E5A53]">
-                          {job.episode_pack.x_thread.map((post, idx) => (
-                            <li key={idx}>
-                              <span className="font-mono text-[10px] font-bold text-[#181715]">
-                                {idx + 1}/
-                              </span>{" "}
-                              {post}
-                            </li>
-                          ))}
-                        </ol>
+                        <p className="whitespace-pre-line text-xs text-[#181715]">
+                          {job.episode_pack.linkedin_post}
+                        </p>
                       </div>
-                    )}
+
+                      {(job.episode_pack.x_thread || []).length > 0 && (
+                        <div className="space-y-1.5 border-t border-[#181715]/10 pt-2.5">
+                          <div className="flex items-center justify-between">
+                            <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
+                              X Thread ({job.episode_pack.x_thread.length})
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopy(
+                                  "ep_x",
+                                  (job.episode_pack?.x_thread || [])
+                                    .map(
+                                      (p, i) =>
+                                        `${i + 1}/ ${p.replace(/^\s*\d+\s*[/.)\-:]\s*/, "")}`
+                                    )
+                                    .join("\n\n")
+                                )
+                              }
+                              className="clay-pill px-2.5 py-0.5 font-mono text-[10px] text-[#181715]"
+                            >
+                              {copiedKey === "ep_x" ? "Copied" : "Copy"}
+                            </button>
+                          </div>
+                          <ol className="space-y-1 text-xs text-[#5E5A53]">
+                            {job.episode_pack.x_thread.map((post, idx) => {
+                              const cleanedPost = post.replace(/^\s*\d+\s*[/.)\-:]\s*/, "");
+                              return (
+                                <li key={idx}>
+                                  <span className="font-mono text-[10px] font-bold text-[#181715]">
+                                    {idx + 1}/
+                                  </span>{" "}
+                                  {cleanedPost}
+                                </li>
+                              );
+                            })}
+                          </ol>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Bottom Scrollable Clip Filmstrip (Arrow Left / Right Navigable) */}
+            {clips.length > 0 && (
+              <section className="space-y-3 pt-2">
+                <div className="flex items-center justify-between">
+                  <p className="font-mono text-xs uppercase tracking-wider text-[#5E5A53]">
+                    Clips Filmstrip ({selectedIndex + 1} / {clips.length})
+                  </p>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={selectedIndex === 0}
+                      onClick={() => setSelectedIndex((i) => Math.max(0, i - 1))}
+                      className="clay-pill p-1.5 disabled:opacity-40"
+                      aria-label="Previous clip"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedIndex >= clips.length - 1}
+                      onClick={() => setSelectedIndex((i) => Math.min(clips.length - 1, i + 1))}
+                      className="clay-pill p-1.5 disabled:opacity-40"
+                      aria-label="Next clip"
+                    >
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
                   </div>
                 </div>
-              )}
-            </section>
-          )}
 
-          {/* Bottom Scrollable Clip Filmstrip (Arrow Left / Right Navigable) */}
-          {clips.length > 0 && (
-            <section className="space-y-3 pt-2">
-              <div className="flex items-center justify-between">
-                <p className="font-mono text-xs uppercase tracking-wider text-[#5E5A53]">
-                  Clips Filmstrip ({selectedIndex + 1} / {clips.length})
-                </p>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={selectedIndex === 0}
-                    onClick={() => setSelectedIndex((i) => Math.max(0, i - 1))}
-                    className="clay-pill p-1.5 disabled:opacity-40"
-                    aria-label="Previous clip"
-                  >
-                    <ArrowLeft className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectedIndex >= clips.length - 1}
-                    onClick={() =>
-                      setSelectedIndex((i) => Math.min(clips.length - 1, i + 1))
-                    }
-                    className="clay-pill p-1.5 disabled:opacity-40"
-                    aria-label="Next clip"
-                  >
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex gap-3 overflow-x-auto pb-2">
-                {clips.map((c, idx) => {
-                  const active = idx === selectedIndex;
-                  const thumbUrl = mediaUrl(
-                    c.preview_thumb_text_url ||
-                      c.thumb_text_url ||
-                      c.thumbnail_url ||
-                      c.thumb_clean_url
-                  );
-                  return (
-                    <button
-                      key={c.clip_id}
-                      type="button"
-                      onClick={() => setSelectedIndex(idx)}
-                      className={`clay-card flex shrink-0 items-center gap-3 p-2.5 text-left transition-all w-56 sm:w-64 ${
-                        active ? "ring-2 ring-[#E54826]" : "opacity-85 hover:opacity-100"
-                      }`}
-                    >
-                      <div className="h-16 w-10 shrink-0 overflow-hidden rounded-xl bg-[#171614]">
-                        {thumbUrl ? (
-                          <img
-                            src={thumbUrl}
-                            alt={c.hook_title}
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="flex h-full items-center justify-center text-[10px] font-mono text-white/50">
-                            9:16
-                          </div>
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
-                          <span className="font-bold text-[#E54826] tabular-nums">
-                            {c.virality_score} pts
-                          </span>
-                          <span className="text-[#5E5A53] tabular-nums">
-                            {formatDurationMMSS(c.duration_sec)}
-                          </span>
+                <div className="flex gap-3 overflow-x-auto pb-2">
+                  {clips.map((c, idx) => {
+                    const active = idx === selectedIndex;
+                    const thumbUrl = mediaUrl(
+                      c.preview_thumb_text_url ||
+                        c.thumb_text_url ||
+                        c.thumbnail_url ||
+                        c.thumb_clean_url
+                    );
+                    return (
+                      <button
+                        key={c.clip_id}
+                        type="button"
+                        onClick={() => setSelectedIndex(idx)}
+                        className={`clay-card flex shrink-0 items-center gap-3 p-2.5 text-left transition-all w-56 sm:w-64 ${
+                          active ? "ring-2 ring-[#E54826]" : "opacity-85 hover:opacity-100"
+                        }`}
+                      >
+                        <div className="h-16 w-10 shrink-0 overflow-hidden rounded-xl bg-[#171614]">
+                          {thumbUrl ? (
+                            <img
+                              src={thumbUrl}
+                              alt={c.hook_title}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <div className="flex h-full items-center justify-center text-[10px] font-mono text-white/50">
+                              9:16
+                            </div>
+                          )}
                         </div>
-                        <p className="truncate text-xs font-bold text-[#181715]">
-                          {c.hook_title}
-                        </p>
-                        <p className="truncate font-mono text-[10px] text-[#5E5A53]">
-                          {(
-                            (c.layouts && c.layouts.length > 0
-                              ? c.layouts
-                              : Array.from(
-                                  new Set(
-                                    (c.manifest?.shots || []).map((s) => s.layout)
-                                  )
-                                )) || ["TRACK"]
-                          ).join(" • ")}
-                        </p>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </section>
-          )}
-        </>
-      )}
-    </div>
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
+                            <span className="font-bold text-[#E54826] tabular-nums">
+                              {c.virality_score} pts
+                            </span>
+                            <span className="text-[#5E5A53] tabular-nums">
+                              {formatDurationMMSS(c.duration_sec)}
+                            </span>
+                          </div>
+                          <p className="truncate text-xs font-bold text-[#181715]">
+                            {c.hook_title}
+                          </p>
+                          <p className="truncate font-mono text-[10px] text-[#5E5A53]">
+                            {(
+                              (c.layouts && c.layouts.length > 0
+                                ? c.layouts
+                                : Array.from(
+                                    new Set((c.manifest?.shots || []).map((s) => s.layout))
+                                  )) || ["TRACK"]
+                            ).join(" • ")}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </>
+        )}
+      </div>
+    </>
   );
 }

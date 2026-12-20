@@ -168,13 +168,19 @@ export interface ThumbnailSpec {
 export interface AiThumbnailResponse {
   job_id: string;
   clip_id: string;
+  aspect_ratio?: "9:16" | "16:9";
+  cached?: boolean;
   image_url: string;
   thumbnail_url: string;
   thumbnail_clean_url: string;
+  thumbnail_ai_9x16_url?: string;
+  thumbnail_ai_16x9_url?: string;
   model_used: string;
   cost_usd: number;
   ai_generation_count: number;
   remaining_for_clip: number;
+  ai_thumb_count?: number;
+  ai_thumb_limit?: number;
   thumbnail: ThumbnailSpec;
 }
 
@@ -265,6 +271,14 @@ export interface TextLayoutDepthBeat {
 
 export type HookBarStyle = "shamani_dark" | "vermilion_pill" | "minimal_paper";
 
+export interface WatermarkRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  anchor?: string;
+}
+
 export interface HookBarLayout {
   enabled: boolean;
   kicker: string;
@@ -274,6 +288,7 @@ export interface HookBarLayout {
   scale: number;
   rotation_deg: number;
   style: HookBarStyle;
+  effective_start_sec?: number;
   is_user_overridden?: boolean;
 }
 
@@ -320,6 +335,7 @@ export interface TextLayoutConfig {
   foreground_cues: TextLayoutForegroundCue[];
   depth_beats: TextLayoutDepthBeat[];
   hook_bar?: HookBarLayout | null;
+  watermark_rect?: WatermarkRect | null;
   progress_bar_enabled?: boolean;
   emoji_overlays?: EmojiOverlaySpec[];
   broll_beats?: BrollBeatSpec[];
@@ -368,8 +384,23 @@ export interface BrandKit {
 export interface NleKitResponse {
   job_id: string;
   clip_id: string;
+  status?: string;
   nle_unlocked: boolean;
   credits_charged: number;
+  bundle_url: string;
+  files: string[];
+}
+
+export interface NleKitStatusResponse {
+  job_id: string;
+  clip_id: string;
+  status: string;
+  nle_unlocked: boolean;
+  nle_built_revision: number;
+  credits_charged: number;
+  progress_pct: number;
+  message: string;
+  error?: string | null;
   bundle_url: string;
   files: string[];
 }
@@ -408,6 +439,16 @@ export interface ClipManifest {
   on_screen_hook?: string;
   show_hook_banner?: boolean;
   watermark?: boolean;
+  is_watermarked?: boolean;
+  watermark_rect?: WatermarkRect | null;
+  render_state?: "preview_ready" | "dirty_layout" | "baking" | "baked_current" | "bake_failed" | string;
+  layout_revision?: number;
+  baked_revision?: number;
+  confidence_available?: boolean;
+  thumbnail_ai_9x16_url?: string;
+  thumbnail_ai_16x9_url?: string;
+  ai_thumb_count?: number;
+  ai_thumb_limit?: number;
   has_headroom_portrait?: boolean;
   depth_mode?: DepthMode;
   depth_render_mode?: DepthRenderMode;
@@ -443,6 +484,7 @@ export interface ClipManifest {
     template_overrides?: Record<string, unknown>;
     script?: CaptionScript;
     enabled: boolean;
+    confidence_available?: boolean;
     words: WordItem[];
   };
   thumbnail?: ThumbnailSpec;
@@ -473,6 +515,16 @@ export interface ClipSummary {
   on_screen_hook?: string;
   show_hook_banner?: boolean;
   watermark?: boolean;
+  is_watermarked?: boolean;
+  watermark_rect?: WatermarkRect | null;
+  render_state?: "preview_ready" | "dirty_layout" | "baking" | "baked_current" | "bake_failed" | string;
+  layout_revision?: number;
+  baked_revision?: number;
+  confidence_available?: boolean;
+  thumbnail_ai_9x16_url?: string;
+  thumbnail_ai_16x9_url?: string;
+  ai_thumb_count?: number;
+  ai_thumb_limit?: number;
   has_headroom_portrait?: boolean;
   depth_mode?: DepthMode;
   depth_render_mode?: DepthRenderMode;
@@ -544,6 +596,9 @@ export interface JobRecord {
     source_category?: string;
   } | null;
   source_duration_sec?: number | null;
+  target_clips?: number;
+  stt_mode?: string;
+  caption_script?: CaptionScript | string;
   template_id?: string;
   template_mode?: TemplateMode;
   preferred_template_ids?: string[];

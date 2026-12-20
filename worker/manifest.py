@@ -265,9 +265,9 @@ class TextLayoutDepthBeat(BaseModel):
     emphasis: Literal["hook", "punchline", "number"] = "hook"
     lines: list[str] = Field(default_factory=list)
     x_px: int = Field(default=540, ge=60, le=1020)
-    y_px: int = Field(default=510, ge=160, le=1450)
+    y_px: int = Field(default=510, ge=160, le=1680)
     ai_x_px: int = Field(default=540, ge=60, le=1020)
-    ai_y_px: int = Field(default=510, ge=160, le=1450)
+    ai_y_px: int = Field(default=510, ge=160, le=1680)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
     anchor: Literal["center"] = "center"
@@ -284,7 +284,7 @@ class HookBarLayout(BaseModel):
     kicker: str = ""
     title: str = ""
     x_px: int = Field(default=540, ge=80, le=1000)
-    y_px: int = Field(default=330, ge=180, le=1450)
+    y_px: int = Field(default=330, ge=160, le=1680)
     effective_start_sec: float = Field(default=0.0, ge=0.0)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
@@ -298,7 +298,7 @@ class EmojiOverlaySpec(BaseModel):
     start_sec: float = Field(ge=0.0)
     end_sec: float = Field(gt=0.0)
     x_px: int = Field(default=820, ge=72, le=1008)
-    y_px: int = Field(default=980, ge=200, le=1500)
+    y_px: int = Field(default=980, ge=160, le=1680)
     size_px: int = Field(default=72, ge=36, le=180)
     is_user_overridden: bool = False
 

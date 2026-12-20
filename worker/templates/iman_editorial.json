@@ -46,8 +46,8 @@
     "pill_bg_opacity": 0.0
   },
   "style": {
-    "outline": 0,
-    "shadow": 2,
+    "outline": 3,
+    "shadow": 3,
     "blur": 3.0,
     "active_scale_pct": 100,
     "animation": "weight_shift",

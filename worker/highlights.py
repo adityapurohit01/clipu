@@ -216,23 +216,90 @@ def parse_depth_hero_beats(
     )
 
 
+_SENTENCE_END_CHARS = (".", "?", "!", "।")
+
+
 def _snap_to_word_boundaries(
     words: list[TranscriptWord],
     target_start: float,
     target_end: float,
     total_duration: float,
 ) -> tuple[float, float]:
-    """Snap candidate start/end timestamps cleanly to word boundaries so words are never cut."""
+    """Snap candidate start/end timestamps cleanly to sentence/word boundaries so clauses are never cut."""
     if not words:
         s = max(0.0, min(target_start, max(0.0, total_duration - 1.0)))
         e = min(total_duration, max(s + 1.0, target_end))
         return round(s, 3), round(e, 3)
 
-    start_word = min(words, key=lambda w: abs(w.start - target_start))
-    end_word = min(words, key=lambda w: abs(w.end - target_end))
+    n = len(words)
+    start_idx = min(range(n), key=lambda i: abs(words[i].start - target_start))
+    end_idx = min(range(n), key=lambda i: abs(words[i].end - target_end))
 
-    s = max(0.0, start_word.start)
-    e = min(total_duration if total_duration > 0 else end_word.end, end_word.end)
+    def _is_sentence_start(idx: int) -> bool:
+        if idx <= 0:
+            return True
+        prev_txt = (words[idx - 1].word or "").strip()
+        if prev_txt.endswith(_SENTENCE_END_CHARS):
+            return True
+        return (words[idx].start - words[idx - 1].end) >= 0.45
+
+    def _is_sentence_end(idx: int) -> bool:
+        txt = (words[idx].word or "").strip()
+        if txt.endswith(_SENTENCE_END_CHARS):
+            return True
+        if idx + 1 < n and (words[idx + 1].start - words[idx].end) >= 0.55:
+            return True
+        return idx == n - 1
+
+    # 1) Fix mid-sentence or trailing-punctuation-word cold starts (e.g. "much. You are..." -> "You are...")
+    if not _is_sentence_start(start_idx):
+        # First check slightly forward (up to +1.8s) in case LLM clipped the trailing 1-2 words of prior speaker
+        fwd_cand = None
+        for i in range(start_idx + 1, min(n, start_idx + 7)):
+            if words[i].start - words[start_idx].start <= 1.8 and i < end_idx and _is_sentence_start(i):
+                fwd_cand = i
+                break
+        # Also check backward up to -3.0s to include the full opening clause if forward didn't match closely
+        bwd_cand = None
+        for i in range(start_idx - 1, max(-1, start_idx - 14), -1):
+            if words[start_idx].start - words[i].start <= 3.0 and _is_sentence_start(i):
+                bwd_cand = i
+                break
+        if bwd_cand is not None and (fwd_cand is None or (words[start_idx].start - words[bwd_cand].start) <= 1.6):
+            start_idx = bwd_cand
+        elif fwd_cand is not None:
+            start_idx = fwd_cand
+    elif start_idx + 1 <= end_idx:
+        # If snapped word itself is a stray single leftover terminal word like "much." or "okay.", advance past it
+        w_tok = (words[start_idx].word or "").strip()
+        if w_tok.endswith(_SENTENCE_END_CHARS) and start_idx + 1 < end_idx:
+            gap_next = words[start_idx + 1].start - words[start_idx].end
+            if gap_next >= 0.25 or len(w_tok.rstrip(".?!।")) <= 8:
+                start_idx += 1
+
+    # 2) Fix mid-sentence or bleeding-prefix endings (e.g. "...started. This is" or cut before punchline end)
+    if end_idx > start_idx and not _is_sentence_end(end_idx):
+        fwd_end = None
+        for i in range(end_idx + 1, min(n, end_idx + 16)):
+            if words[i].end - words[end_idx].end <= 4.0 and _is_sentence_end(i):
+                fwd_end = i
+                break
+        # Check if LLM bled 1-3 words into a brand-new sentence after an already-complete sentence
+        bwd_end = None
+        for i in range(end_idx - 1, max(start_idx, end_idx - 6), -1):
+            if words[end_idx].end - words[i].end <= 2.2 and (words[i].word or "").strip().endswith(_SENTENCE_END_CHARS):
+                bwd_end = i
+                break
+        if bwd_end is not None and (words[end_idx].end - words[bwd_end].end) <= 1.4:
+            end_idx = bwd_end
+        elif fwd_end is not None:
+            end_idx = fwd_end
+
+    if end_idx < start_idx:
+        end_idx = start_idx
+
+    s = max(0.0, words[start_idx].start)
+    e = min(total_duration if total_duration > 0 else words[end_idx].end, words[end_idx].end)
     if e <= s + 2.0:
         e = min(total_duration if total_duration > 0 else s + 12.0, s + 12.0)
     return round(s, 3), round(e, 3)
@@ -1045,17 +1112,17 @@ async def curate_highlights(
         else ""
     )
     system_prompt = (
-        "You are an elite viral short-form story editor. Given a timestamped transcript with "
-        "[XXX.Xs | MM:SS] timestamps, [MM:SS - AUDIO_PEAK], and [MM:SS - YT_MOST_REPLAYED_PEAK] markers, "
-        f"extract complete atomic story/joke/insight/debate/scene units ({min_sec:.0f}-{prompt_max:.0f}s; "
-        "completeness ALWAYS overrides target duration—accept a complete 14s joke or 115s story, NEVER cut mid-arc, "
-        f"and every clip MUST stay <= {prompt_max:.0f}s and NEVER exceed 179.5s total).\n"
+        "You are an elite viral YouTube Shorts & Instagram Reels editor. Given a timestamped transcript with "
+        "[STARTs-ENDs | MM:SS] timestamps, [MM:SS - AUDIO_PEAK], and [MM:SS - YT_MOST_REPLAYED_PEAK] markers, "
+        f"extract complete, ultra-engaging atomic story/joke/insight/debate/scene units ({min_sec:.0f}-{prompt_max:.0f}s; "
+        "tight high-retention pacing is king: 22-65s clips with fast payoff beat slow 100s+ rambling unless a multi-beat story earns the length; "
+        f"completeness ALWAYS overrides duration—NEVER cut mid-sentence or before the punchline/laugh lands, and ALWAYS stay <= {prompt_max:.0f}s and <= 179.5s).\n"
         "RULES:\n"
-        "1. Set is_complete_arc=true ONLY if the clip has a full setup->payoff/reaction arc and is NOT cut at a window boundary.\n"
-        "2. Separate adjacent jokes/premises by detecting premise resets vs. callbacks/tags.\n"
-        "3. source_start and source_end MUST be total SECONDS (the XXX.Xs number, NOT MM.SS!).\n"
-        "4. Score BOTH platforms 0-100: yt_shorts_score (2s curiosity hook, tight retention/replay) and "
-        "ig_reels_score (DM shareability, relatability, humor/debate trigger), plus best_platform.\n"
+        "1. Set is_complete_arc=true ONLY if the clip opens cleanly on a scroll-stopping sentence (NEVER mid-clause like 'much.' or 'basically,') and completes the full setup->escalation->punchline/reaction arc.\n"
+        "2. End AFTER the final punchline sentence completes AND allow room for immediate panel/crowd reaction.\n"
+        "3. source_start MUST match the exact STARTs of the first sentence and source_end MUST match the exact ENDs of the final closing sentence (in total SECONDS, NOT MM.SS!).\n"
+        "4. Score BOTH platforms 0-100: yt_shorts_score (instant 2s hook, replayability) and "
+        "ig_reels_score (comedy/shock/relatability, DM shareability), plus best_platform.\n"
         f"5. Generate ready-to-post metadata ({script_note}):\n"
         "   - on_screen_hook (<=55 chars, max 8-10 words, punchy 3.5s opening banner)\n"
         "   - thumbnail_text (<=24 chars, strictly 2-4 punchy cover words, distinct from yt_shorts_title)\n"
@@ -1691,6 +1758,7 @@ def slice_winning_clips(
             if proc.returncode != 0 or not out_clip.exists():
                 raise RuntimeError(f"Failed trimming snapped clip {cand.clip_id}: {proc.stderr.strip()}")
 
+            orig_s = cand.boundary_adjustments.original_start if cand.boundary_adjustments else final_start
             cand.clip_words = [
                 TranscriptWord(
                     word=w.word,
@@ -1699,7 +1767,7 @@ def slice_winning_clips(
                     confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
                 )
                 for w in transcript.words
-                if w.end >= final_start and w.start <= final_end
+                if ((w.start + w.end) / 2.0) >= max(final_start, orig_s - 0.04) and w.start <= final_end
             ]
             cand.depth_hero_beats = rebase_hero_beats_to_clip(
                 cand.depth_hero_beats,

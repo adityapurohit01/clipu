@@ -14,6 +14,7 @@ import { ClipManifest, WordItem } from "@/types/manifest";
 interface TranscriptConfidenceEditorProps {
   manifest: ClipManifest;
   originalWords?: WordItem[];
+  confidenceAvailable?: boolean;
   onChangeManifest: (next: ClipManifest) => void;
   onApplyAndRerender?: () => void | Promise<void>;
   applying?: boolean;
@@ -21,7 +22,7 @@ interface TranscriptConfidenceEditorProps {
   compact?: boolean;
 }
 
-const LOW_CONFIDENCE_THRESHOLD = 0.75;
+const LOW_CONFIDENCE_THRESHOLD = 0.65;
 const VERY_LOW_CONFIDENCE_THRESHOLD = 0.55;
 
 function wordConfidence(w: WordItem): number {
@@ -46,6 +47,7 @@ function isWordCut(
 export function TranscriptConfidenceEditor({
   manifest,
   originalWords,
+  confidenceAvailable,
   onChangeManifest,
   onApplyAndRerender,
   applying = false,
@@ -53,6 +55,8 @@ export function TranscriptConfidenceEditor({
   compact = false,
 }: TranscriptConfidenceEditorProps) {
   const [onlyLowConf, setOnlyLowConf] = useState(false);
+  const hasConfidenceData =
+    confidenceAvailable ?? Boolean(manifest.captions?.confidence_available);
 
   const words = manifest.captions.words || [];
   const trimStart = Number(manifest.audio?.trim_start_sec ?? 0);
@@ -60,8 +64,11 @@ export function TranscriptConfidenceEditor({
   const cutIntervals = manifest.audio?.cut_intervals ?? [];
 
   const lowConfCount = useMemo(
-    () => words.filter((w) => wordConfidence(w) < LOW_CONFIDENCE_THRESHOLD).length,
-    [words]
+    () =>
+      hasConfidenceData
+        ? words.filter((w) => wordConfidence(w) < LOW_CONFIDENCE_THRESHOLD).length
+        : 0,
+    [words, hasConfidenceData]
   );
 
   const cutCount = useMemo(
@@ -152,10 +159,14 @@ export function TranscriptConfidenceEditor({
           <span className="text-xs font-semibold text-[#181715]">
             Transcript &amp; Trim-by-Text ({words.length} words)
           </span>
-          {lowConfCount > 0 ? (
-            <span className="inline-flex items-center gap-1 rounded-full bg-[#D97706]/15 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#D97706]">
+          {!hasConfidenceData ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-medium text-[#5E5A53]">
+              Word confidence unavailable on cloud STT
+            </span>
+          ) : lowConfCount > 0 ? (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[#E54826]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#E54826]">
               <AlertTriangle className="h-3 w-3" />
-              {lowConfCount} low-confidence
+              {lowConfCount} low-confidence (&lt;0.65)
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]">
@@ -229,8 +240,8 @@ export function TranscriptConfidenceEditor({
         ) : (
           visibleEntries.map(({ w, idx }) => {
             const conf = wordConfidence(w);
-            const isLow = conf < LOW_CONFIDENCE_THRESHOLD;
-            const isVeryLow = conf < VERY_LOW_CONFIDENCE_THRESHOLD;
+            const isLow = hasConfidenceData && conf < LOW_CONFIDENCE_THRESHOLD;
+            const isVeryLow = hasConfidenceData && conf < VERY_LOW_CONFIDENCE_THRESHOLD;
             const cut = isWordCut(w, trimStart, trimEnd, cutIntervals);
             const isStartBoundary =
               trimStart > 0.01 && Math.abs(trimStart - w.start) < 0.02;
@@ -243,11 +254,9 @@ export function TranscriptConfidenceEditor({
                 className={`flex flex-wrap items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
                   cut
                     ? "border-[#181715]/10 bg-[#EAE5DC]/40 opacity-55"
-                    : isVeryLow
+                    : isLow
                       ? "border-[#E54826]/45 bg-[#E54826]/8"
-                      : isLow
-                        ? "border-[#D97706]/45 bg-[#D97706]/8"
-                        : "border-[#181715]/10 bg-[#EAE5DC]/65"
+                      : "border-[#181715]/10 bg-[#EAE5DC]/65"
                 }`}
               >
                 <input
@@ -257,8 +266,12 @@ export function TranscriptConfidenceEditor({
                   onChange={(e) =>
                     updateWordAt(idx, { word: e.target.value, confidence: 1.0 })
                   }
-                  className={`w-24 sm:w-28 rounded-lg border border-[#181715]/12 bg-[#FCFBF8] px-2 py-1 text-xs text-[#181715] outline-none focus:border-[#E54826] ${
-                    cut ? "line-through text-[#5E5A53]" : ""
+                  className={`min-h-[44px] sm:min-h-0 w-28 rounded-lg border border-[#181715]/12 bg-[#FCFBF8] px-2.5 py-1.5 sm:py-1 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826] ${
+                    cut
+                      ? "line-through text-[#5E5A53]"
+                      : isLow
+                        ? "underline decoration-[#E54826] decoration-wavy underline-offset-4"
+                        : ""
                   }`}
                 />
 
@@ -298,7 +311,7 @@ export function TranscriptConfidenceEditor({
                     disabled={disabled}
                     onClick={() => handleSetTrimStart(w)}
                     title="Trim clip to start at this word"
-                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                    className={`min-h-[44px] sm:min-h-0 rounded-md px-2.5 sm:px-1.5 py-1 sm:py-0.5 font-mono text-[11px] sm:text-[10px] transition-colors ${
                       isStartBoundary
                         ? "bg-[#181715] text-[#FCFBF8] font-semibold"
                         : "border border-[#181715]/15 bg-[#FCFBF8] text-[#5E5A53] hover:border-[#181715]/40 hover:text-[#181715]"
@@ -311,7 +324,7 @@ export function TranscriptConfidenceEditor({
                     disabled={disabled}
                     onClick={() => handleSetTrimEnd(w)}
                     title="Trim clip to end after this word"
-                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                    className={`min-h-[44px] sm:min-h-0 rounded-md px-2.5 sm:px-1.5 py-1 sm:py-0.5 font-mono text-[11px] sm:text-[10px] transition-colors ${
                       isEndBoundary
                         ? "bg-[#181715] text-[#FCFBF8] font-semibold"
                         : "border border-[#181715]/15 bg-[#FCFBF8] text-[#5E5A53] hover:border-[#181715]/40 hover:text-[#181715]"
@@ -324,7 +337,7 @@ export function TranscriptConfidenceEditor({
                     disabled={disabled}
                     onClick={() => handleToggleWordCut(w)}
                     title={cut ? "Restore this word" : "Cut this word from clip"}
-                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] transition-colors ${
+                    className={`min-h-[44px] sm:min-h-0 rounded-md px-2.5 sm:px-1.5 py-1 sm:py-0.5 font-mono text-[11px] sm:text-[10px] transition-colors ${
                       cut
                         ? "bg-[#E54826] text-white font-semibold"
                         : "border border-[#181715]/15 bg-[#FCFBF8] text-[#5E5A53] hover:border-[#E54826] hover:text-[#E54826]"

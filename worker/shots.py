@@ -248,7 +248,7 @@ def snap_boundaries_to_cuts(
     end_candidates = [
         c
         for c in cuts
-        if (rel_end - 0.5) <= c <= max_allowed_end
+        if max(rel_end - 0.12, last_word_end - 0.02) <= c <= max_allowed_end
         and c > snapped_start + 2.0
     ]
     valid_end_candidates: list[float] = []

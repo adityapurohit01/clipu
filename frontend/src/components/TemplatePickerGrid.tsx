@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Check, Lock, Sparkles } from "lucide-react";
+import { Check, Clapperboard, Lock } from "lucide-react";
 import { getTemplates } from "@/lib/api";
 import { CaptionTemplateSpec, TemplateMode } from "@/types/manifest";
 
@@ -454,7 +454,7 @@ export function TemplatePickerGrid({
                 key={opt.id}
                 type="button"
                 onClick={() => onChangeTemplateMode(opt.id)}
-                className={`flex-1 sm:flex-none rounded-xl px-3 py-1.5 font-mono text-[11px] font-semibold transition-all whitespace-nowrap ${
+                className={`min-h-[44px] md:min-h-0 flex-1 sm:flex-none rounded-xl px-3 py-1.5 font-mono text-[11px] font-semibold transition-all whitespace-nowrap ${
                   templateMode === opt.id
                     ? "bg-[#181715] text-[#FCFBF8] shadow-clay-sm"
                     : "text-[#5E5A53] hover:text-[#181715]"
@@ -471,7 +471,7 @@ export function TemplatePickerGrid({
         <div className="clay-well p-4 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs font-bold text-[#181715]">
-              <Sparkles className="h-3.5 w-3.5 text-[#E54826]" />
+              <Clapperboard className="h-3.5 w-3.5 text-[#E54826]" />
               Two-Layer AI Auto Director Active
             </div>
             <span className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]">
@@ -493,13 +493,13 @@ export function TemplatePickerGrid({
                 ? `Pick 2–4 Preferred Styles (${preferredTemplateIds.length}/4 selected)`
                 : "Caption & Motion-Typography Template"}
             </span>
-            <div className="flex flex-wrap gap-1">
+            <div className="flex flex-wrap gap-1.5">
               {FILTER_TABS.map((tab) => (
                 <button
                   key={tab.id}
                   type="button"
                   onClick={() => setFilter(tab.id)}
-                  className={`rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold transition-colors ${
+                  className={`min-h-[44px] md:min-h-0 rounded-full px-3 md:px-2.5 py-1 font-mono text-[11px] md:text-[10px] font-semibold transition-colors ${
                     filter === tab.id
                       ? "bg-[#181715] text-[#FCFBF8]"
                       : "bg-[#EAE5DC] text-[#5E5A53] hover:text-[#181715]"
@@ -518,8 +518,9 @@ export function TemplatePickerGrid({
           )}
 
           <div
-            className={`grid gap-2.5 ${
-              compact ? "grid-cols-2" : "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5"
+            data-testid="template-picker-list"
+            className={`flex md:grid overflow-x-auto md:overflow-visible snap-x snap-mandatory gap-3 md:gap-2.5 pb-2 -mx-4 px-4 md:mx-0 md:px-0 md:pb-0 ${
+              compact ? "md:grid-cols-2" : "md:grid-cols-3 lg:grid-cols-5"
             }`}
           >
             {visible.map((tpl) => {
@@ -540,7 +541,7 @@ export function TemplatePickerGrid({
                       onSelectTemplate(tpl.template_id);
                     }
                   }}
-                  className={`group flex flex-col justify-between rounded-2xl border p-2.5 text-left transition-all ${
+                  className={`group flex w-[220px] shrink-0 snap-start md:w-auto flex-col justify-between rounded-2xl border p-2.5 text-left transition-all ${
                     isSelected
                       ? "border-[#E54826] bg-[#FCFBF8] ring-2 ring-[#E54826]/25 shadow-clay-sm"
                       : "border-[#181715]/10 bg-[#FCFBF8]/80 hover:border-[#181715]/25"
@@ -579,11 +580,11 @@ export function TemplatePickerGrid({
       {showVariantControls && onSelectVariant && (
         <div className="clay-well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-xs">
           <span className="font-medium text-[#181715]">Depth Accent Variant:</span>
-          <div className="flex gap-1.5">
+          <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
               onClick={() => onSelectVariant("monument")}
-              className={`rounded-full px-3 py-1 font-mono text-[11px] font-semibold ${
+              className={`min-h-[44px] md:min-h-0 rounded-full px-3 py-1 font-mono text-[11px] font-semibold ${
                 selectedVariant === "monument"
                   ? "bg-[#181715] text-[#A3E635]"
                   : "bg-[#FCFBF8] text-[#5E5A53]"
@@ -594,7 +595,7 @@ export function TemplatePickerGrid({
             <button
               type="button"
               onClick={() => onSelectVariant("kumar")}
-              className={`rounded-full px-3 py-1 font-mono text-[11px] font-semibold ${
+              className={`min-h-[44px] md:min-h-0 rounded-full px-3 py-1 font-mono text-[11px] font-semibold ${
                 selectedVariant === "kumar"
                   ? "bg-[#181715] text-[#EF4444]"
                   : "bg-[#FCFBF8] text-[#5E5A53]"

@@ -237,9 +237,13 @@ def _choose_smart_fg_coords(
     shot: ShotSpec | None,
     default_y: int = 1145,
     split_y: int = 960,
+    blocked_bands: Sequence[tuple[int, int]] = (),
 ) -> tuple[int, int]:
-    """Choose non-overlapping (x_px, y_px) inside 2026 safe box [x:120..888, y:288..1248]."""
+    """Choose non-overlapping (x_px, y_px) inside 2026 safe box [x:120..888, y:288..1248], avoiding text layers & faces."""
     center_x = 504  # centered horizontally inside TikTok/Reels safe box (120..888)
+
+    def _hits_blocked(y_val: int) -> bool:
+        return any(lo <= y_val <= hi for lo, hi in blocked_bands)
 
     if seg is not None:
         if seg.layout == "SPLIT":
@@ -256,42 +260,64 @@ def _choose_smart_fg_coords(
                     return center_x, 960
             return center_x, y_cand
 
-        # Single or dual horizontal faces
+        # Single or multiple speakers
         faces = [z.face_box for z in seg.zones]
         y_cand = max(288, min(1248, default_y))
         if not faces:
+            if not _hits_blocked(y_cand):
+                return center_x, y_cand
+            for alt in (1185, 1100, 1020, 1235, 920):
+                if not _hits_blocked(alt):
+                    return center_x, alt
             return center_x, y_cand
 
-        # Check whether candidate band collides with any face (+55px vertical padding)
-        collides = any((fb[1] - 55) <= y_cand <= (fb[3] + 55) for fb in faces)
-        if not collides:
+        def _hits_faces(y_val: int, pad: int = 52) -> bool:
+            return any((fb[1] - pad) <= y_val <= (fb[3] + pad) for fb in faces)
+
+        if not _hits_faces(y_cand) and not _hits_blocked(y_cand):
             return center_x, y_cand
 
-        # Try placing cleanly below the lowest face inside safe zone [288..1248]
+        # Prefer lower safe-zone slots before ever jumping upward near HookBar/DepthBeats
         lowest_face_y2 = max(fb[3] for fb in faces)
-        below_y = lowest_face_y2 + 95
-        if below_y <= 1248:
-            return center_x, max(288, below_y)
+        lower_candidates = [
+            lowest_face_y2 + 85,
+            1215,
+            1165,
+            1085,
+            1240,
+        ]
+        for cand in lower_candidates:
+            c_clamped = max(288, min(1248, int(cand)))
+            if not _hits_faces(c_clamped, pad=50) and not _hits_blocked(c_clamped):
+                return center_x, c_clamped
 
-        # Otherwise place cleanly above highest face inside safe zone [310..1248]
-        highest_face_y1 = min(fb[1] for fb in faces)
-        above_y = highest_face_y1 - 95
-        if above_y >= 310:
-            return center_x, min(1248, above_y)
-
-        # Last resort: shift slightly away from single off-center face if possible
-        if len(faces) == 1:
+        # Side-shift around a single off-center face if possible inside lower zone
+        if len(faces) == 1 and not _hits_blocked(y_cand):
             fcx = (faces[0][0] + faces[0][2]) / 2.0
             if fcx < 420:
                 return 640, y_cand
             if fcx > 640:
                 return 380, y_cand
+
+        # Only move above highest face if completely clear of both faces AND HookBar/DepthBeat blocked_bands
+        highest_face_y1 = min(fb[1] for fb in faces)
+        above_y = highest_face_y1 - 95
+        if above_y >= 310 and not _hits_faces(above_y, pad=40) and not _hits_blocked(above_y):
+            return center_x, min(1248, above_y)
+
+        # Fallback: pick clean lower dialogue band that never overlaps HookBar or DepthHero beats
+        for fallback_low in (1220, 1185, 1145, 1080):
+            if not _hits_blocked(fallback_low):
+                return center_x, fallback_low
         return center_x, 1210
 
     if shot is not None:
         if shot.layout == "SPLIT":
             return center_x, split_y
-        return center_x, max(288, min(1248, shot.caption_y if shot.caption_y != 1150 else default_y))
+        y_shot = max(288, min(1248, shot.caption_y if shot.caption_y != 1150 else default_y))
+        if not _hits_blocked(y_shot):
+            return center_x, y_shot
+        return center_x, 1210
 
     return center_x, max(288, min(1248, default_y))
 
@@ -427,15 +453,24 @@ def _choose_smart_hook_bar(
 
     first_seg = scene_layout_map.segments[0] if (scene_layout_map and scene_layout_map.segments) else None
     first_layout = first_seg.layout if first_seg else (manifest.shots[0].layout if manifest.shots else "TRACK")
-    y_px = 820 if first_layout == "SPLIT" else 330
-    if first_seg and first_seg.zones and first_layout != "SPLIT":
-        top_face_y1 = min(z.face_box[1] for z in first_seg.zones)
-        top_face_y2 = max(z.face_box[3] for z in first_seg.zones)
-        if top_face_y1 - 45 <= y_px <= top_face_y2 + 45:
-            if top_face_y1 >= 340:
-                y_px = max(290, top_face_y1 - 65)
-            elif top_face_y2 <= 740:
-                y_px = min(780, top_face_y2 + 75)
+    y_px = 820 if first_layout == "SPLIT" else 310
+    if scene_layout_map and scene_layout_map.segments and first_layout != "SPLIT":
+        # Check faces across the entire opening 8s window so subsequent close-up cuts don't collide with HookBar
+        early_faces = [
+            z.face_box
+            for seg in scene_layout_map.segments
+            if seg.start_sec < 8.0 and seg.layout != "SPLIT"
+            for z in seg.zones
+        ]
+        if early_faces:
+            # Face detector boxes start around eyebrows; reserve ~30% of face height above box top for hair/crown
+            min_crown_y = min(fb[1] - 0.30 * max(40, fb[3] - fb[1]) for fb in early_faces)
+            max_face_y2 = max(fb[3] for fb in early_faces)
+            if min_crown_y - 45 <= y_px:
+                if min_crown_y >= 240:
+                    y_px = max(185, int(round(min_crown_y - 50)))
+                elif max_face_y2 <= 740:
+                    y_px = min(780, max_face_y2 + 80)
 
     kicker = (manifest.arc_type or "HIGHLIGHT").upper()
     return HookBarLayout(
@@ -472,106 +507,9 @@ def compute_smart_text_layout(
     plan = getattr(manifest.captions, "template_plan", None)
     overrides = dict(manifest.captions.template_overrides or {})
     fg_segments = list(plan.foreground_segments) if (plan is not None and plan.foreground_segments) else []
+    existing_tl = getattr(manifest, "text_layout", None)
 
-    cues: list[TextLayoutForegroundCue] = []
-    cue_counter = 1
-
-    if words:
-        if len(fg_segments) > 1:
-            buckets: list[tuple[int, str, str | None, list[CaptionWord]]] = [
-                (idx, seg.template_id, seg.variant, []) for idx, seg in enumerate(fg_segments)
-            ]
-            for w in words:
-                w_mid = (w.start + w.end) / 2.0
-                matched = len(buckets) - 1
-                for idx, seg in enumerate(fg_segments):
-                    if seg.start_sec <= w_mid <= seg.end_sec or w_mid < seg.start_sec:
-                        matched = idx
-                        break
-                buckets[matched][3].append(w)
-        else:
-            tid = (
-                fg_segments[0].template_id
-                if len(fg_segments) == 1
-                else (manifest.captions.template_id or manifest.captions.preset)
-            )
-            if tid == "auto":
-                tid = plan.body_template_id if plan else "hormozi_punch"
-            var = fg_segments[0].variant if len(fg_segments) == 1 else overrides.get("variant")
-            buckets = [(0, tid, str(var) if var else None, words)]
-
-        for seg_idx, tpl_id, variant, seg_words in buckets:
-            if not seg_words:
-                continue
-            seg_ov = dict(overrides)
-            if variant:
-                seg_ov["variant"] = variant
-            tpl = resolve_template_for_clip(tpl_id, manifest.captions.preset, seg_ov)
-            raw_lines = _split_words_into_lines(seg_words, max_words_per_line=tpl.max_words_per_line)
-
-            # Group 1 or 2 visual lines per interactive cue
-            step = max(1, min(2, int(tpl.max_lines or 2)))
-            idx = 0
-            while idx < len(raw_lines):
-                chunk_lines = raw_lines[idx : idx + step]
-                idx += step
-                flat_words = [w for ln in chunk_lines for w in ln]
-                if not flat_words:
-                    continue
-                c_start = round(max(0.0, flat_words[0].start), 3)
-                c_end = round(max(c_start + 0.15, flat_words[-1].end), 3)
-                t_mid = (c_start + c_end) / 2.0
-                scene_seg = _find_scene_segment(s_map, t_mid)
-                shot_match = next(
-                    (sh for sh in manifest.shots if sh.start <= t_mid <= sh.end),
-                    manifest.shots[0] if manifest.shots else None,
-                )
-                ai_x, ai_y = _choose_smart_fg_coords(
-                    seg=scene_seg,
-                    shot=shot_match,
-                    default_y=tpl.style.default_y,
-                    split_y=tpl.style.split_y,
-                )
-
-                line_strings: list[str] = []
-                for ln in chunk_lines:
-                    txt = " ".join(normalize_nfc(w.word) for w in ln).strip()
-                    if txt:
-                        line_strings.append(txt)
-
-                cues.append(
-                    TextLayoutForegroundCue(
-                        id=f"fg_{cue_counter:03d}",
-                        segment_index=seg_idx,
-                        template_id=tpl.template_id,
-                        variant=variant,
-                        start_sec=c_start,
-                        end_sec=c_end,
-                        lines=line_strings,
-                        words=[
-                            TextLayoutWord(
-                                text=normalize_nfc(w.word),
-                                start_sec=round(max(0.0, w.start), 3),
-                                end_sec=round(max(w.start + 0.02, w.end), 3),
-                                emphasis=bool(w.emphasis),
-                                confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
-                            )
-                            for w in flat_words
-                        ],
-                        x_px=ai_x,
-                        y_px=ai_y,
-                        ai_x_px=ai_x,
-                        ai_y_px=ai_y,
-                        scale=1.0,
-                        rotation_deg=0.0,
-                        anchor="center",
-                        layer="front",
-                        is_user_overridden=False,
-                    )
-                )
-                cue_counter += 1
-
-    # Map depth beats (hard-suppress on SPLIT / non_portrait_layout so 240px text never burns across split speakers)
+    # Map depth beats FIRST (hard-suppress on SPLIT / non_portrait_layout so 240px text never burns across split speakers)
     is_split = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
         s_map is not None and any(seg.layout == "SPLIT" for seg in (s_map.segments or []))
     )
@@ -636,7 +574,6 @@ def compute_smart_text_layout(
             )
         )
 
-    existing_tl = getattr(manifest, "text_layout", None)
     hook_bar = _choose_smart_hook_bar(manifest=manifest, scene_layout_map=s_map)
     clip_end_est = max(
         [s.end for s in (manifest.shots or [])] + ([words[-1].end] if words else []),
@@ -651,6 +588,114 @@ def compute_smart_text_layout(
             hook_bar.effective_start_sec = max(0.0, eff_start)
         else:
             hook_bar.effective_start_sec = 0.0
+
+    cues: list[TextLayoutForegroundCue] = []
+    cue_counter = 1
+
+    if words:
+        if len(fg_segments) > 1:
+            buckets: list[tuple[int, str, str | None, list[CaptionWord]]] = [
+                (idx, seg.template_id, seg.variant, []) for idx, seg in enumerate(fg_segments)
+            ]
+            for w in words:
+                w_mid = (w.start + w.end) / 2.0
+                matched = len(buckets) - 1
+                for idx, seg in enumerate(fg_segments):
+                    if seg.start_sec <= w_mid <= seg.end_sec or w_mid < seg.start_sec:
+                        matched = idx
+                        break
+                buckets[matched][3].append(w)
+        else:
+            tid = (
+                fg_segments[0].template_id
+                if len(fg_segments) == 1
+                else (manifest.captions.template_id or manifest.captions.preset)
+            )
+            if tid == "auto":
+                tid = plan.body_template_id if plan else "hormozi_punch"
+            var = fg_segments[0].variant if len(fg_segments) == 1 else overrides.get("variant")
+            buckets = [(0, tid, str(var) if var else None, words)]
+
+        for seg_idx, tpl_id, variant, seg_words in buckets:
+            if not seg_words:
+                continue
+            seg_ov = dict(overrides)
+            if variant:
+                seg_ov["variant"] = variant
+            tpl = resolve_template_for_clip(tpl_id, manifest.captions.preset, seg_ov)
+            raw_lines = _split_words_into_lines(seg_words, max_words_per_line=tpl.max_words_per_line)
+
+            # Group 1 or 2 visual lines per interactive cue
+            step = max(1, min(2, int(tpl.max_lines or 2)))
+            idx = 0
+            while idx < len(raw_lines):
+                chunk_lines = raw_lines[idx : idx + step]
+                idx += step
+                flat_words = [w for ln in chunk_lines for w in ln]
+                if not flat_words:
+                    continue
+                c_start = round(max(0.0, flat_words[0].start), 3)
+                c_end = round(max(c_start + 0.15, flat_words[-1].end), 3)
+                t_mid = (c_start + c_end) / 2.0
+                scene_seg = _find_scene_segment(s_map, t_mid)
+                shot_match = next(
+                    (sh for sh in manifest.shots if sh.start <= t_mid <= sh.end),
+                    manifest.shots[0] if manifest.shots else None,
+                )
+                blocked_bands: list[tuple[int, int]] = []
+                if hook_bar is not None and hook_bar.enabled and c_end >= float(hook_bar.effective_start_sec or 0.0):
+                    hy = int(hook_bar.y_px)
+                    blocked_bands.append((hy - 95, hy + 95))
+                for db in depth_cues:
+                    if not (c_end <= db.start_sec or c_start >= db.end_sec):
+                        dy = int(db.y_px)
+                        blocked_bands.append((dy - 145, dy + 145))
+
+                ai_x, ai_y = _choose_smart_fg_coords(
+                    seg=scene_seg,
+                    shot=shot_match,
+                    default_y=tpl.style.default_y,
+                    split_y=tpl.style.split_y,
+                    blocked_bands=blocked_bands,
+                )
+
+                line_strings: list[str] = []
+                for ln in chunk_lines:
+                    txt = " ".join(normalize_nfc(w.word) for w in ln).strip()
+                    if txt:
+                        line_strings.append(txt)
+
+                cues.append(
+                    TextLayoutForegroundCue(
+                        id=f"fg_{cue_counter:03d}",
+                        segment_index=seg_idx,
+                        template_id=tpl.template_id,
+                        variant=variant,
+                        start_sec=c_start,
+                        end_sec=c_end,
+                        lines=line_strings,
+                        words=[
+                            TextLayoutWord(
+                                text=normalize_nfc(w.word),
+                                start_sec=round(max(0.0, w.start), 3),
+                                end_sec=round(max(w.start + 0.02, w.end), 3),
+                                emphasis=bool(w.emphasis),
+                                confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
+                            )
+                            for w in flat_words
+                        ],
+                        x_px=ai_x,
+                        y_px=ai_y,
+                        ai_x_px=ai_x,
+                        ai_y_px=ai_y,
+                        scale=1.0,
+                        rotation_deg=0.0,
+                        anchor="center",
+                        layer="front",
+                        is_user_overridden=False,
+                    )
+                )
+                cue_counter += 1
 
     if existing_tl is not None and existing_tl.emoji_overlays and any(e.is_user_overridden for e in existing_tl.emoji_overlays):
         emoji_overlays = list(existing_tl.emoji_overlays)
@@ -716,11 +761,14 @@ def sync_manifest_from_text_layout(manifest: ClipManifest) -> None:
         if tl.hook_bar.title.strip():
             manifest.on_screen_hook = tl.hook_bar.title.strip()
         if tl.hook_bar.enabled:
-            opening_depth = next((b for b in (tl.depth_beats or []) if b.start_sec < 1.5), None)
-            if opening_depth is not None and abs(int(tl.hook_bar.y_px) - int(opening_depth.y_px)) < 260:
-                tl.hook_bar.effective_start_sec = round(float(opening_depth.end_sec), 3)
-            else:
+            if tl.hook_bar.is_user_overridden:
                 tl.hook_bar.effective_start_sec = 0.0
+            else:
+                opening_depth = next((b for b in (tl.depth_beats or []) if b.start_sec < 1.5), None)
+                if opening_depth is not None and abs(int(tl.hook_bar.y_px) - int(opening_depth.y_px)) < 260:
+                    tl.hook_bar.effective_start_sec = round(float(opening_depth.end_sec), 3)
+                else:
+                    tl.hook_bar.effective_start_sec = 0.0
     tl.watermark_rect = compute_watermark_rect(
         tl.hook_bar,
         width=int(manifest.output_video.width or 1080),

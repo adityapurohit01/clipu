@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import re
@@ -24,8 +25,18 @@ from worker.compute_adapter import get_compute_profile
 from worker.hardware import HardwareProfile, detect_hardware_profile
 from worker.ingest import probe_media
 from worker.manifest import CaptionWord, ClipManifest, DepthHeroBeat, PaneSpec, ShotSpec
-from worker.matte_stabilizer import stabilize_matte_sequence
-from worker.matting import MattingBackend, get_matting_backend, run_selective_matting
+from worker.matte_stabilizer import (
+    _apply_choke_feather_fullrange,
+    _warp_alpha_by_flow,
+    fast_guided_filter,
+    is_hard_shot_cut,
+)
+from worker.matting import (
+    MattingBackend,
+    compute_active_beat_frame_indices,
+    get_matting_backend,
+    get_matting_semaphore,
+)
 from worker.polish_fx import (
     build_audio_fx_filtergraph,
     build_broll_overlay_filters,
@@ -930,35 +941,150 @@ def _resolve_effective_depth_beats(manifest: ClipManifest, total_dur: float) -> 
     ]
 
 
-def _read_video_frames_bgr(video_path: Path) -> list[np.ndarray]:
-    """Decode all frames from a short reframed clip sequentially for matte inference."""
-    cap = cv2.VideoCapture(str(video_path))
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open reframed video for matting: {video_path}")
-    frames: list[np.ndarray] = []
-    try:
-        while True:
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            frames.append(frame)
-    finally:
-        cap.release()
-    return frames
+def _evaluate_occlusion_from_samples(
+    sampled_strips: dict[int, tuple[int, np.ndarray]],
+    fps: float,
+    beats: Sequence[DepthHeroBeat],
+    frame_w: int = 1080,
+    frame_h: int = 1920,
+    hero_band_h: int = 210,
+    hero_y_min: int = 320,
+    hero_y_max: int = 780,
+) -> list[DepthHeroBeat]:
+    """Streaming Stage 5 Occlusion Readability Guard over sampled horizontal matte strips (low RAM)."""
+    if not beats or not sampled_strips:
+        return [b.model_copy() for b in beats]
+
+    safe_fps = max(1.0, float(fps or 30.0))
+    default_center_y = (hero_y_min + hero_y_max) // 2
+
+    def _overlap_for_band(indices: list[int], cy: int) -> float:
+        y0 = max(0, cy - hero_band_h // 2)
+        y1 = min(frame_h, cy + hero_band_h // 2)
+        if y1 <= y0 or not indices:
+            return 0.0
+        ratios: list[float] = []
+        for idx in indices:
+            item = sampled_strips.get(idx)
+            if item is None:
+                continue
+            strip_y0, strip = item
+            ly0 = max(0, y0 - strip_y0)
+            ly1 = min(strip.shape[0], y1 - strip_y0)
+            if ly1 <= ly0:
+                continue
+            ratios.append(float(np.mean(strip[ly0:ly1, :] > 127)))
+        return float(np.mean(ratios)) if ratios else 0.0
+
+    adjusted: list[DepthHeroBeat] = []
+    for beat in beats:
+        nb = beat.model_copy()
+        if nb.promote_to_front:
+            adjusted.append(nb)
+            continue
+
+        f0 = max(0, int(np.floor(nb.start_sec * safe_fps)))
+        f1 = int(np.ceil(nb.end_sec * safe_fps))
+        cand_idxs = sorted(k for k in sampled_strips if f0 <= k <= f1)
+        if not cand_idxs:
+            adjusted.append(nb)
+            continue
+
+        base_cy = nb.y_pos if nb.y_pos is not None else default_center_y
+        base_ov = _overlap_for_band(cand_idxs, base_cy)
+        if base_ov < 0.05:
+            nb.promote_to_front = True
+            nb.y_pos = base_cy
+        elif base_ov <= 0.52:
+            nb.y_pos = base_cy
+        else:
+            best_cy = base_cy
+            best_ov = base_ov
+            for delta in (-20, 20, -40, 40, -60, 60, -80, 80):
+                cand_cy = max(hero_y_min + hero_band_h // 4, min(hero_y_max - hero_band_h // 4, base_cy + delta))
+                ov = _overlap_for_band(cand_idxs, cand_cy)
+                if 0.05 <= ov <= 0.52:
+                    best_cy = cand_cy
+                    best_ov = ov
+                    break
+                if ov < best_ov:
+                    best_cy = cand_cy
+                    best_ov = ov
+            nb.y_pos = best_cy
+            if best_ov > 0.60 or best_ov < 0.05:
+                nb.promote_to_front = True
+        adjusted.append(nb)
+    return adjusted
 
 
-def _encode_matte_temp_mp4(
-    mattes_uint8: Sequence[np.ndarray],
-    matte_path: Path,
+def _stream_depth_matte_to_mp4(
+    *,
+    clean_video_path: Path,
+    matte_out_path: Path,
     fps: float,
     out_w: int,
     out_h: int,
+    beats: Sequence[DepthHeroBeat],
+    shots: Sequence[ShotSpec],
+    backend: MattingBackend,
+    depth_mode: str,
+    hw: HardwareProfile,
+    choke_px: int,
+    feather_px: float,
     threads: int,
-) -> None:
-    """Pipe 8-bit full-range matte frames into matte_temp.mp4 without -shortest."""
-    if not mattes_uint8:
-        raise ValueError("Cannot encode empty matte sequence")
+    existing_matte_path: Path | None = None,
+    merge_beats: Sequence[DepthHeroBeat] = (),
+) -> tuple[bool, list[DepthHeroBeat], str]:
+    """Stream frames 1-by-1 through matting + optical-flow stabilization straight to FFmpeg stdin (<200MB RAM)."""
+    cap = cv2.VideoCapture(str(clean_video_path))
+    if not cap.isOpened():
+        return False, list(beats), f"Could not open {clean_video_path}"
 
+    total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total_est <= 0:
+        # Count once via fast grab without decoding pixels
+        cnt = 0
+        while cap.grab():
+            cnt += 1
+        cap.release()
+        total_est = cnt
+        cap = cv2.VideoCapture(str(clean_video_path))
+
+    if total_est <= 0:
+        cap.release()
+        return False, list(beats), "Decoded 0 frames"
+
+    active_indices = compute_active_beat_frame_indices(
+        total_frames=total_est,
+        fps=fps,
+        depth_hero_beats=beats,
+        depth_mode=depth_mode,
+    )
+    if not active_indices:
+        cap.release()
+        return False, list(beats), "no_active_hero_beats"
+
+    active_set = set(active_indices)
+    safe_fps = max(1.0, float(fps or 30.0))
+
+    # Pick up to 8 sample frame indices per beat for Stage 5 occlusion guard (tiny crop strips only)
+    sample_set: set[int] = set()
+    for b in beats:
+        if b.promote_to_front:
+            continue
+        bf0 = max(0, int(np.floor(b.start_sec * safe_fps)))
+        bf1 = min(total_est - 1, int(np.ceil(b.end_sec * safe_fps)))
+        step = max(1, (bf1 - bf0 + 1) // 8)
+        for k in range(bf0, bf1 + 1, step):
+            sample_set.add(k)
+
+    strip_x0 = max(0, int(round(out_w * 0.12)))
+    strip_x1 = min(out_w, int(round(out_w * 0.88)))
+    strip_y0 = max(0, 200)
+    strip_y1 = min(out_h, 900)
+    sampled_strips: dict[int, tuple[int, np.ndarray]] = {}
+
+    tmp_matte_out = matte_out_path.with_name(f"._tmp_{matte_out_path.name}")
     cmd = [
         "ffmpeg",
         "-y",
@@ -990,13 +1116,132 @@ def _encode_matte_temp_mp4(
         "-color_range",
         "pc",
         "-an",
-        str(matte_path),
+        str(tmp_matte_out),
     ]
-    payload = b"".join(np.ascontiguousarray(m, dtype=np.uint8).tobytes() for m in mattes_uint8)
-    proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=300)
-    if proc.returncode != 0 or not matte_path.exists():
-        err = proc.stderr.decode("utf-8", errors="replace").strip() if proc.stderr else "unknown error"
-        raise RuntimeError(f"matte_temp.mp4 encode failed: {err}")
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    existing_cap = cv2.VideoCapture(str(existing_matte_path)) if (existing_matte_path and existing_matte_path.exists()) else None
+    white_bytes = np.full((out_h, out_w), 255, dtype=np.uint8).tobytes()
+
+    dis_flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+    shot_cut_frames = {max(0, int(round(s.start * safe_fps))) for s in shots[1:]}
+    prev_small_bgr: np.ndarray | None = None
+    prev_small_gray: np.ndarray | None = None
+    prev_alpha_model: np.ndarray | None = None
+    prev_active_idx = -2
+    frames_written = 0
+
+    try:
+        sem = get_matting_semaphore(hw)
+        with sem:
+            idx = 0
+            while True:
+                if idx not in active_set:
+                    if not cap.grab():
+                        break
+                    wrote_existing = False
+                    if existing_cap is not None and existing_cap.isOpened():
+                        ok_ex, ex_f = existing_cap.read()
+                        if ok_ex and ex_f is not None:
+                            t_sec = idx / safe_fps
+                            in_merge = any(b.start_sec - 0.05 <= t_sec <= b.end_sec + 0.05 for b in merge_beats)
+                            if not in_merge:
+                                gray_ex = cv2.cvtColor(ex_f, cv2.COLOR_BGR2GRAY)
+                                if gray_ex.shape[:2] != (out_h, out_w):
+                                    gray_ex = cv2.resize(gray_ex, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+                                if idx in sample_set and strip_y1 > strip_y0 and strip_x1 > strip_x0:
+                                    sampled_strips[idx] = (strip_y0, gray_ex[strip_y0:strip_y1, strip_x0:strip_x1].copy())
+                                assert proc.stdin is not None
+                                proc.stdin.write(np.ascontiguousarray(gray_ex, dtype=np.uint8).tobytes())
+                                wrote_existing = True
+                    if not wrote_existing:
+                        assert proc.stdin is not None
+                        proc.stdin.write(white_bytes)
+                    prev_alpha_model = None
+                    prev_small_bgr = None
+                    prev_small_gray = None
+                    frames_written += 1
+                    idx += 1
+                    continue
+
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    break
+                if existing_cap is not None and existing_cap.isOpened():
+                    existing_cap.grab()
+
+                if frame.shape[1] != out_w or frame.shape[0] != out_h:
+                    frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+                raw_alpha = backend.predict_alpha(frame)
+                small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
+                small_gray = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2GRAY)
+
+                if prev_alpha_model is not None and (
+                    idx != prev_active_idx + 1
+                    or idx in shot_cut_frames
+                    or (prev_small_bgr is not None and is_hard_shot_cut(prev_small_bgr, small_bgr))
+                ):
+                    prev_alpha_model = None
+
+                raw_f = np.clip(np.asarray(raw_alpha, dtype=np.float32), 0.0, 1.0)
+                if prev_alpha_model is not None and prev_small_gray is not None and prev_alpha_model.shape == raw_f.shape:
+                    warped_prev, blend_w = _warp_alpha_by_flow(prev_alpha_model, prev_small_gray, small_gray, dis_flow)
+                    stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
+                else:
+                    stab_model = raw_f
+
+                prev_alpha_model = stab_model
+                prev_small_bgr = small_bgr
+                prev_small_gray = small_gray
+                prev_active_idx = idx
+
+                guided = fast_guided_filter(frame, stab_model, radius=4, eps=1e-4, subsample=2)
+                u8 = _apply_choke_feather_fullrange(guided, choke_px=choke_px, feather_px=feather_px)
+                if idx in sample_set and strip_y1 > strip_y0 and strip_x1 > strip_x0:
+                    sampled_strips[idx] = (strip_y0, u8[strip_y0:strip_y1, strip_x0:strip_x1].copy())
+
+                assert proc.stdin is not None
+                proc.stdin.write(np.ascontiguousarray(u8, dtype=np.uint8).tobytes())
+                frames_written += 1
+                idx += 1
+                if frames_written % 300 == 0:
+                    gc.collect()
+
+        if proc.stdin is not None:
+            proc.stdin.close()
+        stderr_out = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        ret = proc.wait(timeout=300)
+        if ret != 0 or frames_written == 0 or not tmp_matte_out.exists():
+            tmp_matte_out.unlink(missing_ok=True)
+            return False, list(beats), stderr_out or "matte stream encode failed"
+
+        shutil.move(str(tmp_matte_out), str(matte_out_path))
+        adjusted = _evaluate_occlusion_from_samples(
+            sampled_strips=sampled_strips,
+            fps=safe_fps,
+            beats=beats,
+            frame_w=out_w,
+            frame_h=out_h,
+        )
+        return True, adjusted, "ok"
+    except Exception as exc:
+        try:
+            if proc.stdin:
+                proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        tmp_matte_out.unlink(missing_ok=True)
+        return False, list(beats), str(exc)
+    finally:
+        cap.release()
+        if existing_cap is not None:
+            existing_cap.release()
+        sampled_strips.clear()
+        gc.collect()
 
 
 def _build_overlay_enable_expr(beats: Sequence[DepthHeroBeat]) -> str:
@@ -1193,53 +1438,40 @@ def _try_depth_composited_render(
         return False, None
 
     try:
-        frames_bgr = _read_video_frames_bgr(clean_reframed_path)
-        if not frames_bgr:
-            raise RuntimeError("Decoded 0 frames from clean_reframed.mp4")
-
-        mat_res = run_selective_matting(
-            frames_bgr=frames_bgr,
+        eff_choke = settings.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
+        eff_feather = settings.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
+        matte_path = clip_dir / "depth_matte.mp4"
+        ok_stream, adjusted_beats, stream_err = _stream_depth_matte_to_mp4(
+            clean_video_path=clean_reframed_path,
+            matte_out_path=matte_path,
             fps=out_fps,
-            depth_hero_beats=beats,
+            out_w=out_w,
+            out_h=out_h,
+            beats=beats,
+            shots=shots,
             backend=backend,
             depth_mode=effective_depth_mode,
             hw=hw,
+            choke_px=eff_choke,
+            feather_px=eff_feather,
+            threads=resolved_threads,
         )
-        if not mat_res.succeeded:
-            raise RuntimeError(mat_res.reason or "Matting inference did not succeed")
+        if not ok_stream:
+            raise RuntimeError(stream_err or "Matting inference did not succeed")
 
-        eff_choke = settings.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
-        eff_feather = settings.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
-        stab = stabilize_matte_sequence(
-            frames_bgr=frames_bgr,
-            raw_alphas=mat_res.alphas,
-            fps=out_fps,
-            beats=beats,
-            shots=shots,
-            matte_choke_px=eff_choke,
-            matte_feather_px=eff_feather,
-        )
-        manifest.depth_hero_beats = stab.adjusted_beats
-        active_depth_beats = [b for b in stab.adjusted_beats if not b.promote_to_front]
+        manifest.depth_hero_beats = adjusted_beats
+        active_depth_beats = [b for b in adjusted_beats if not b.promote_to_front]
         if not active_depth_beats:
             logger.info(
                 "All depth hero beats promoted to foreground for clip %s; using foreground compositor",
                 manifest.clip_id,
             )
+            matte_path.unlink(missing_ok=True)
             manifest.metadata.matting_backend = "fallback_foreground"
             manifest.depth_applied = False
             manifest.depth_fallback_reason = "all_beats_promoted"
             return False, None
 
-        matte_path = clip_dir / "depth_matte.mp4"
-        _encode_matte_temp_mp4(
-            stab.mattes_uint8,
-            matte_path=matte_path,
-            fps=out_fps,
-            out_w=out_w,
-            out_h=out_h,
-            threads=resolved_threads,
-        )
         manifest.depth_matte_intervals = (
             [[0.0, round(total_dur, 3)]]
             if effective_depth_mode == "full_clip"
@@ -1258,7 +1490,7 @@ def _try_depth_composited_render(
             watermark=is_wm,
             fonts_dir=eff_fonts_dir,
             include_depth_hero=False,
-            promoted_beats=stab.adjusted_beats,
+            promoted_beats=adjusted_beats,
         )
 
         esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
@@ -2075,60 +2307,33 @@ def bake_clip_from_clean_plate(
         backend = matting_backend or get_matting_backend(hw=hw, settings=settings, depth_mode=effective_depth_mode)
         if matting_backend is not None or backend.is_available():
             try:
-                frames_bgr = _read_video_frames_bgr(clean_path)
-                beats_for_mat = active_behind if not matte_path.exists() else missing_beats
-                mat_res = run_selective_matting(
-                    frames_bgr=frames_bgr,
-                    fps=out_fps,
-                    depth_hero_beats=beats_for_mat,
-                    backend=backend,
-                    depth_mode=effective_depth_mode,
-                    hw=hw,
-                )
-                if not mat_res.succeeded:
-                    raise RuntimeError(mat_res.reason or "Incremental matting failed")
                 eff_choke = settings.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
                 eff_feather = settings.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
                 shots = manifest.shots or [
                     ShotSpec(shot_id="s1", start=0.0, end=round(clip_dur, 3), layout="TRACK")
                 ]
-                stab = stabilize_matte_sequence(
-                    frames_bgr=frames_bgr,
-                    raw_alphas=mat_res.alphas,
-                    fps=out_fps,
-                    beats=beats_for_mat,
-                    shots=shots,
-                    matte_choke_px=eff_choke,
-                    matte_feather_px=eff_feather,
-                )
-                # Merge existing depth_matte.mp4 frames where already matted if incremental
-                merged_mattes = list(stab.mattes_uint8)
-                if matte_path.exists() and missing_beats and len(missing_beats) < len(active_behind):
-                    existing_cap = cv2.VideoCapture(str(matte_path))
-                    if existing_cap.isOpened():
-                        idx = 0
-                        while idx < len(merged_mattes):
-                            ok, ex_f = existing_cap.read()
-                            if not ok or ex_f is None:
-                                break
-                            t_sec = idx / max(1.0, out_fps)
-                            in_missing = any(b.start_sec - 0.05 <= t_sec <= b.end_sec + 0.05 for b in missing_beats)
-                            if not in_missing:
-                                gray_ex = cv2.cvtColor(ex_f, cv2.COLOR_BGR2GRAY)
-                                if gray_ex.shape[:2] == merged_mattes[idx].shape[:2]:
-                                    merged_mattes[idx] = gray_ex
-                            idx += 1
-                        existing_cap.release()
-
-                _encode_matte_temp_mp4(
-                    merged_mattes,
-                    matte_path=matte_path,
+                beats_for_mat = active_behind if not matte_path.exists() else missing_beats
+                merge_existing = matte_path if (matte_path.exists() and missing_beats and len(missing_beats) < len(active_behind)) else None
+                ok_stream, adjusted_beats, stream_err = _stream_depth_matte_to_mp4(
+                    clean_video_path=clean_path,
+                    matte_out_path=matte_path,
                     fps=out_fps,
                     out_w=out_w,
                     out_h=out_h,
+                    beats=beats_for_mat,
+                    shots=shots,
+                    backend=backend,
+                    depth_mode=effective_depth_mode,
+                    hw=hw,
+                    choke_px=eff_choke,
+                    feather_px=eff_feather,
                     threads=resolved_threads,
+                    existing_matte_path=merge_existing,
+                    merge_beats=missing_beats,
                 )
-                rematted_intervals = uncovered_ivs if matte_path.exists() else _merge_intervals(
+                if not ok_stream:
+                    raise RuntimeError(stream_err or "Incremental matting failed")
+                rematted_intervals = uncovered_ivs if merge_existing is not None else _merge_intervals(
                     [[b.start_sec, b.end_sec] for b in active_behind]
                 )
                 manifest.depth_matte_intervals = _merge_intervals(

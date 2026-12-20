@@ -39,6 +39,7 @@ import {
 } from "@/lib/api";
 import { useAuth } from "@/lib/supabase";
 import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
+import { formatProcessDuration } from "@/lib/time";
 import {
   AutopilotScanResult,
   BrandKit,
@@ -135,7 +136,7 @@ export default function DashboardPage() {
   const [enableSilenceTrimming, setEnableSilenceTrimming] = useState(false);
   const [enableAudioPolish, setEnableAudioPolish] = useState(true);
   const [enableDereverb, setEnableDereverb] = useState(false);
-  const [enableJumpcuts, setEnableJumpcuts] = useState(false);
+  const [enableJumpcuts, setEnableJumpcuts] = useState(true);
   const [enableDynamicZooms, setEnableDynamicZooms] = useState(true);
   const [enableSfx, setEnableSfx] = useState(true);
   const [musicBed, setMusicBed] = useState<MusicBedType>("none");
@@ -566,7 +567,7 @@ export default function DashboardPage() {
                 setSubmitError(null);
                 setSelectedTrendingTitle(null);
               }}
-              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
+              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[44px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
                 mode === "upload"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53] hover:text-[#181715]"
@@ -583,7 +584,7 @@ export default function DashboardPage() {
                 setEstimateError(null);
                 setSubmitError(null);
               }}
-              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[40px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
+              className={`flex flex-1 sm:flex-none items-center justify-center gap-2 rounded-xl min-h-[44px] px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
                 mode === "url"
                   ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
                   : "text-[#5E5A53] hover:text-[#181715]"
@@ -599,7 +600,7 @@ export default function DashboardPage() {
               type="button"
               disabled={trendingLoading}
               onClick={() => void handleFetchTrendingTop5()}
-              className="clay-button clay-button-paper px-3.5 py-2 text-xs"
+              className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs"
             >
               {trendingLoading ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[#E54826]" />
@@ -612,16 +613,45 @@ export default function DashboardPage() {
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
-              className="clay-pill px-3.5 py-1.5 text-xs font-medium text-[#5E5A53] hover:text-[#181715]"
+              className="clay-pill min-h-[44px] sm:min-h-0 px-3.5 py-1.5 text-xs font-medium text-[#5E5A53] hover:text-[#181715]"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>Clip Settings</span>
+              <span>Studio Polish</span>
               <ChevronDown
                 className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? "rotate-180" : ""}`}
               />
             </button>
           </div>
         </div>
+
+        {/* Studio Polish Summary Chips when collapsed */}
+        {!showAdvanced && (
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-[#5E5A53]">
+            <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 text-[#181715]">
+              {targetClips} clips • ≤{maxDurationSec}s
+            </span>
+            {enableAudioPolish && (
+              <span className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 text-[#168457]">
+                Audio Polish
+              </span>
+            )}
+            {enableDynamicZooms && (
+              <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5">
+                1.07x Zooms
+              </span>
+            )}
+            {enableSfx && (
+              <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5">
+                Cue SFX
+              </span>
+            )}
+            {showHookBanner && (
+              <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5">
+                Hook Banner
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Selected Trending Pick Confirmation Banner */}
         {selectedTrendingTitle && mode === "url" && (
@@ -700,7 +730,7 @@ export default function DashboardPage() {
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
                 placeholder="https://www.youtube.com/watch?v=..."
-                className="w-full rounded-2xl border border-[#181715]/15 bg-[#FCFBF8] px-4 py-3.5 pr-28 text-sm text-[#181715] outline-none focus:border-[#E54826]"
+                className="w-full min-h-[44px] rounded-2xl border border-[#181715]/15 bg-[#FCFBF8] px-4 py-3.5 pr-28 text-base sm:text-sm text-[#181715] outline-none focus:border-[#E54826]"
               />
               {estimating && (
                 <span className="absolute right-3.5 top-1/2 -translate-y-1/2 flex items-center gap-1.5 font-mono text-[11px] text-[#5E5A53]">
@@ -734,22 +764,22 @@ export default function DashboardPage() {
             value={customPrompt}
             onChange={(e) => setCustomPrompt(e.target.value)}
             placeholder="e.g. jab sir funding debate pe bolte hain, or find the 3 productivity mistakes..."
-            className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-xs text-[#181715] outline-none focus:border-[#E54826]"
+            className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826]"
           />
         </div>
 
         {/* Language Pills */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[#181715]">
               Spoken Language &amp; Transcription
             </span>
-            <div className="flex items-center gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
               <span className="text-[#5E5A53]">Caption Script:</span>
               <button
                 type="button"
                 onClick={() => setCaptionScript("original")}
-                className={`rounded-full px-2.5 py-0.5 font-medium ${
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 sm:px-2.5 py-1 sm:py-0.5 font-medium ${
                   captionScript === "original"
                     ? "bg-[#181715] text-[#FCFBF8]"
                     : "bg-[#EAE5DC] text-[#5E5A53]"
@@ -760,7 +790,7 @@ export default function DashboardPage() {
               <button
                 type="button"
                 onClick={() => setCaptionScript("hinglish")}
-                className={`rounded-full px-2.5 py-0.5 font-medium ${
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 sm:px-2.5 py-1 sm:py-0.5 font-medium ${
                   captionScript === "hinglish"
                     ? "bg-[#181715] text-[#FCFBF8]"
                     : "bg-[#EAE5DC] text-[#5E5A53]"
@@ -777,7 +807,12 @@ export default function DashboardPage() {
                 <button
                   key={pill.id}
                   type="button"
-                  onClick={() => setSttMode(pill.id)}
+                  onClick={() => {
+                    setSttMode(pill.id);
+                    if (pill.id === "hinglish_pro") {
+                      setCaptionScript("hinglish");
+                    }
+                  }}
                   className={`rounded-2xl border p-2.5 text-left transition-all ${
                     active
                       ? "border-[#E54826] bg-[#E54826]/8 shadow-clay-sm"
@@ -805,125 +840,136 @@ export default function DashboardPage() {
           onSelectVariant={setTemplateVariant}
         />
 
-        {/* Brand Kit Selector & Depth / Pro NLE Controls (shared across Upload & YouTube URL) */}
-        {(isDepthTemplate || isProTier || brandKits.length > 0) && (
-          <div className="clay-well p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {(isDepthTemplate || isProTier) && (
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="font-semibold text-[#181715]">Depth Engine:</span>
-                  <button
-                    type="button"
-                    onClick={() => setDepthRenderMode("hero_only")}
-                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                      depthRenderMode === "hero_only"
-                        ? "bg-[#181715] text-[#FCFBF8]"
-                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
-                    }`}
-                  >
-                    Hero Words Only (1.0x)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepthRenderMode("full_behind")}
-                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                      depthRenderMode === "full_behind"
-                        ? "bg-[#181715] text-[#FCFBF8]"
-                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
-                    }`}
-                  >
-                    Full Behind (1.5x Pro)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepthRenderMode("front_only")}
-                    className={`rounded-full px-3 py-1 font-medium transition-colors ${
-                      depthRenderMode === "front_only"
-                        ? "bg-[#181715] text-[#FCFBF8]"
-                        : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
-                    }`}
-                  >
-                    Front Only
-                  </button>
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center gap-3">
-                {brandKits.length > 0 && (
-                  <select
-                    value={selectedBrandKitId}
-                    onChange={(e) => setSelectedBrandKitId(e.target.value)}
-                    className="rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-xs text-[#181715]"
-                    aria-label="Brand Kit"
-                  >
-                    <option value="">Default Template Brand</option>
-                    {brandKits.map((bk) => (
-                      <option key={bk.id} value={bk.id}>
-                        Brand Kit: {bk.name}
-                      </option>
-                    ))}
-                  </select>
-                )}
-
-                {(isDepthTemplate || isProTier) && (
-                  <label className="flex items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={includeNleKit}
-                      onChange={(e) => setIncludeNleKit(e.target.checked)}
-                      className="accent-[#E54826]"
-                    />
-                    Batch Pro NLE Kits (2.0x Pro)
-                  </label>
-                )}
+        {/* Brand Kit Selector (always accessible) & Depth / Pro NLE Controls */}
+        <div className="clay-well p-4 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5 sm:gap-3">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-2.5 min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2 sm:contents">
+                <label
+                  htmlFor="dashboard-brand-kit-select"
+                  className="text-xs font-semibold text-[#181715] shrink-0"
+                >
+                  Brand Kit:
+                </label>
+                <Link
+                  href="/brand-kit"
+                  className="inline-flex sm:order-3 min-h-[44px] items-center rounded-xl border border-[#181715]/12 bg-[#FCFBF8] px-3 py-1.5 text-xs font-semibold text-[#E54826] hover:bg-[#EAE5DC]/60 shrink-0"
+                >
+                  {brandKits.length > 0 ? "Manage Kits & Fonts" : "+ Create Brand Kit"}
+                </Link>
               </div>
+              <select
+                id="dashboard-brand-kit-select"
+                value={selectedBrandKitId}
+                onChange={(e) => setSelectedBrandKitId(e.target.value)}
+                className="min-h-[44px] w-full sm:w-auto sm:min-w-[220px] sm:order-2 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-base sm:text-xs text-[#181715]"
+                aria-label="Brand Kit"
+              >
+                <option value="">Default Template Brand</option>
+                {brandKits.map((bk) => (
+                  <option key={bk.id} value={bk.id}>
+                    {bk.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {planTier === "free" && isDepthTemplate && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D97706]/35 bg-[#D97706]/10 p-3 text-xs">
-                <div className="space-y-0.5">
-                  <p className="font-bold text-[#181715]">
-                    Depth templates require a Starter, Creator, or Pro pack for full 1080p MP4 export.
-                  </p>
-                  <p className="text-[#5E5A53]">
-                    Try a free 1-frame portrait depth preview on your video before upgrading.
-                  </p>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={previewingDepthFrame || (!selectedFile && !urlInput.trim())}
-                    onClick={() => void handlePreviewDepthSingleFrame()}
-                    className="clay-button clay-button-paper px-3 py-1.5 text-[11px] disabled:opacity-50"
-                  >
-                    {previewingDepthFrame ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      "Preview 1 Frame Free"
-                    )}
-                  </button>
-                  <Link href="/billing" className="clay-button clay-button-rec px-3.5 py-1.5 text-[11px]">
-                    Upgrade Plan
-                  </Link>
-                </div>
-              </div>
-            )}
-
-            {depthFramePreviewImg && (
-              <div className="flex flex-wrap items-center gap-4 rounded-xl bg-[#171614] p-3 text-[#FCFBF8]">
-                <img
-                  src={depthFramePreviewImg}
-                  alt="1-frame depth preview"
-                  className="h-36 w-20 rounded-lg object-cover border border-white/15"
+            {(isDepthTemplate || isProTier) && (
+              <label className="flex min-h-[44px] items-center gap-2 text-xs font-medium text-[#181715] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeNleKit}
+                  onChange={(e) => setIncludeNleKit(e.target.checked)}
+                  className="h-4 w-4 accent-[#E54826]"
                 />
-                <div className="space-y-1 text-xs">
-                  <p className="font-display font-bold text-[#FEF08A]">1-Frame Depth Preview</p>
-                  <p className="text-[#FCFBF8]/80">{depthFramePreviewMsg}</p>
-                </div>
-              </div>
+                Batch Pro NLE Kits (2.0x Pro)
+              </label>
             )}
           </div>
-        )}
+
+          {(isDepthTemplate || isProTier) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs pt-1 border-t border-[#181715]/8">
+              <span className="font-semibold text-[#181715]">Depth Engine:</span>
+              <button
+                type="button"
+                onClick={() => setDepthRenderMode("hero_only")}
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 py-1.5 sm:py-1 font-medium transition-colors ${
+                  depthRenderMode === "hero_only"
+                    ? "bg-[#181715] text-[#FCFBF8]"
+                    : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                }`}
+              >
+                Hero Words Only (1.0x)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDepthRenderMode("full_behind")}
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 py-1.5 sm:py-1 font-medium transition-colors ${
+                  depthRenderMode === "full_behind"
+                    ? "bg-[#181715] text-[#FCFBF8]"
+                    : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                }`}
+              >
+                Full Behind (1.5x Pro)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDepthRenderMode("front_only")}
+                className={`min-h-[44px] sm:min-h-0 rounded-full px-3 py-1.5 sm:py-1 font-medium transition-colors ${
+                  depthRenderMode === "front_only"
+                    ? "bg-[#181715] text-[#FCFBF8]"
+                    : "bg-[#FCFBF8] text-[#5E5A53] border border-[#181715]/15"
+                }`}
+              >
+                Front Only
+              </button>
+            </div>
+          )}
+
+          {planTier === "free" && isDepthTemplate && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#D97706]/35 bg-[#D97706]/10 p-3 text-xs">
+              <div className="space-y-0.5">
+                <p className="font-bold text-[#181715]">
+                  Depth templates require a Starter, Creator, or Pro pack for full 1080p MP4 export.
+                </p>
+                <p className="text-[#5E5A53]">
+                  Try a free 1-frame portrait depth preview on your video before upgrading.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={previewingDepthFrame || (!selectedFile && !urlInput.trim())}
+                  onClick={() => void handlePreviewDepthSingleFrame()}
+                  className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3 py-1.5 text-[11px] disabled:opacity-50"
+                >
+                  {previewingDepthFrame ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    "Preview 1 Frame Free"
+                  )}
+                </button>
+                <Link href="/billing" className="clay-button clay-button-rec min-h-[44px] sm:min-h-0 px-3.5 py-1.5 text-[11px]">
+                  Upgrade Plan
+                </Link>
+              </div>
+            </div>
+          )}
+
+          {depthFramePreviewImg && (
+            <div className="flex flex-wrap items-center gap-4 rounded-xl bg-[#171614] p-3 text-[#FCFBF8]">
+              <img
+                src={depthFramePreviewImg}
+                alt="1-frame depth preview"
+                className="h-36 w-20 rounded-lg object-cover border border-white/15"
+              />
+              <div className="space-y-1 text-xs">
+                <p className="font-display font-bold text-[#FEF08A]">1-Frame Depth Preview</p>
+                <p className="text-[#FCFBF8]/80">{depthFramePreviewMsg}</p>
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* Collapsible Clip Settings */}
         {showAdvanced && (
@@ -935,7 +981,7 @@ export default function DashboardPage() {
               <select
                 value={targetClips}
                 onChange={(e) => setTargetClips(Number(e.target.value))}
-                className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 font-mono text-xs text-[#181715]"
+                className="w-full min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 font-mono text-base sm:text-xs text-[#181715]"
               >
                 {[3, 5, 7, 10].map((n) => (
                   <option key={n} value={n}>
@@ -952,7 +998,7 @@ export default function DashboardPage() {
               <select
                 value={maxDurationSec}
                 onChange={(e) => setMaxDurationSec(Math.min(180, Number(e.target.value)))}
-                className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 font-mono text-xs text-[#181715]"
+                className="w-full min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 font-mono text-base sm:text-xs text-[#181715]"
               >
                 <option value={180}>Auto ≤ 3 min (180s)</option>
                 <option value={59}>Under 1 min (59s)</option>
@@ -967,7 +1013,7 @@ export default function DashboardPage() {
               <select
                 value={pacingMode}
                 onChange={(e) => setPacingMode(e.target.value as PacingMode)}
-                className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 text-xs text-[#181715]"
+                className="w-full min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 text-base sm:text-xs text-[#181715]"
               >
                 <option value="auto_complete">Auto Complete Arc</option>
                 <option value="punchy">Punchy (Tighter)</option>
@@ -982,7 +1028,7 @@ export default function DashboardPage() {
               <select
                 value={captionPreset}
                 onChange={(e) => setCaptionPreset(e.target.value as CaptionPreset)}
-                className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 text-xs text-[#181715]"
+                className="w-full min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3 py-2 text-base sm:text-xs text-[#181715]"
               >
                 <option value="hormozi_yellow">Hormozi Bold Yellow</option>
                 <option value="clean_minimal">Clean Minimal White</option>
@@ -1080,7 +1126,7 @@ export default function DashboardPage() {
                 <select
                   value={musicBed}
                   onChange={(e) => setMusicBed(e.target.value as MusicBedType)}
-                  className="rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-xs text-[#181715]"
+                  className="min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-base sm:text-xs text-[#181715]"
                 >
                   <option value="none">Off</option>
                   <option value="auto">Auto Subtle</option>
@@ -1093,161 +1139,164 @@ export default function DashboardPage() {
           </div>
         )}
 
-        {/* Frosted-Glass Preflight Cost Strip */}
-        {(estimating || estimate || estimateError) && (
-          <div className="glass-hud rounded-2xl p-4">
-            {estimating ? (
-              <div className="flex items-center gap-2 text-xs font-medium text-[#5E5A53]">
-                <Loader2 className="h-4 w-4 animate-spin text-[#E54826]" />
-                Probing duration &amp; calculating exact credit cost…
-              </div>
-            ) : estimateError ? (
-              <div className="flex items-center gap-2 text-xs font-medium text-[#E54826]">
-                <AlertCircle className="h-4 w-4 shrink-0" />
-                <span>{estimateError}</span>
-              </div>
-            ) : estimate ? (
-              <div className="flex flex-wrap items-center justify-between gap-4">
-                <div className="flex flex-wrap items-center gap-5 text-xs">
-                  {estimate.source_title && (
-                    <div className="max-w-[240px]">
-                      <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Source</p>
-                      <p className="truncate font-semibold text-[#181715]">
-                        {estimate.source_title}
+        {/* Sticky Mobile Preflight Cost + Primary CTA */}
+        <div className="sticky bottom-[calc(4.75rem+env(safe-area-inset-bottom))] md:static z-20 space-y-3 rounded-2xl bg-[#FCFBF8]/95 md:bg-transparent backdrop-blur-md md:backdrop-blur-none p-3 md:p-0 border border-[#181715]/10 md:border-0 shadow-clay-sm md:shadow-none">
+          {/* Frosted-Glass Preflight Cost Strip */}
+          {(estimating || estimate || estimateError) && (
+            <div className="glass-hud rounded-2xl p-3 sm:p-4">
+              {estimating ? (
+                <div className="flex items-center gap-2 text-xs font-medium text-[#5E5A53]">
+                  <Loader2 className="h-4 w-4 animate-spin text-[#E54826]" />
+                  Probing duration &amp; calculating exact credit cost…
+                </div>
+              ) : estimateError ? (
+                <div className="flex items-center gap-2 text-xs font-medium text-[#E54826]">
+                  <AlertCircle className="h-4 w-4 shrink-0" />
+                  <span>{estimateError}</span>
+                </div>
+              ) : estimate ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 sm:gap-4">
+                  <div className="flex flex-wrap items-center gap-4 sm:gap-5 text-xs">
+                    {estimate.source_title && (
+                      <div className="max-w-[240px]">
+                        <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Source</p>
+                        <p className="truncate font-semibold text-[#181715]">
+                          {estimate.source_title}
+                        </p>
+                      </div>
+                    )}
+                    <div>
+                      <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Duration</p>
+                      <p className="font-mono text-sm font-bold tabular-nums text-[#181715]">
+                        {formatSec(estimate.duration_sec)}
                       </p>
                     </div>
-                  )}
-                  <div>
-                    <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Duration</p>
-                    <p className="font-mono text-sm font-bold tabular-nums text-[#181715]">
-                      {formatSec(estimate.duration_sec)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Credit Cost</p>
-                    <p className="font-mono text-sm font-bold tabular-nums text-[#181715]">
-                      {estimate.estimated_credits} credits
-                      {estimate.multiplier && estimate.multiplier > 1 ? (
-                        <span className="ml-1.5 rounded-full bg-[#E54826]/12 px-2 py-0.5 text-[10px] text-[#E54826]">
-                          {estimate.multiplier}x
+                    <div>
+                      <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Credit Cost</p>
+                      <p className="font-mono text-sm font-bold tabular-nums text-[#181715]">
+                        {estimate.estimated_credits} credits
+                        {estimate.multiplier && estimate.multiplier > 1 ? (
+                          <span className="ml-1.5 rounded-full bg-[#E54826]/12 px-2 py-0.5 text-[10px] text-[#E54826]">
+                            {estimate.multiplier}x
+                          </span>
+                        ) : null}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Output Quality</p>
+                      {estimate.will_watermark ? (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#D97706]/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#D97706]">
+                          Free Watermark
                         </span>
-                      ) : null}
+                      ) : (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-[#168457]/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#168457]">
+                          Clean 1080p HD
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  {tierIneligible && estimate.ineligible_reason && (
+                    <p className="font-mono text-xs font-semibold text-[#D97706]">
+                      {estimate.ineligible_reason}
                     </p>
-                  </div>
-                  <div>
-                    <p className="text-[10px] font-mono uppercase text-[#5E5A53]">Output Quality</p>
-                    {estimate.will_watermark ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[#D97706]/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#D97706]">
-                        Free Watermark
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-[#168457]/15 px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#168457]">
-                        Clean 1080p HD
-                      </span>
-                    )}
-                  </div>
+                  )}
+
+                  {exceedsLimit && (
+                    <p className="font-mono text-xs font-semibold text-[#E54826]">
+                      Exceeds {estimate.max_allowed_minutes} min tier limit
+                    </p>
+                  )}
                 </div>
-
-                {tierIneligible && estimate.ineligible_reason && (
-                  <p className="font-mono text-xs font-semibold text-[#D97706]">
-                    {estimate.ineligible_reason}
-                  </p>
-                )}
-
-                {exceedsLimit && (
-                  <p className="font-mono text-xs font-semibold text-[#E54826]">
-                    Exceeds {estimate.max_allowed_minutes} min tier limit
-                  </p>
-                )}
-              </div>
-            ) : null}
-          </div>
-        )}
-
-        {/* Upload progress */}
-        {uploadProgress !== null && (
-          <div className="space-y-1.5">
-            <div className="flex justify-between font-mono text-xs text-[#5E5A53]">
-              <span>Uploading video…</span>
-              <span>{uploadProgress}%</span>
+              ) : null}
             </div>
-            <div className="h-2 overflow-hidden rounded-full bg-[#EAE5DC]">
-              <div
-                className="h-full bg-[#E54826] transition-all duration-150"
-                style={{ width: `${uploadProgress}%` }}
-              />
-            </div>
-          </div>
-        )}
-
-        {/* Errors & 402 Insufficient Credits Banner */}
-        {insufficientCreditsMsg && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D97706]/40 bg-[#D97706]/10 p-4 text-xs">
-            <div className="flex items-start gap-2.5">
-              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
-              <div>
-                <p className="font-bold text-[#181715]">Insufficient Credits</p>
-                <p className="text-[#5E5A53]">{insufficientCreditsMsg}</p>
-              </div>
-            </div>
-            <Link
-              href="/billing"
-              className="clay-button clay-button-rec px-4 py-2 text-xs"
-            >
-              Top Up Credits
-              <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-        )}
-
-        {submitError && (
-          <div className="flex items-start gap-2 rounded-2xl border border-[#E54826]/30 bg-[#E54826]/10 p-3.5 text-xs text-[#E54826]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <span>{submitError}</span>
-          </div>
-        )}
-
-        {/* Primary CTA */}
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <p className="text-xs text-[#5E5A53]">
-            Credits are only consumed if at least 1 clip renders cleanly. Failed jobs
-            auto-refund.
-          </p>
-          {tierIneligible ? (
-            <Link
-              href="/billing"
-              className="clay-button clay-button-rec px-6 py-3 text-sm"
-            >
-              Upgrade to Unlock
-              <ArrowRight className="h-4 w-4" />
-            </Link>
-          ) : cantAfford ? (
-            <Link
-              href="/billing"
-              className="clay-button clay-button-rec px-6 py-3 text-sm"
-            >
-              Top Up Credits
-              <ArrowRight className="h-4 w-4" />
-            </Link>
-          ) : (
-            <button
-              type="submit"
-              disabled={submitting || exceedsLimit}
-              className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-6 py-3 text-sm"
-            >
-              {submitting ? (
-                <>
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Starting Pipeline…
-                </>
-              ) : (
-                <>
-                  <Film className="h-4 w-4" />
-                  Generate Clips
-                </>
-              )}
-            </button>
           )}
+
+          {/* Upload progress */}
+          {uploadProgress !== null && (
+            <div className="space-y-1.5">
+              <div className="flex justify-between font-mono text-xs text-[#5E5A53]">
+                <span>Uploading video…</span>
+                <span>{uploadProgress}%</span>
+              </div>
+              <div className="h-2 overflow-hidden rounded-full bg-[#EAE5DC]">
+                <div
+                  className="h-full bg-[#E54826] transition-all duration-150"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Errors & 402 Insufficient Credits Banner */}
+          {insufficientCreditsMsg && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[#D97706]/40 bg-[#D97706]/10 p-4 text-xs">
+              <div className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#D97706]" />
+                <div>
+                  <p className="font-bold text-[#181715]">Insufficient Credits</p>
+                  <p className="text-[#5E5A53]">{insufficientCreditsMsg}</p>
+                </div>
+              </div>
+              <Link
+                href="/billing"
+                className="clay-button clay-button-rec min-h-[44px] px-4 py-2 text-xs"
+              >
+                Top Up Credits
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Link>
+            </div>
+          )}
+
+          {submitError && (
+            <div className="flex items-start gap-2 rounded-2xl border border-[#E54826]/30 bg-[#E54826]/10 p-3.5 text-xs text-[#E54826]">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{submitError}</span>
+            </div>
+          )}
+
+          {/* Primary CTA */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="hidden sm:block text-xs text-[#5E5A53]">
+              Credits are only consumed if at least 1 clip renders cleanly. Failed jobs
+              auto-refund.
+            </p>
+            {tierIneligible ? (
+              <Link
+                href="/billing"
+                className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-6 py-3 text-sm"
+              >
+                Upgrade to Unlock
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            ) : cantAfford ? (
+              <Link
+                href="/billing"
+                className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-6 py-3 text-sm"
+              >
+                Top Up Credits
+                <ArrowRight className="h-4 w-4" />
+              </Link>
+            ) : (
+              <button
+                type="submit"
+                disabled={submitting || exceedsLimit}
+                className="clay-button clay-button-rec w-full sm:w-auto min-h-[44px] px-6 py-3 text-sm"
+              >
+                {submitting ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Starting Pipeline…
+                  </>
+                ) : (
+                  <>
+                    <Film className="h-4 w-4" />
+                    Generate Clips
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       </form>
 
@@ -1486,6 +1535,9 @@ export default function DashboardPage() {
                         {jid} • {formatSec(job.source_duration_sec)} •{" "}
                         {job.credits_reserved ?? 0} cr •{" "}
                         {job.is_watermarked ? "Watermark" : "Clean HD"}
+                        {!isActive && formatProcessDuration(job.created_at, job.updated_at)
+                          ? ` • Took ${formatProcessDuration(job.created_at, job.updated_at)}`
+                          : ""}
                       </p>
 
                       {isFailed && job.error && (

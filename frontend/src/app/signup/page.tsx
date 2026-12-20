@@ -165,7 +165,7 @@ export default function SignupPage() {
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Aditya Purohit"
-                  className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-sm text-[#181715] outline-none focus:border-[#E54826]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-base sm:text-sm text-[#181715] outline-none focus:border-[#E54826]"
                 />
               </div>
 
@@ -179,7 +179,7 @@ export default function SignupPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="you@studio.com"
-                  className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-sm text-[#181715] outline-none focus:border-[#E54826]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-base sm:text-sm text-[#181715] outline-none focus:border-[#E54826]"
                 />
               </div>
 
@@ -194,14 +194,14 @@ export default function SignupPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="At least 6 characters"
-                  className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-sm text-[#181715] outline-none focus:border-[#E54826]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2.5 text-base sm:text-sm text-[#181715] outline-none focus:border-[#E54826]"
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={submitting || !supabaseConfigured}
-                className="clay-button clay-button-rec w-full py-3 text-sm"
+                className="clay-button clay-button-rec w-full min-h-[44px] py-3 text-sm"
               >
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
@@ -215,7 +215,7 @@ export default function SignupPage() {
 
           <p className="text-center text-xs text-[#5E5A53]">
             Already have an account?{" "}
-            <Link href="/login" className="font-semibold text-[#E54826] hover:underline">
+            <Link href="/login" className="inline-flex min-h-[44px] items-center font-semibold text-[#E54826] hover:underline">
               Log in
             </Link>
           </p>

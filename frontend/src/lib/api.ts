@@ -23,6 +23,7 @@ import {
   MockCompleteResponse,
   MusicBedType,
   NleKitResponse,
+  NleKitStatusResponse,
   PacingMode,
   PresignedUploadResponse,
   STTMode,
@@ -620,8 +621,22 @@ export async function updateClipManifestAndRerender(
   clipId: string,
   manifest: ClipManifest,
   rerender = true
-): Promise<{ status: string; render_version?: number; clip?: ClipSummary; video_url?: string }> {
-  return apiFetch<{ status: string; render_version?: number; clip?: ClipSummary; video_url?: string }>(
+): Promise<{
+  status?: string;
+  render_version?: number;
+  render_state?: string;
+  clip?: ClipSummary;
+  manifest?: ClipManifest;
+  video_url?: string;
+}> {
+  return apiFetch<{
+    status?: string;
+    render_version?: number;
+    render_state?: string;
+    clip?: ClipSummary;
+    manifest?: ClipManifest;
+    video_url?: string;
+  }>(
     `/api/clips/${encodeURIComponent(clipId)}/manifest?job_id=${encodeURIComponent(jobId)}`,
     {
       method: "PATCH",
@@ -635,9 +650,16 @@ export async function patchClipTextLayout(
   jobId: string,
   clipId: string,
   textLayout: TextLayoutConfig
-): Promise<{ job_id: string; clip_id: string; text_layout: TextLayoutConfig }> {
+): Promise<{
+  job_id: string;
+  clip_id: string;
+  render_state?: string;
+  layout_revision?: number;
+  baked_revision?: number;
+  text_layout: TextLayoutConfig;
+}> {
   const ref = encodeURIComponent(`${jobId}:${clipId}`);
-  return apiFetch<{ job_id: string; clip_id: string; text_layout: TextLayoutConfig }>(
+  return apiFetch(
     `/api/clips/${ref}/text-layout`,
     {
       method: "PATCH",
@@ -655,6 +677,9 @@ export async function bakeClip(
   job_id: string;
   clip_id: string;
   render_version: number;
+  render_state?: string;
+  layout_revision?: number;
+  baked_revision?: number;
   video_url: string;
   used_fast_bake: boolean;
   rematted_intervals: number[][];
@@ -702,6 +727,10 @@ export async function generateAiClipThumbnail(
   jobId: string,
   clipId: string,
   payload?: {
+    aspect_ratio?: "9:16" | "16:9";
+    style_preset?: string;
+    headline_text?: string;
+    regenerate?: boolean;
     style_hint?: string;
     headline_override?: string;
     custom_prompt?: string;
@@ -722,6 +751,16 @@ export async function upgradeClipNleKit(
   const ref = encodeURIComponent(`${jobId}:${clipId}`);
   return apiFetch<NleKitResponse>(`/api/clips/${ref}/nle-kit`, {
     method: "POST",
+  });
+}
+
+export async function getClipNleKitStatus(
+  jobId: string,
+  clipId: string
+): Promise<NleKitStatusResponse> {
+  const ref = encodeURIComponent(`${jobId}:${clipId}`);
+  return apiFetch<NleKitStatusResponse>(`/api/clips/${ref}/nle-kit/status`, {
+    cache: "no-store",
   });
 }
 

@@ -362,7 +362,7 @@ export function DepthStyleDrawer({
                       });
                     }
                   }}
-                  className="w-full rounded-lg border border-[#181715]/15 bg-[#F5F2EB] px-2 py-1.5 text-xs text-[#181715]"
+                  className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#F5F2EB] px-2.5 py-2 sm:py-1.5 text-base sm:text-xs text-[#181715]"
                 >
                   <optgroup label="Commercial-Safe Presets">
                     {BRAND_FONTS.map((f) => (
@@ -543,13 +543,13 @@ export function DepthStyleDrawer({
                 value={kitName}
                 onChange={(e) => setKitName(e.target.value)}
                 placeholder="Save preset as Brand Kit name…"
-                className="flex-1 min-w-[160px] rounded-xl border border-[#181715]/15 bg-[#F5F2EB] px-3 py-1.5 text-xs text-[#181715] outline-none focus:border-[#E54826]"
+                className="flex-1 min-h-[44px] sm:min-h-0 min-w-[160px] rounded-xl border border-[#181715]/15 bg-[#F5F2EB] px-3 py-2 sm:py-1.5 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826]"
               />
               <button
                 type="button"
                 disabled={!kitName.trim() || savingKit}
                 onClick={() => void handleSaveKitClick()}
-                className="clay-button clay-button-paper px-3 py-1.5 text-[11px]"
+                className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs sm:text-[11px]"
               >
                 {savingKit ? <Loader2 className="h-3 w-3 animate-spin" /> : "Save Kit"}
               </button>
@@ -568,10 +568,16 @@ export function DepthStyleDrawer({
                     key={`${b.text}-${idx}`}
                     type="button"
                     onClick={() => onToggleExistingBeat(idx)}
-                    className={`rounded-full px-2.5 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                    title={
                       !b.promote_to_front
-                        ? "bg-[#181715] text-[#FEF08A]"
-                        : "bg-[#EAE5DC] text-[#5E5A53] line-through"
+                        ? "Behind speaker (click to bring to front)"
+                        : "In front of speaker (click to place behind speaker)"
+                    }
+                    style={{ color: !b.promote_to_front ? "#FEF08A" : "#3F3B36" }}
+                    className={`min-h-[36px] select-none rounded-full px-3 py-1 font-mono text-[11px] font-semibold transition-colors ${
+                      !b.promote_to_front
+                        ? "border border-[#181715] bg-[#181715] text-[#FEF08A] shadow-sm"
+                        : "border border-[#181715]/25 bg-[#FCFBF8] text-[#3F3B36] line-through"
                     }`}
                   >
                     {b.text} ({b.start_sec.toFixed(1)}s)
@@ -610,7 +616,7 @@ export function DepthStyleDrawer({
               type="button"
               disabled={rerendering || isExpired}
               onClick={() => void onRerenderHd()}
-              className="clay-button clay-button-rec px-4 py-2 text-xs"
+              className="clay-button clay-button-rec min-h-[44px] sm:min-h-0 px-4 py-2 text-xs"
             >
               {rerendering ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />

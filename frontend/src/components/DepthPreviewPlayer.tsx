@@ -8,6 +8,7 @@ import {
   DepthRenderMode,
   SceneLayoutMap,
   TextLayoutConfig,
+  WatermarkRect,
 } from "@/types/manifest";
 import { InteractiveItemKind, InteractiveStageOverlay } from "@/components/InteractiveStageOverlay";
 
@@ -26,12 +27,20 @@ interface DepthPreviewPlayerProps {
   feather: number;
   depthRenderMode: DepthRenderMode;
   showSafeZones: boolean;
+  showPersonMap?: boolean;
   interactiveEditMode?: boolean;
   textLayout?: TextLayoutConfig | null;
   sceneLayoutMap?: SceneLayoutMap | null;
   selectedItemId?: string | null;
   onSelectItem?: (id: string, kind: InteractiveItemKind) => void;
   onUpdateCuePosition?: (id: string, kind: InteractiveItemKind, xPx: number, yPx: number) => void;
+  onBeginDrag?: () => void;
+  onEndDrag?: () => void;
+  isWatermarked?: boolean;
+  watermarkRect?: WatermarkRect | null;
+  renderState?: string;
+  durationSecHint?: number;
+  compactStageClassName?: string;
   brandOverrides?: {
     font_name?: string;
     primary_hex?: string;
@@ -100,6 +109,13 @@ function containsDevanagari(text: string): boolean {
   return /[\u0900-\u097F]/.test(text);
 }
 
+function formatScrubTime(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, "0")}`;
+}
+
 export function DepthPreviewPlayer({
   depthProxyUrl,
   cleanVideoUrl,
@@ -115,12 +131,20 @@ export function DepthPreviewPlayer({
   feather,
   depthRenderMode,
   showSafeZones,
+  showPersonMap = false,
   interactiveEditMode = false,
   textLayout = null,
   sceneLayoutMap = null,
   selectedItemId = null,
   onSelectItem,
   onUpdateCuePosition,
+  onBeginDrag,
+  onEndDrag,
+  isWatermarked = false,
+  watermarkRect = null,
+  renderState,
+  durationSecHint = 0,
+  compactStageClassName = "",
   brandOverrides,
   isMuted,
   onToggleMute,
@@ -134,12 +158,18 @@ export function DepthPreviewPlayer({
   const textCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [webglReady, setWebglReady] = useState(true);
+  const [hasWebglFrame, setHasWebglFrame] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
+  const [mediaDuration, setMediaDuration] = useState(durationSecHint || 0);
 
-  const useWebglComposite = Boolean(depthProxyUrl && isDepthTemplate && webglReady);
+  // When baked_current and user isn't actively dragging overlays, play the real baked MP4 directly for 1:1 WYSIWYG.
+  const showBakedDirectly = renderState === "baked_current" && !interactiveEditMode;
+  const useWebglComposite = Boolean(
+    depthProxyUrl && isDepthTemplate && webglReady && !showBakedDirectly
+  );
   const activeStandardVideoUrl =
-    interactiveEditMode && cleanVideoUrl ? cleanVideoUrl : fallbackVideoUrl;
+    interactiveEditMode && cleanVideoUrl && !showBakedDirectly ? cleanVideoUrl : fallbackVideoUrl;
 
   // Latest live shader & text parameters without tearing down GL context
   const liveRef = useRef({
@@ -170,7 +200,9 @@ export function DepthPreviewPlayer({
   };
 
   const activeBeatText = useMemo(() => {
-    const active = beats.find((b) => !b.promote_to_front && currentTime >= b.start_sec && currentTime <= b.end_sec);
+    const active = beats.find(
+      (b) => !b.promote_to_front && currentTime >= b.start_sec && currentTime <= b.end_sec
+    );
     if (active) return active.text;
     const first = beats.find((b) => !b.promote_to_front);
     return currentTime < 0.08 && first ? first.text : "";
@@ -180,8 +212,10 @@ export function DepthPreviewPlayer({
     setIsPlaying(false);
     setCurrentTime(0);
     setWebglReady(true);
+    setHasWebglFrame(false);
+    setMediaDuration(durationSecHint || 0);
     audioSyncRef.current?.pause();
-  }, [depthProxyUrl, fallbackVideoUrl]);
+  }, [depthProxyUrl, fallbackVideoUrl, durationSecHint]);
 
   useEffect(() => {
     const hasFallbackAudio = Boolean(useWebglComposite && fallbackVideoUrl);
@@ -271,11 +305,16 @@ export function DepthPreviewPlayer({
     let rafId = 0;
     let vfcId = 0;
     let lastTextSignature = "";
+    let markedFirstFrame = false;
 
     const renderFrame = () => {
       if (cancelled || !video || !canvas) return;
+      if (video.readyState < 2) return;
       const t = video.currentTime || 0;
       setCurrentTime(t);
+      if (Number.isFinite(video.duration) && video.duration > 0) {
+        setMediaDuration(video.duration);
+      }
 
       const audioEl = audioSyncRef.current;
       if (audioEl) {
@@ -296,14 +335,18 @@ export function DepthPreviewPlayer({
         st.interactiveEditMode && st.textLayout?.depth_beats?.length
           ? st.textLayout.depth_beats.find(
               (b) => !b.promote_to_front && t >= b.start_sec && t <= b.end_sec
-            ) || (t < 0.08 ? st.textLayout.depth_beats.find((b) => !b.promote_to_front) : undefined)
+            ) ||
+            (t < 0.08
+              ? st.textLayout.depth_beats.find((b) => !b.promote_to_front)
+              : undefined)
           : undefined;
 
-      const beat = st.beats.find(
-        (b) => !b.promote_to_front && t >= b.start_sec && t <= b.end_sec
-      ) || (t < 0.08 ? st.beats.find((b) => !b.promote_to_front) : undefined);
+      const beat =
+        st.beats.find(
+          (b) => !b.promote_to_front && t >= b.start_sec && t <= b.end_sec
+        ) || (t < 0.08 ? st.beats.find((b) => !b.promote_to_front) : undefined);
 
-      const beatTxt = tlBeat ? tlBeat.lines.join(" ") : (beat ? beat.text : "");
+      const beatTxt = tlBeat ? tlBeat.lines.join(" ") : beat ? beat.text : "";
       const dev = containsDevanagari(beatTxt);
       const tpl = st.template;
       const vCfg = tpl?.depth?.variants?.[st.variant] || {};
@@ -357,15 +400,13 @@ export function DepthPreviewPlayer({
         }
       }
 
-      if (video.readyState >= 2) {
-        try {
-          gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, videoTex);
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
-        } catch {
-          setWebglReady(false);
-          return;
-        }
+      try {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, videoTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      } catch {
+        setWebglReady(false);
+        return;
       }
 
       gl.viewport(0, 0, canvas.width, canvas.height);
@@ -376,7 +417,22 @@ export function DepthPreviewPlayer({
       gl.uniform1f(uFeather, st.feather);
       gl.uniform1i(uFrontOnly, st.depthRenderMode === "front_only" ? 1 : 0);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      if (!markedFirstFrame) {
+        markedFirstFrame = true;
+        setHasWebglFrame(true);
+      }
     };
+
+    const onVideoFrameReady = () => {
+      if (!cancelled) renderFrame();
+    };
+    video.addEventListener("loadeddata", onVideoFrameReady);
+    video.addEventListener("canplay", onVideoFrameReady);
+    video.addEventListener("seeked", onVideoFrameReady);
+    if (video.readyState >= 2) {
+      renderFrame();
+    }
 
     const rvfcVideo = video as HTMLVideoElement & {
       requestVideoFrameCallback?: (cb: () => void) => number;
@@ -401,6 +457,9 @@ export function DepthPreviewPlayer({
 
     return () => {
       cancelled = true;
+      video.removeEventListener("loadeddata", onVideoFrameReady);
+      video.removeEventListener("canplay", onVideoFrameReady);
+      video.removeEventListener("seeked", onVideoFrameReady);
       cancelAnimationFrame(rafId);
       if (vfcId && typeof rvfcVideo.cancelVideoFrameCallback === "function") {
         rvfcVideo.cancelVideoFrameCallback(vfcId);
@@ -433,145 +492,225 @@ export function DepthPreviewPlayer({
     }
   }
 
+  function handleScrub(nextSec: number) {
+    const clamped = Math.max(0, Math.min(effectiveDuration || 180, nextSec));
+    setCurrentTime(clamped);
+    if (useWebglComposite) {
+      if (proxyVideoRef.current) proxyVideoRef.current.currentTime = clamped;
+      if (audioSyncRef.current) audioSyncRef.current.currentTime = clamped;
+    } else if (videoElRef.current) {
+      videoElRef.current.currentTime = clamped;
+    }
+  }
+
+  const effectiveDuration =
+    mediaDuration > 0 ? mediaDuration : durationSecHint > 0 ? durationSecHint : 15;
+  const scrubPct =
+    effectiveDuration > 0
+      ? Math.max(0, Math.min(100, (currentTime / effectiveDuration) * 100))
+      : 0;
+
+  const shouldRenderOverlay = Boolean(
+    (interactiveEditMode && textLayout) ||
+      (useWebglComposite && textLayout) ||
+      showPersonMap ||
+      isWatermarked
+  );
+
   return (
-    <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">
-      {useWebglComposite ? (
-        <>
-          <video
-            ref={proxyVideoRef}
-            key={depthProxyUrl || "proxy"}
-            src={depthProxyUrl || ""}
-            crossOrigin="anonymous"
-            playsInline
-            loop
-            muted={Boolean(fallbackVideoUrl) || isMuted}
-            onPlay={() => setIsPlaying(true)}
-            onPause={() => {
-              setIsPlaying(false);
-              audioSyncRef.current?.pause();
-            }}
-            onWaiting={() => {
-              audioSyncRef.current?.pause();
-            }}
-            onPlaying={() => {
-              const a = audioSyncRef.current;
-              const p = proxyVideoRef.current;
-              if (a && p) {
-                a.currentTime = p.currentTime;
-                a.muted = isMuted;
-                void a.play().catch(() => undefined);
-              }
-            }}
-            className="hidden"
-          />
-          {fallbackVideoUrl && (
+    <div className={`flex flex-col items-center w-full ${compactStageClassName}`}>
+      {/* 9:16 Stage Frame */}
+      <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">
+        {useWebglComposite ? (
+          <>
             <video
-              ref={audioSyncRef}
-              key={fallbackVideoUrl}
-              src={fallbackVideoUrl}
+              ref={proxyVideoRef}
+              key={depthProxyUrl || "proxy"}
+              src={depthProxyUrl || ""}
+              crossOrigin="anonymous"
+              preload="auto"
               playsInline
               loop
-              muted={isMuted}
-              preload="auto"
-              className="hidden"
+              muted={Boolean(fallbackVideoUrl) || isMuted}
+              onLoadedMetadata={(e) => {
+                if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                  setMediaDuration(e.currentTarget.duration);
+                }
+              }}
+              onPlay={() => setIsPlaying(true)}
+              onPause={() => {
+                setIsPlaying(false);
+                audioSyncRef.current?.pause();
+              }}
+              onWaiting={() => {
+                audioSyncRef.current?.pause();
+              }}
+              onPlaying={() => {
+                const a = audioSyncRef.current;
+                const p = proxyVideoRef.current;
+                if (a && p) {
+                  a.currentTime = p.currentTime;
+                  a.muted = isMuted;
+                  void a.play().catch(() => undefined);
+                }
+              }}
+              className="pointer-events-none absolute h-px w-px opacity-0"
             />
-          )}
-          <canvas
-            ref={canvasRef}
-            width={720}
-            height={1280}
+            {fallbackVideoUrl && (
+              <video
+                ref={audioSyncRef}
+                key={fallbackVideoUrl}
+                src={fallbackVideoUrl}
+                playsInline
+                loop
+                muted={isMuted}
+                preload="auto"
+                className={
+                  hasWebglFrame
+                    ? "hidden"
+                    : "absolute inset-0 h-full w-full object-cover"
+                }
+              />
+            )}
+            <canvas
+              ref={canvasRef}
+              width={720}
+              height={1280}
+              onClick={togglePlay}
+              className={`relative z-[1] h-full w-full cursor-pointer object-cover ${
+                hasWebglFrame ? "opacity-100" : "opacity-0"
+              }`}
+            />
+            <span className="pointer-events-none absolute top-2.5 left-2.5 z-[3] rounded-full bg-[#171614]/80 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#FEF08A] border border-white/10">
+              WebGL2 Live Depth{activeBeatText ? ` • ${activeBeatText}` : ""}
+            </span>
+          </>
+        ) : (
+          <video
+            ref={videoElRef}
+            key={activeStandardVideoUrl}
+            src={activeStandardVideoUrl}
+            preload="auto"
+            playsInline
+            loop
+            muted={isMuted}
+            onLoadedMetadata={(e) => {
+              if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
+                setMediaDuration(e.currentTarget.duration);
+              }
+            }}
+            onPlay={() => setIsPlaying(true)}
+            onPause={() => setIsPlaying(false)}
+            onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
             onClick={togglePlay}
             className="h-full w-full cursor-pointer object-cover"
           />
-          <span className="absolute top-2.5 left-2.5 rounded-full bg-[#171614]/80 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#FEF08A] border border-white/10">
-            WebGL2 Live Depth{activeBeatText ? ` • ${activeBeatText}` : ""}
-          </span>
-        </>
-      ) : (
-        <video
-          ref={videoElRef}
-          key={activeStandardVideoUrl}
-          src={activeStandardVideoUrl}
-          playsInline
-          loop
-          muted={isMuted}
-          onPlay={() => setIsPlaying(true)}
-          onPause={() => setIsPlaying(false)}
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
-          onClick={togglePlay}
-          className="h-full w-full cursor-pointer object-cover"
-        />
-      )}
+        )}
 
-      {/* Decoupled Live Interactive Drag-and-Slide Canvas Overlay */}
-      {interactiveEditMode && textLayout && onSelectItem && onUpdateCuePosition && (
-        <InteractiveStageOverlay
-          currentTime={currentTime}
-          duration={
-            (useWebglComposite ? proxyVideoRef.current?.duration : videoElRef.current?.duration) || 0
-          }
-          textLayout={textLayout}
-          sceneLayoutMap={sceneLayoutMap}
-          templates={templates}
-          selectedItemId={selectedItemId}
-          onSelectItem={onSelectItem}
-          onUpdateCuePosition={onUpdateCuePosition}
-        />
-      )}
-
-      {/* 2026 Safe-Zone & IG 3:4 Grid Overlay */}
-      {showSafeZones && (
-        <div className="pointer-events-none absolute inset-0">
-          {/* IG 3:4 cover frame (y=240..1680) */}
-          <div
-            className="absolute inset-x-[7.4%] border border-dashed border-[#E5B84B]/70 rounded-lg"
-            style={{ top: "12.5%", bottom: "12.5%" }}
-          >
-            <span className="absolute -top-4 left-1 font-mono text-[9px] font-semibold text-[#E5B84B]">
-              IG 3:4 Cover Grid
-            </span>
+        {/* Decoupled Live Interactive Drag-and-Slide + Person Map + Free Watermark Overlay */}
+        {shouldRenderOverlay && (
+          <div className="absolute inset-0 z-[4] pointer-events-none">
+            <InteractiveStageOverlay
+              currentTime={currentTime}
+              duration={effectiveDuration}
+              interactiveEditMode={Boolean(interactiveEditMode && textLayout)}
+              showLayoutPreview={useWebglComposite}
+              textLayout={textLayout}
+              sceneLayoutMap={sceneLayoutMap}
+              templates={templates}
+              selectedItemId={selectedItemId}
+              onSelectItem={onSelectItem}
+              onUpdateCuePosition={onUpdateCuePosition}
+              onBeginDrag={onBeginDrag}
+              onEndDrag={onEndDrag}
+              showPersonZones={showPersonMap}
+              isWatermarked={isWatermarked}
+              watermarkRect={watermarkRect}
+            />
           </div>
-          {/* 2026 Universal Safe Box (x=120..888, y=288..1248) */}
-          <div
-            className="absolute border-2 border-[#168457]/85 bg-[#168457]/5 rounded-lg"
-            style={{ left: "11.1%", right: "17.8%", top: "15%", bottom: "35%" }}
-          >
-            <span className="absolute top-1 left-1.5 font-mono text-[9px] font-semibold text-[#168457] bg-[#171614]/75 px-1.5 py-0.5 rounded">
-              2026 Safe Zone (y=288..1248)
-            </span>
-          </div>
-        </div>
-      )}
+        )}
 
-      {/* Floating Glass Transport HUD */}
-      <div className="glass-stage-hud absolute bottom-3 left-3 right-3 flex items-center justify-between rounded-full px-3 py-1.5 text-[#FCFBF8]">
+        {/* 2026 Safe-Zone & IG 3:4 Grid Overlay */}
+        {showSafeZones && (
+          <div className="pointer-events-none absolute inset-0 z-[5]">
+            <div
+              className="absolute inset-x-[7.4%] border border-dashed border-[#E5B84B]/70 rounded-lg"
+              style={{ top: "12.5%", bottom: "12.5%" }}
+            >
+              <span className="absolute -top-4 left-1 font-mono text-[9px] font-semibold text-[#E5B84B]">
+                IG 3:4 Cover Grid
+              </span>
+            </div>
+            <div
+              className="absolute border-2 border-[#168457]/85 bg-[#168457]/5 rounded-lg"
+              style={{ left: "11.1%", right: "17.8%", top: "15%", bottom: "35%" }}
+            >
+              <span className="absolute top-1 left-1.5 font-mono text-[9px] font-semibold text-[#168457] bg-[#171614]/75 px-1.5 py-0.5 rounded">
+                2026 Safe Zone (y=288..1248)
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Dedicated 44px-Touch Scrubber Bar Directly Beneath Stage (Desktop & Mobile) */}
+      <div
+        data-testid="video-scrubber-bar"
+        className="mt-2 flex w-[min(90vw,340px)] sm:w-full max-w-[360px] items-center gap-1.5 rounded-2xl bg-[#23211E] border border-white/10 px-1.5 py-0.5 text-[#FCFBF8]"
+      >
         <button
           type="button"
           onClick={togglePlay}
-          className="flex items-center gap-1.5 text-xs font-semibold"
+          aria-label={isPlaying ? "Pause video" : "Play video"}
+          className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl text-[#FCFBF8] hover:bg-white/10"
         >
           {isPlaying ? (
-            <Pause className="h-3.5 w-3.5" />
+            <Pause className="h-4 w-4" />
           ) : (
-            <Play className="h-3.5 w-3.5 fill-current" />
+            <Play className="h-4 w-4 fill-current" />
           )}
-          <span>{isPlaying ? "Pause" : "Play"}</span>
         </button>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleMute}
-            className="rounded-full p-1 hover:bg-white/10"
-            aria-label={isMuted ? "Unmute" : "Mute"}
-          >
-            {isMuted ? (
-              <VolumeX className="h-3.5 w-3.5" />
-            ) : (
-              <Volume2 className="h-3.5 w-3.5" />
-            )}
-          </button>
+        <span className="shrink-0 font-mono text-[10px] sm:text-[11px] tabular-nums text-[#FCFBF8]/80">
+          {formatScrubTime(currentTime)}
+        </span>
+
+        {/* 44px touch hit height wrapping the visual track */}
+        <div className="relative flex h-[44px] min-w-[96px] flex-1 items-center">
+          <div className="pointer-events-none h-1.5 w-full overflow-hidden rounded-full bg-white/15">
+            <div
+              className="h-full bg-[#E54826]"
+              style={{ width: `${scrubPct}%` }}
+            />
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={effectiveDuration}
+            step={0.05}
+            value={Math.min(effectiveDuration, currentTime)}
+            onChange={(e) => handleScrub(parseFloat(e.target.value))}
+            aria-label="Seek video timeline"
+            className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          />
         </div>
+
+        <span className="shrink-0 font-mono text-[11px] tabular-nums text-[#FCFBF8]/60">
+          {formatScrubTime(effectiveDuration)}
+        </span>
+
+        <button
+          type="button"
+          onClick={onToggleMute}
+          aria-label={isMuted ? "Unmute audio" : "Mute audio"}
+          className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-xl text-[#FCFBF8] hover:bg-white/10"
+        >
+          {isMuted ? (
+            <VolumeX className="h-4 w-4" />
+          ) : (
+            <Volume2 className="h-4 w-4" />
+          )}
+        </button>
       </div>
     </div>
   );

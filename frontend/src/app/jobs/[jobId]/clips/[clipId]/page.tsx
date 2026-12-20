@@ -349,15 +349,15 @@ export default function ClipEditorPage() {
         <div className="flex items-center gap-3">
           <Link
             href={`/jobs/${jobId}`}
-            className="inline-flex items-center gap-1 rounded-md border border-[#181715]/15 bg-[#EAE5DC] px-2.5 py-1.5 text-xs text-[#181715] hover:bg-[#EAE5DC]"
+            className="inline-flex min-h-[44px] sm:min-h-0 items-center gap-1 rounded-md border border-[#181715]/15 bg-[#EAE5DC] px-3 py-1.5 text-xs text-[#181715] hover:bg-[#EAE5DC]"
           >
             <ArrowLeft className="h-3.5 w-3.5" /> Gallery
           </Link>
           <div>
-            <h1 className="text-sm font-semibold text-white">
+            <h1 className="text-sm font-semibold text-[#181715]">
               {manifest.hook_title || clipId}
             </h1>
-            <p className="text-[11px] text-[#5E5A53]">
+            <p className="text-[11px] text-[#5C5852]">
               {clipId} • Render v{clip.render_version} • {manifest.arc_type || "insight"} • YT{" "}
               {manifest.yt_shorts_score ?? manifest.virality_score} / IG{" "}
               {manifest.ig_reels_score ?? manifest.virality_score}
@@ -367,14 +367,14 @@ export default function ClipEditorPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           {statusNote && (
-            <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-xs text-emerald-300">
+            <span className="inline-flex items-center gap-1 rounded-md border border-[#168457]/30 bg-[#168457]/10 px-2.5 py-1 text-xs font-medium text-[#168457]">
               <CheckCircle2 className="h-3.5 w-3.5" /> {statusNote}
             </span>
           )}
           <button
             type="button"
             onClick={() => downloadExportKitZip(jobId, clipId, `${jobId}_${clipId}`)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#181715]/15 bg-[#EAE5DC] px-3 py-2 text-xs font-medium text-[#181715] hover:bg-[#EAE5DC]"
+            className="inline-flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded-lg border border-[#181715]/15 bg-[#EAE5DC] px-3 py-2 text-xs font-medium text-[#181715] hover:bg-[#EAE5DC]"
           >
             <Download className="h-3.5 w-3.5" /> Export Kit (.zip)
           </button>
@@ -383,7 +383,7 @@ export default function ClipEditorPage() {
             onClick={() =>
               void downloadSignedAsset(jobId, clipId, "video", `${jobId}_${clipId}.mp4`)
             }
-            className="clay-button clay-button-paper px-3 py-2 text-xs"
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3 py-2 text-xs"
           >
             <Download className="h-3.5 w-3.5" /> Export MP4
           </button>
@@ -391,7 +391,7 @@ export default function ClipEditorPage() {
             type="button"
             onClick={handleSaveAndRerender}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-[#E54826] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#D23E1D] disabled:opacity-50"
+            className="inline-flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded-lg bg-[#E54826] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#D23E1D] disabled:opacity-50"
           >
             {saving ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -442,10 +442,10 @@ export default function ClipEditorPage() {
               <button
                 type="button"
                 onClick={() => setShowSafeZone((v) => !v)}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
+                className={`inline-flex min-h-[44px] sm:min-h-0 items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
                   showSafeZone
-                    ? "border-amber-500/40 bg-amber-500/10 text-amber-300"
-                    : "border-[#181715]/15 bg-[#FCFBF8] text-[#5E5A53]"
+                    ? "border-[#D97706]/50 bg-[#D97706]/12 font-semibold text-[#92400E]"
+                    : "border-[#181715]/15 bg-[#FCFBF8] text-[#5C5852]"
                 }`}
               >
                 <Eye className="h-3.5 w-3.5" />
@@ -458,8 +458,8 @@ export default function ClipEditorPage() {
                 onClick={() => setShowIgGridCrop((v) => !v)}
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs ${
                   showIgGridCrop
-                    ? "border-fuchsia-500/40 bg-fuchsia-500/10 text-fuchsia-300"
-                    : "border-[#181715]/15 bg-[#FCFBF8] text-[#5E5A53]"
+                    ? "border-[#E54826]/40 bg-[#E54826]/12 font-semibold text-[#E54826]"
+                    : "border-[#181715]/15 bg-[#FCFBF8] text-[#5C5852]"
                 }`}
               >
                 <Eye className="h-3.5 w-3.5" />
@@ -607,10 +607,10 @@ export default function ClipEditorPage() {
             <button
               type="button"
               onClick={() => setActiveTab("framing")}
-              className={`flex items-center justify-center gap-1 py-3 ${
+              className={`flex min-h-[44px] items-center justify-center gap-1 py-3 ${
                 activeTab === "framing"
-                  ? "border-b-2 border-[#E54826] text-white"
-                  : "text-[#5E5A53] hover:text-white"
+                  ? "border-b-2 border-[#E54826] font-semibold text-[#181715]"
+                  : "text-[#5C5852] hover:text-[#181715]"
               }`}
             >
               <LayoutGrid className="h-3.5 w-3.5" /> Framing
@@ -618,10 +618,10 @@ export default function ClipEditorPage() {
             <button
               type="button"
               onClick={() => setActiveTab("captions")}
-              className={`flex items-center justify-center gap-1 py-3 ${
+              className={`flex min-h-[44px] items-center justify-center gap-1 py-3 ${
                 activeTab === "captions"
-                  ? "border-b-2 border-[#E54826] text-white"
-                  : "text-[#5E5A53] hover:text-white"
+                  ? "border-b-2 border-[#E54826] font-semibold text-[#181715]"
+                  : "text-[#5C5852] hover:text-[#181715]"
               }`}
             >
               <Type className="h-3.5 w-3.5" /> Captions
@@ -632,10 +632,10 @@ export default function ClipEditorPage() {
                 setActiveTab("thumbnail");
                 setPreviewMode("thumbnail");
               }}
-              className={`flex items-center justify-center gap-1 py-3 ${
+              className={`flex min-h-[44px] items-center justify-center gap-1 py-3 ${
                 activeTab === "thumbnail"
-                  ? "border-b-2 border-[#E54826] text-white"
-                  : "text-[#5E5A53] hover:text-white"
+                  ? "border-b-2 border-[#E54826] font-semibold text-[#181715]"
+                  : "text-[#5C5852] hover:text-[#181715]"
               }`}
             >
               <ImageIcon className="h-3.5 w-3.5" /> Thumbnail
@@ -643,10 +643,10 @@ export default function ClipEditorPage() {
             <button
               type="button"
               onClick={() => setActiveTab("audio")}
-              className={`flex items-center justify-center gap-1 py-3 ${
+              className={`flex min-h-[44px] items-center justify-center gap-1 py-3 ${
                 activeTab === "audio"
-                  ? "border-b-2 border-[#E54826] text-white"
-                  : "text-[#5E5A53] hover:text-white"
+                  ? "border-b-2 border-[#E54826] font-semibold text-[#181715]"
+                  : "text-[#5C5852] hover:text-[#181715]"
               }`}
             >
               <Sliders className="h-3.5 w-3.5" /> Audio
@@ -663,7 +663,7 @@ export default function ClipEditorPage() {
                   <select
                     value={activeShot.layout}
                     onChange={(e) => updateShotLayout(e.target.value as LayoutType)}
-                    className="w-full rounded-lg border border-[#181715]/15 bg-[#EAE5DC]/70 px-3 py-2 text-xs text-[#181715]"
+                    className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#EAE5DC]/70 px-3 py-2 text-base sm:text-xs text-[#181715]"
                   >
                     {LAYOUT_OPTIONS.map((opt) => (
                       <option key={opt.value} value={opt.value}>
@@ -714,7 +714,7 @@ export default function ClipEditorPage() {
                               type="number"
                               value={pane.crop_box[cIdx]}
                               onChange={(e) => updatePaneCrop(paneKey, cIdx, Number(e.target.value))}
-                              className="w-full rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-xs text-[#181715]"
+                              className="w-full min-h-[44px] sm:min-h-0 rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-base sm:text-xs text-[#181715]"
                             />
                           </label>
                         ))}
@@ -793,7 +793,7 @@ export default function ClipEditorPage() {
                     placeholder="Scroll-stopping hook (<=55 chars)"
                     value={manifest.on_screen_hook ?? ""}
                     onChange={(e) => setManifest({ ...manifest, on_screen_hook: e.target.value })}
-                    className="w-full rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-xs text-[#181715]"
+                    className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-base sm:text-xs text-[#181715]"
                   />
                 </div>
 
@@ -814,7 +814,7 @@ export default function ClipEditorPage() {
                           social_caption: e.target.value,
                         })
                       }
-                      className="w-full rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1.5 text-xs text-[#181715]"
+                      className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1.5 text-base sm:text-xs text-[#181715]"
                     />
                   </label>
                   <label className="block space-y-1 text-[11px]">
@@ -826,20 +826,20 @@ export default function ClipEditorPage() {
                       onChange={(e) =>
                         setManifest({ ...manifest, yt_shorts_title: e.target.value })
                       }
-                      className="w-full rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1.5 text-xs text-[#181715]"
+                      className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1.5 text-base sm:text-xs text-[#181715]"
                     />
                   </label>
 
                   {/* Interactive IG Hashtags */}
                   <div className="space-y-1">
-                    <span className="text-[11px] text-fuchsia-300">IG Hashtags (3–5)</span>
+                    <span className="text-[11px] font-semibold text-[#7C3AED]">IG Hashtags (3–5)</span>
                     <div className="flex flex-wrap gap-1">
                       {(manifest.ig_hashtags || []).map((tag) => (
                         <span
                           key={`ed-ig-${tag}`}
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] ${
                             (manifest.scraped_tags_used || []).includes(tag)
-                              ? "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                              ? "border border-[#168457]/40 bg-[#168457]/10 font-medium text-[#168457]"
                               : "border border-[#181715]/15 bg-[#FCFBF8] text-[#181715]"
                           }`}
                         >
@@ -871,7 +871,7 @@ export default function ClipEditorPage() {
                             addHashtag("ig", newIgTag);
                           }
                         }}
-                        className="flex-1 rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-[11px] text-[#181715]"
+                        className="flex-1 min-h-[44px] sm:min-h-0 rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-base sm:text-[11px] text-[#181715]"
                       />
                       <button
                         type="button"
@@ -885,14 +885,14 @@ export default function ClipEditorPage() {
 
                   {/* Interactive YT Hashtags */}
                   <div className="space-y-1">
-                    <span className="text-[11px] text-rose-300">YT Hashtags (3–5)</span>
+                    <span className="text-[11px] font-semibold text-[#E54826]">YT Hashtags (3–5)</span>
                     <div className="flex flex-wrap gap-1">
                       {(manifest.yt_hashtags || []).map((tag) => (
                         <span
                           key={`ed-yt-${tag}`}
                           className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[10px] ${
                             (manifest.scraped_tags_used || []).includes(tag)
-                              ? "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                              ? "border border-[#168457]/40 bg-[#168457]/10 font-medium text-[#168457]"
                               : "border border-[#181715]/15 bg-[#FCFBF8] text-[#181715]"
                           }`}
                         >
@@ -924,7 +924,7 @@ export default function ClipEditorPage() {
                             addHashtag("yt", newYtTag);
                           }
                         }}
-                        className="flex-1 rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-[11px] text-[#181715]"
+                        className="flex-1 min-h-[44px] sm:min-h-0 rounded border border-[#181715]/15 bg-[#FCFBF8] px-2 py-1 text-base sm:text-[11px] text-[#181715]"
                       />
                       <button
                         type="button"
@@ -1025,7 +1025,7 @@ export default function ClipEditorPage() {
                             alt={`Candidate ${cand.index}`}
                             className="h-full w-full object-cover"
                           />
-                          <div className="absolute inset-x-0 bottom-0 bg-black/75 px-1.5 py-0.5 text-[10px] text-[#181715]">
+                          <div className="absolute inset-x-0 bottom-0 bg-black/75 px-1.5 py-0.5 text-[10px] font-medium text-[#FCFBF8]">
                             #{cand.index} • {cand.timestamp_sec.toFixed(1)}s
                           </div>
                         </button>
@@ -1082,7 +1082,7 @@ export default function ClipEditorPage() {
                           },
                         })
                       }
-                      className="w-full rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-xs text-[#181715]"
+                      className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1.5 text-base sm:text-xs text-[#181715]"
                     />
                   </label>
                   <button
@@ -1157,7 +1157,7 @@ export default function ClipEditorPage() {
                         audio: { ...manifest.audio, silence_trim_ms: Number(e.target.value) },
                       })
                     }
-                    className="w-full rounded-lg border border-[#181715]/15 bg-[#EAE5DC]/70 px-3 py-2 text-xs text-[#181715]"
+                    className="w-full min-h-[44px] sm:min-h-0 rounded-lg border border-[#181715]/15 bg-[#EAE5DC]/70 px-3 py-2 text-base sm:text-xs text-[#181715]"
                   >
                     <option value={0}>Off (0 ms)</option>
                     <option value={400}>Tighten pauses &gt; 400 ms</option>

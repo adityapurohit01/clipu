@@ -589,6 +589,21 @@ def track_shot_speakers(
         missed_counts: dict[int, int] = {}
         sampled_frames: dict[int, np.ndarray] = {}
         sampled_mars: dict[tuple[int, int], float] = {}
+        asd_scale = 1.0
+
+        def _store_asd_thumb(f_idx: int, bgr: np.ndarray) -> None:
+            nonlocal asd_scale
+            h_f, w_f = bgr.shape[:2]
+            if w_f > 480:
+                asd_scale = 480.0 / float(w_f)
+                sampled_frames[f_idx] = cv2.resize(
+                    bgr,
+                    (480, max(2, int(round(h_f * asd_scale)))),
+                    interpolation=cv2.INTER_AREA,
+                )
+            else:
+                asd_scale = 1.0
+                sampled_frames[f_idx] = bgr
 
         if vision_batch_size > 1:
             batch_buf: list[tuple[int, np.ndarray]] = []
@@ -597,7 +612,7 @@ def track_shot_speakers(
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     continue
-                sampled_frames[f_idx] = frame
+                _store_asd_thumb(f_idx, frame)
                 batch_buf.append((f_idx, frame))
                 if len(batch_buf) >= vision_batch_size:
                     batch_dets = face_detector.detect_batch([item[1] for item in batch_buf])
@@ -614,7 +629,7 @@ def track_shot_speakers(
                 ok, frame = cap.read()
                 if not ok or frame is None:
                     continue
-                sampled_frames[f_idx] = frame
+                _store_asd_thumb(f_idx, frame)
                 dets = face_detector.detect_frame(frame)
                 _associate_detections(f_idx, dets, active_tracks, missed_counts, sampled_mars)
 
@@ -632,11 +647,29 @@ def track_shot_speakers(
             shot_tracks.append(TrackedFace(track_id=tid, boxes_by_frame=interp))
 
         if shot_tracks:
-            asd_detector.score_tracks(
-                shot_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps
-            )
+            if asd_scale != 1.0:
+                scaled_tracks = [
+                    TrackedFace(
+                        track_id=t.track_id,
+                        boxes_by_frame={
+                            kf: (b[0] * asd_scale, b[1] * asd_scale, b[2] * asd_scale, b[3] * asd_scale)
+                            for kf, b in t.boxes_by_frame.items()
+                        },
+                    )
+                    for t in shot_tracks
+                ]
+                asd_detector.score_tracks(
+                    scaled_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps
+                )
+                for orig_t, sc_t in zip(shot_tracks, scaled_tracks):
+                    orig_t.asd_scores_by_frame = sc_t.asd_scores_by_frame
+            else:
+                asd_detector.score_tracks(
+                    shot_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps
+                )
             shot_tracks.sort(key=lambda t: t.mean_score, reverse=True)
 
+        sampled_frames.clear()
         tracks_by_shot[shot.shot_id] = shot_tracks
 
     cap.release()

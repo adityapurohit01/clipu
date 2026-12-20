@@ -235,14 +235,14 @@ async def route_shot_layouts(
 
     shot_summary = ", ".join(f"{s.shot_id} ({s.start:.1f}s-{s.end:.1f}s)" for s in shots)
     prompt_text = (
-        "You are a broadcast video layout director converting 16:9 video shots into 9:16 vertical layouts.\n"
+        "You are an elite viral short-form video layout director converting 16:9 video shots into engaging 9:16 vertical layouts.\n"
         f"Shots in this clip: {shot_summary}.\n"
         "For EACH shot_id, choose exactly ONE layout from:\n"
-        "- TRACK: single speaker or shot-reverse-shot dialogue.\n"
-        "- SPLIT: two speakers visible SIMULTANEOUSLY in >=50% of this shot's frames and far apart.\n"
+        "- TRACK: DEFAULT FOR PEOPLE TALKING — single speaker, shot-reverse-shot dialogue, OR comedy/podcast panel tables (tight vertical portrait crop tracking the active speaker beats blurry letterbox every time!).\n"
+        "- SPLIT: ONLY when two distinct people are having back-and-forth dialogue or reacting visibly SIMULTANEOUSLY in >=50% of frames and far apart horizontally (left vs right).\n"
         "- SCREENCAST: presentation slide, code editor, chart, or phone demo with presenter.\n"
         "- GAMING: stationary floating webcam overlay on full-screen gameplay.\n"
-        "- WIDE_BLUR: group stage shot, sports rally, title card, or wide scene with no single focal speaker.\n\n"
+        "- WIDE_BLUR: LAST RESORT ONLY for pure scenery, title cards, graphics/slides without a speaker, or fast sports rallies — NEVER pick WIDE_BLUR for podcast/comedy talk panels when someone is speaking.\n\n"
         "IMPORTANT BOUNDING BOX FORMAT: Return Qwen normalized [x_min, y_min, x_max, y_max] integers in 0..1000 "
         "(x first, y second, NOT [y_min, x_min, y_max, x_max]) for SCREENCAST/GAMING/WIDE_BLUR focal regions. "
         "Keep 'reason' under 8 words.\n"

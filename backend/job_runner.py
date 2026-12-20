@@ -276,8 +276,10 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             generate_ep_pack = bool((template_overrides or {}).get("generate_episode_pack", False))
 
         async def _progress_cb(stage: str, progress: int, message: str, cost_usd: float = 0.0) -> None:
-            status = "completed" if stage == "completed" else "processing"
-            await self._update_job_status(job_id, status, stage, progress, message, cost_usd=cost_usd)
+            # Never emit status="completed" before ClipRecord rows & deliverables are committed below
+            eff_stage = "packaging" if stage == "completed" else stage
+            eff_progress = 99 if stage == "completed" else progress
+            await self._update_job_status(job_id, "processing", eff_stage, eff_progress, message, cost_usd=cost_usd)
 
         await self._update_job_status(job_id, "processing", "ingesting", 5, "Starting pipeline", cost_usd=0.0)
 
@@ -502,6 +504,19 @@ def get_job_runner() -> LocalSequentialJobRunner:
     return _runner_instance
 
 
+async def _probe_rendered_duration_sec(rendered_path) -> float | None:
+    """Return rounded MP4 duration in seconds so DB metadata tracks trimmed re-renders."""
+    try:
+        from worker.ingest import probe_media
+
+        rendered_meta = await asyncio.to_thread(probe_media, rendered_path)
+        if rendered_meta.duration > 0.1:
+            return round(float(rendered_meta.duration), 3)
+    except Exception:
+        return None
+    return None
+
+
 async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
     """Re-render a single clip from updated manifest.json, preserve tier watermark, re-upload & bump version."""
     settings = get_settings()
@@ -514,6 +529,7 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
             manifest.watermark = bool(job.is_watermarked)
 
     rendered_path = await asyncio.to_thread(rerender_clip, job_id, clip_id, manifest, settings)
+    rendered_duration_sec = await _probe_rendered_duration_sec(rendered_path)
     clip_dir = rendered_path.parent
     storage = get_storage_backend(settings)
     t_text = clip_dir / "thumbnail_text.jpg"
@@ -594,6 +610,8 @@ async def run_selective_rerender(job_id: str, clip_id: str, manifest) -> int:
                 if manifest.captions.template_overrides
                 else None
             )
+            if rendered_duration_sec is not None:
+                clip.duration_sec = rendered_duration_sec
             clip.render_version += 1
             clip.baked_revision = int(getattr(clip, "layout_revision", 1) or 1)
             clip.render_state = "baked_current"
@@ -618,6 +636,7 @@ async def run_deferred_bake(
     rendered_path, used_fast, rematted = await asyncio.to_thread(
         bake_clip, job_id, clip_id, manifest, settings
     )
+    rendered_duration_sec = await _probe_rendered_duration_sec(rendered_path)
     clip_dir = rendered_path.parent
     storage = get_storage_backend(settings)
     d_proxy = clip_dir / "stacked_depth_proxy.mp4"
@@ -666,6 +685,8 @@ async def run_deferred_bake(
             )
             clip.depth_applied = bool(manifest.depth_applied)
             clip.depth_fallback_reason = manifest.depth_fallback_reason or ""
+            if rendered_duration_sec is not None:
+                clip.duration_sec = rendered_duration_sec
             clip.render_version += 1
             clip.baked_revision = int(getattr(clip, "layout_revision", 1) or 1)
             clip.render_state = "baked_current"

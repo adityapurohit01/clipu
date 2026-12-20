@@ -289,81 +289,196 @@ def _resolve_caption_y_for_time(
     return default_y
 
 
+_DEV_VOWELS: dict[str, str] = {
+    "अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "oo",
+    "ऋ": "ri", "ए": "e", "ऐ": "ai", "ओ": "o", "औ": "au", "अं": "am", "अः": "ah",
+}
+_DEV_MATRAS: dict[str, str] = {
+    "ा": "aa", "ि": "i", "ी": "ee", "ु": "u", "ू": "oo", "ृ": "ri",
+    "े": "e", "ै": "ai", "ो": "o", "ौ": "au", "ं": "n", "ँ": "n", "ः": "h",
+}
+_DEV_CONSONANTS: dict[str, str] = {
+    "क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n",
+    "च": "ch", "छ": "chh", "ज": "j", "झ": "jh", "ञ": "ny",
+    "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n",
+    "त": "t", "थ": "th", "द": "d", "ध": "dh", "न": "n",
+    "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m",
+    "य": "y", "र": "r", "ल": "l", "व": "v", "श": "sh",
+    "ष": "sh", "स": "s", "ह": "h", "क़": "q", "ख़": "kh",
+    "ग़": "gh", "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f",
+}
+_DEV_DIGITS: dict[str, str] = {
+    "०": "0", "१": "1", "२": "2", "३": "3", "४": "4",
+    "५": "5", "६": "6", "७": "7", "८": "8", "९": "9",
+}
+
+
+def devanagari_word_to_hinglish_fallback(token: str) -> str:
+    """Deterministic phonetic Devanagari->Romanized Hinglish fallback (never leaves Devanagari behind)."""
+    text = normalize_nfc(token)
+    if not contains_devanagari(text):
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch in _DEV_DIGITS:
+            out.append(_DEV_DIGITS[ch])
+        elif ch in _DEV_VOWELS:
+            out.append(_DEV_VOWELS[ch])
+        elif ch in _DEV_CONSONANTS:
+            base = _DEV_CONSONANTS[ch]
+            if nxt == "़":  # nukta already handled on precomposed, ignore stray
+                i += 1
+                nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "्":  # virama/halant: suppress inherent schwa
+                out.append(base)
+                i += 2
+                continue
+            if nxt in _DEV_MATRAS:
+                out.append(base + _DEV_MATRAS[nxt])
+                i += 2
+                continue
+            # Inherent 'a' except word-final consonant
+            if i < n - 1 and ("\u0900" <= nxt <= "\u097F") and nxt not in ("।", "॥"):
+                out.append(base + "a")
+            else:
+                out.append(base)
+        elif ch in _DEV_MATRAS:
+            out.append(_DEV_MATRAS[ch])
+        elif ch == "्":
+            pass
+        elif ch in ("।", "॥"):
+            out.append(".")
+        else:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 async def transliterate_words_to_hinglish(
     words: list[CaptionWord],
     settings: Settings | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> list[CaptionWord]:
-    """1-to-1 Devanagari-to-Romanized Hinglish transliteration preserving exact word timestamps."""
+    """1-to-1 Devanagari-to-Romanized Hinglish transliteration preserving exact word timestamps.
+
+    Batches in <=40-word windows so long clips never suffer global length mismatch, and
+    applies phonetic fallback on any stubborn batch so 0 Devanagari leaks into Hinglish captions.
+    """
     if not words or not any(contains_devanagari(w.word) for w in words):
         return words
 
     settings = settings or get_settings()
     if not settings.openrouter_api_key and transport is None:
-        return words
-
-    source_tokens = [normalize_nfc(w.word) for w in words]
-    prompt = (
-        "Transliterate each Hindi/Devanagari word into natural Romanized Hinglish (Latin script) "
-        "in an exact 1-to-1 JSON array of the EXACT same length. Do not translate meaning, do not "
-        "merge or split words, keep English words and punctuation unchanged.\n"
-        f"Input ({len(source_tokens)} items): {json.dumps(source_tokens, ensure_ascii=False)}\n"
-        'Respond strictly as JSON: {"words": ["..."]}'
-    )
+        return [
+            CaptionWord(
+                id=w.id,
+                word=devanagari_word_to_hinglish_fallback(w.word),
+                start=w.start,
+                end=w.end,
+                emphasis=w.emphasis,
+                confidence=w.confidence,
+            )
+            for w in words
+        ]
 
     url = f"{settings.openrouter_base_url.rstrip('/')}/chat/completions"
     headers = {
         "Authorization": f"Bearer {settings.openrouter_api_key}",
         "Content-Type": "application/json",
     }
-    body: dict[str, Any] = {
-        "model": settings.openrouter_highlight_model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": 0.1,
-        "max_tokens": max(300, len(source_tokens) * 12),
-        "response_format": {"type": "json_object"},
-        "reasoning": {"effort": "none"},
-    }
     client_kwargs: dict[str, Any] = {}
     if transport is not None:
         client_kwargs["transport"] = transport
 
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(url, headers=headers, json=body, timeout=45.0)
-            resp.raise_for_status()
-            data = resp.json()
-            usage = data.get("usage")
-            if cost_accumulator is not None and isinstance(usage, dict) and usage.get("cost") is not None:
+    out_words: list[CaptionWord] = []
+    batch_size = 40
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        for b_start in range(0, len(words), batch_size):
+            batch = words[b_start : b_start + batch_size]
+            if not any(contains_devanagari(w.word) for w in batch):
+                out_words.extend(batch)
+                continue
+
+            source_tokens = [normalize_nfc(w.word) for w in batch]
+            prompt = (
+                "Transliterate each Hindi/Devanagari word into natural conversational Romanized Hinglish "
+                "(Latin letters like 'haan', 'bhai', 'main', 'wapas', 'raha', 'tha', 'samshan', 'karo', 'kya') "
+                "in an exact 1-to-1 JSON array of the EXACT same length. "
+                "Do NOT translate meaning, do NOT merge or split tokens, keep English words and punctuation verbatim.\n"
+                f"Input ({len(source_tokens)} items): {json.dumps(source_tokens, ensure_ascii=False)}\n"
+                'Respond strictly as JSON: {"words": ["..."]}'
+            )
+            body: dict[str, Any] = {
+                "model": settings.openrouter_highlight_model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": 0.1,
+                "max_tokens": max(320, len(source_tokens) * 14),
+                "response_format": {"type": "json_object"},
+                "reasoning": {"effort": "none"},
+            }
+            roman_list: list[str] | None = None
+            for attempt in range(2):
                 try:
-                    cost_accumulator.append(float(usage["cost"]))
-                except (TypeError, ValueError):
-                    pass
-            content = data["choices"][0]["message"]["content"]
-            parsed = json.loads(content)
-            roman_list = parsed.get("words") or []
-            if len(roman_list) != len(words):
-                logger.warning(
-                    "Hinglish transliteration length mismatch (%d != %d); keeping original words",
-                    len(roman_list),
-                    len(words),
-                )
-                return words
-            return [
-                CaptionWord(
-                    id=w.id,
-                    word=str(roman_list[i]),
-                    start=w.start,
-                    end=w.end,
-                    emphasis=w.emphasis,
-                    confidence=w.confidence,
-                )
-                for i, w in enumerate(words)
-            ]
-    except Exception as exc:
-        logger.warning("Hinglish transliteration skipped (%s)", exc)
-        return words
+                    resp = await client.post(url, headers=headers, json=body, timeout=45.0)
+                    resp.raise_for_status()
+                    data = resp.json()
+                    usage = data.get("usage")
+                    if cost_accumulator is not None and isinstance(usage, dict) and usage.get("cost") is not None:
+                        try:
+                            cost_accumulator.append(float(usage["cost"]))
+                        except (TypeError, ValueError):
+                            pass
+                    content = data["choices"][0]["message"]["content"]
+                    parsed = json.loads(content)
+                    cand_list = parsed.get("words") or []
+                    if len(cand_list) == len(batch):
+                        roman_list = [str(item) for item in cand_list]
+                        break
+                    logger.warning(
+                        "Hinglish transliteration batch %d length mismatch (%d != %d, attempt %d)",
+                        b_start // batch_size,
+                        len(cand_list),
+                        len(batch),
+                        attempt + 1,
+                    )
+                except Exception as exc:
+                    logger.warning("Hinglish transliteration batch failed (%s)", exc)
+
+            if roman_list is not None:
+                for i, w in enumerate(batch):
+                    tok = roman_list[i]
+                    if contains_devanagari(tok):
+                        tok = devanagari_word_to_hinglish_fallback(tok)
+                    out_words.append(
+                        CaptionWord(
+                            id=w.id,
+                            word=tok,
+                            start=w.start,
+                            end=w.end,
+                            emphasis=w.emphasis,
+                            confidence=w.confidence,
+                        )
+                    )
+            else:
+                for w in batch:
+                    out_words.append(
+                        CaptionWord(
+                            id=w.id,
+                            word=devanagari_word_to_hinglish_fallback(w.word),
+                            start=w.start,
+                            end=w.end,
+                            emphasis=w.emphasis,
+                            confidence=w.confidence,
+                        )
+                    )
+
+    return out_words
 
 
 def _is_split_or_non_portrait(manifest: ClipManifest) -> bool:
@@ -540,7 +655,7 @@ def generate_depth_hero_ass(
         txt = r"\N".join(txt_lines)
         cx = int(tl_match.x_px) if tl_match is not None else 504
         base_cy = int(tl_match.y_px) if tl_match is not None else (beat.y_pos if beat.y_pos is not None else default_y)
-        cy = max(160, min(1450, base_cy if tl_match is not None else (base_cy + hero_y_offset)))
+        cy = max(160, min(1680, base_cy if tl_match is not None else (base_cy + hero_y_offset)))
         scale_pct = int(round(max(0.5, min(2.0, float(tl_match.scale if tl_match is not None else 1.0))) * 100))
         rot_tag = f"\\frz{-float(tl_match.rotation_deg):.1f}" if (tl_match is not None and abs(float(tl_match.rotation_deg)) > 0.05) else ""
         fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
@@ -819,9 +934,9 @@ def generate_ass_subtitles(
             txt = r"\N".join(_escape_ass_text(ln) for ln in case_lines)
             cx = int(tl_b.x_px) if tl_b is not None else 504
             cy = (
-                max(160, min(1450, int(tl_b.y_px)))
+                max(160, min(1680, int(tl_b.y_px)))
                 if tl_b is not None
-                else max(160, min(1450, (beat.y_pos if beat.y_pos is not None else default_y) + hero_y_offset))
+                else max(160, min(1680, (beat.y_pos if beat.y_pos is not None else default_y) + hero_y_offset))
             )
             b_scale_pct = int(round(max(0.5, min(2.0, float(tl_b.scale if tl_b is not None else 1.0))) * 100))
             base_fs = int(round(subs.styles[d_style].fontsize)) if d_style in subs.styles else 220
@@ -848,7 +963,7 @@ def generate_ass_subtitles(
         has_opening_depth = True
         slam = max(60, template.depth.slam_ms)
         hero_y_offset = int(getattr(manifest, "hero_y_offset", 0) or 0)
-        default_hero_y = max(160, min(1450, ((template.depth.hero_y_min + template.depth.hero_y_max) // 2) + hero_y_offset))
+        default_hero_y = max(160, min(1680, ((template.depth.hero_y_min + template.depth.hero_y_max) // 2) + hero_y_offset))
         opening_depth_y = default_hero_y
         headline = _pick_depth_headline(manifest, words)
         if headline:
@@ -933,16 +1048,22 @@ def generate_ass_subtitles(
                 parts.append(f"{{\\fs{title_sz}\\1c{fg_abgr}}}{_escape_ass_text(hb_title)}")
             hb_text = r"\N".join(parts)
             hb_start = float(getattr(hook_bar, "effective_start_sec", 0.0) or 0.0)
-            if hb_start <= 0.0 and has_opening_depth and abs(int(hook_bar.y_px) - opening_depth_y) < 260:
+            if (
+                not bool(getattr(hook_bar, "is_user_overridden", False))
+                and hb_start <= 0.0
+                and has_opening_depth
+                and abs(int(hook_bar.y_px) - opening_depth_y) < 260
+            ):
                 hb_start = opening_depth_end
             hb_start = max(0.0, min(hb_start, max(0.0, clip_end - 0.15)))
-            if clip_end > hb_start + 0.05:
+            hb_end = clip_end if hook_bar.is_user_overridden else min(clip_end, hb_start + 5.0)
+            if hb_end > hb_start + 0.05:
                 _add_event(
                     2,
                     hb_start,
-                    clip_end,
+                    hb_end,
                     "HookBar",
-                    f"{{\\an5{fsp}{hb_rot}\\pos({int(hook_bar.x_px)},{int(hook_bar.y_px)})\\fscx{hb_scale}\\fscy{hb_scale}}}{hb_text}",
+                    f"{{\\an5{fsp}{hb_rot}\\pos({int(hook_bar.x_px)},{int(hook_bar.y_px)})\\fscx{hb_scale}\\fscy{hb_scale}\\fad(0,250)}}{hb_text}",
                 )
     elif banner_text:
         banner_end = min(clip_end, 3.5)
@@ -961,13 +1082,13 @@ def generate_ass_subtitles(
                 f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
             )
 
-    # 6px Progress Bar: top safe edge (y=108) on SPLIT so it never crosses bottom speaker's forehead, else y=1270
+    # 6px Progress Bar: top safe hairline strip (y=108) across all layouts so it never cuts across chests/mics
     if tl_cfg is not None and getattr(tl_cfg, "progress_bar_enabled", True) and clip_end > 0.2:
         subs.styles["ProgressBar"] = pysubs2.SSAStyle(
             fontname="Arial",
             fontsize=20.0,
-            primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.26),
-            secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.26),
+            primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.28),
+            secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.28),
             outlinecolor=_hex_to_pysubs2_color("#000000", 0.0),
             backcolor=_hex_to_pysubs2_color("#000000", 0.0),
             bold=False,
@@ -981,12 +1102,8 @@ def generate_ass_subtitles(
             marginv=0,
         )
         bar_w = 768  # x=120..888
-        bar_h = 6
-        has_split_shot = any(s.layout == "SPLIT" for s in (manifest.shots or [])) or (
-            manifest.scene_layout_map is not None
-            and any(seg.layout == "SPLIT" for seg in (manifest.scene_layout_map.segments or []))
-        )
-        bar_y = 108 if has_split_shot else 1270
+        bar_h = 5
+        bar_y = 108
         dur_ms = max(200, int(round(clip_end * 1000)))
         track_abgr = hex_to_ass_abgr("#FFFFFF", 0.25)
         fill_abgr = hex_to_ass_abgr("#E54826", 0.95)

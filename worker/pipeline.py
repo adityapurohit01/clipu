@@ -646,7 +646,8 @@ async def run_full_pipeline(
 
     # Stage 1: Sequential Ingestion (extract 16 kHz mono MP3 + YouTube heatmap peaks)
     await _emit(progress_cb, "ingesting", 10, "Downloading media & extracting 16 kHz mono MP3", 0.0)
-    video_path, meta, audio_mp3 = ingest_media(
+    video_path, meta, audio_mp3 = await asyncio.to_thread(
+        ingest_media,
         source_type=source_type,
         source_value=source_value,
         job_dir=job_dir,
@@ -703,7 +704,8 @@ async def run_full_pipeline(
             )
         except Exception as ep_exc:
             logger.warning("Episode pack skipped (%s)", ep_exc)
-    sliced = slice_winning_clips(
+    sliced = await asyncio.to_thread(
+        slice_winning_clips,
         source_video=video_path,
         candidates=candidates,
         transcript=transcript,

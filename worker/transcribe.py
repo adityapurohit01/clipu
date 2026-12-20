@@ -246,6 +246,10 @@ async def _transcribe_single_chunk(
     url = f"{settings.openrouter_base_url.rstrip('/')}/audio/transcriptions"
     headers = {"Authorization": f"Bearer {settings.openrouter_api_key}"}
     stt_model, forced_language = settings.resolve_stt_spec(stt_mode)
+    # Deepgram Nova-3 defaults to English-only if language is omitted, dropping Hindi speech in Hinglish audio.
+    # Passing language="hi" captures both verbatim English code-switched words AND crisp Hindi words.
+    if stt_mode == "hinglish_pro" and forced_language is None:
+        forced_language = "hi"
 
     async with semaphore:
         audio_bytes = chunk_path.read_bytes()
@@ -460,8 +464,9 @@ def format_transcript_with_peaks(
                 break
         text = " ".join(w.word for w in bucket_words)
         t_sec = bucket_words[0].start
+        t_end = bucket_words[-1].end
         tag_str = (" " + " ".join(tags)) if tags else ""
-        lines.append(f"[{t_sec:.1f}s | {_fmt_ts(t_sec)}]{tag_str} {text}")
+        lines.append(f"[{t_sec:.1f}s-{t_end:.1f}s | {_fmt_ts(t_sec)}]{tag_str} {text}")
 
     for w in filtered:
         bucket_words.append(w)
@@ -724,6 +729,35 @@ def transcribe_local_faster_whisper(
     return _collect_faster_whisper_results(segs, info)
 
 
+def _needs_hinglish_recovery(
+    chunk_results: list[tuple[float, dict[str, Any]]],
+    words: list[TranscriptWord],
+) -> bool:
+    """Detect Whisper-auto Urdu script drift, Hindi-tagged hallucinations, or >3x phrase loops."""
+    if not words:
+        return False
+    # Urdu / Arabic script instead of Devanagari/Latin
+    if any(any("\u0600" <= ch <= "\u06FF" for ch in w.word) for w in words):
+        return True
+    # Whisper auto reporting Hindi/Urdu while producing garbled repeated phrases
+    for _, payload in chunk_results:
+        lang = str(payload.get("language", "")).strip().lower()
+        if lang in ("urdu", "ur", "hindi", "hi"):
+            return True
+    # Repeated 3-gram loop >= 4 times in a row (classic Whisper mis-language loop on Hinglish)
+    tokens = [w.word.strip().lower().strip(".,!?।") for w in words if w.word.strip()]
+    if len(tokens) >= 12:
+        streak = 1
+        for i in range(3, len(tokens) - 2, 3):
+            if tokens[i : i + 3] == tokens[i - 3 : i]:
+                streak += 1
+                if streak >= 4:
+                    return True
+            else:
+                streak = 1
+    return False
+
+
 async def transcribe_and_analyze_audio(
     audio_mp3: Path,
     job_dir: Path,
@@ -777,9 +811,10 @@ async def transcribe_and_analyze_audio(
     if stt_transport is not None:
         client_kwargs["transport"] = stt_transport
 
+    effective_stt_mode = stt_mode
     async with httpx.AsyncClient(**client_kwargs) as client:
         stt_tasks = [
-            _transcribe_single_chunk(client, chunk_path, offset_sec, settings, semaphore, stt_mode=stt_mode)
+            _transcribe_single_chunk(client, chunk_path, offset_sec, settings, semaphore, stt_mode=effective_stt_mode)
             for chunk_path, offset_sec in chunks
         ]
         chunk_results, (energy_timeline, energy_100ms, peak_seconds, ambient_floor) = await asyncio.gather(
@@ -787,8 +822,18 @@ async def transcribe_and_analyze_audio(
             energy_task,
         )
 
-    words, segments = stitch_chunk_transcripts(list(chunk_results))
-    detected_lang = _detect_transcript_language(list(chunk_results), words, stt_mode)
+        words, segments = stitch_chunk_transcripts(list(chunk_results))
+        if effective_stt_mode == "auto_cheap" and stt_transport is None and _needs_hinglish_recovery(list(chunk_results), words):
+            logger.info("Auto STT detected Hindi/Urdu/repetition pattern; re-transcribing with hinglish_pro (nova-3 hi)")
+            effective_stt_mode = "hinglish_pro"
+            retry_tasks = [
+                _transcribe_single_chunk(client, chunk_path, offset_sec, settings, semaphore, stt_mode="hinglish_pro")
+                for chunk_path, offset_sec in chunks
+            ]
+            chunk_results = list(await asyncio.gather(*retry_tasks))
+            words, segments = stitch_chunk_transcripts(list(chunk_results))
+
+    detected_lang = _detect_transcript_language(list(chunk_results), words, effective_stt_mode)
     total_cost = 0.0
     for _, payload in chunk_results:
         usage = payload.get("usage")
