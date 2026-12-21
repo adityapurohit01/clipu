@@ -129,7 +129,7 @@ def score_thumbnail_frame(
     src_w: int = 1920,
     src_h: int = 1080,
 ) -> float:
-    """Compute composite CTR-friendly thumbnail score: sharpness + face presence + 100ms RMS energy."""
+    """Compute composite CTR-friendly thumbnail score: face-first + sharpness + 100ms RMS energy."""
     img = cv2.imread(str(frame_path))
     if img is None or img.size == 0:
         return -1.0
@@ -144,11 +144,21 @@ def score_thumbnail_frame(
     sharpness = min(1.0, lap_var / 350.0)
 
     face = _face_score_from_tracks(timestamp_sec, fps, shots, tracks_by_shot, src_w, src_h)
-    if face == 0.0 and not tracks_by_shot:
+    if face == 0.0:
         face = _fallback_haar_face_score(img)
 
     energy = _energy_score(timestamp_sec, energy_100ms)
-    return round(sharpness * 0.45 + face * 0.35 + energy * 0.20, 4)
+    base_score = face * 0.52 + sharpness * 0.26 + energy * 0.22
+
+    # Strongly penalize non-face outro posters / WIDE_BLUR graphics when the clip has real speaker frames
+    active_shot = next((s for s in (shots or []) if s.start <= timestamp_sec <= s.end), None)
+    has_clip_faces = bool(tracks_by_shot and any(tracks_by_shot.values()))
+    if face <= 0.01 and (
+        has_clip_faces or (active_shot is not None and active_shot.layout in ("WIDE_BLUR", "SCREENCAST"))
+    ):
+        base_score *= 0.20
+
+    return round(base_score, 4)
 
 
 def _save_vertical_jpg(src_path: Path, dest_path: Path, quality: int = 92) -> Path:

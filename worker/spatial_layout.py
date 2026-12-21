@@ -337,12 +337,12 @@ def _choose_smart_depth_coords(
         # bottom = cy + glyph_h/2, overlap = bottom - fy1 = 0.22 * glyph_h => cy = fy1 - 0.28 * glyph_h
         gh = max(120, int(glyph_height_px))
         target_y = int(round(fy1 - gh * 0.28))
-        min_cy = max(200, int(round(fy1 - gh * 0.35)))  # >= 15% overlap
+        min_cy = max(205, int(round(fy1 - gh * 0.35)))  # >= 15% overlap, clear of y=108 progress bar
         max_cy = min(780, int(round(fy1 - gh * 0.20)))  # <= 30% overlap
         if min_cy > max_cy:
-            min_cy, max_cy = 200, 780
+            min_cy, max_cy = 205, 780
         return cx, max(min_cy, min(max_cy, target_y))
-    return cx, max(240, min(780, fallback_y))
+    return cx, max(200, min(780, fallback_y))
 
 
 _EMOJI_KEYWORD_RULES: list[tuple[tuple[str, ...], str]] = [
@@ -441,6 +441,7 @@ def _choose_smart_hook_bar(
     *,
     manifest: ClipManifest,
     scene_layout_map: SceneLayoutMap | None = None,
+    depth_cues: Sequence[TextLayoutDepthBeat] = (),
 ) -> HookBarLayout | None:
     existing = getattr(getattr(manifest, "text_layout", None), "hook_bar", None)
     if existing is not None and existing.is_user_overridden:
@@ -454,8 +455,8 @@ def _choose_smart_hook_bar(
     first_seg = scene_layout_map.segments[0] if (scene_layout_map and scene_layout_map.segments) else None
     first_layout = first_seg.layout if first_seg else (manifest.shots[0].layout if manifest.shots else "TRACK")
     y_px = 820 if first_layout == "SPLIT" else 310
+    opening_depth_y = next((int(db.y_px) for db in depth_cues if db.start_sec < 3.5), None)
     if scene_layout_map and scene_layout_map.segments and first_layout != "SPLIT":
-        # Check faces across the entire opening 8s window so subsequent close-up cuts don't collide with HookBar
         early_faces = [
             z.face_box
             for seg in scene_layout_map.segments
@@ -463,14 +464,19 @@ def _choose_smart_hook_bar(
             for z in seg.zones
         ]
         if early_faces:
-            # Face detector boxes start around eyebrows; reserve ~30% of face height above box top for hair/crown
+            # Reserve ~30% above eyebrow box for hair/crown; NEVER drop HookBar over chin/mic (600..850px)
             min_crown_y = min(fb[1] - 0.30 * max(40, fb[3] - fb[1]) for fb in early_faces)
-            max_face_y2 = max(fb[3] for fb in early_faces)
-            if min_crown_y - 45 <= y_px:
-                if min_crown_y >= 240:
-                    y_px = max(185, int(round(min_crown_y - 50)))
-                elif max_face_y2 <= 740:
-                    y_px = min(780, max_face_y2 + 80)
+            top_candidate = max(195, int(round(min_crown_y - 55)))
+            top_clear = (min_crown_y - 55) >= 195 and (
+                opening_depth_y is None or abs(top_candidate - opening_depth_y) >= 120
+            )
+            if top_clear:
+                y_px = min(310, top_candidate)
+            else:
+                # Tight close-up or top depth beat: anchor cleanly in pre-caption lower safe band (above y=1150 captions)
+                y_px = 965
+        elif opening_depth_y is not None and abs(y_px - opening_depth_y) < 120:
+            y_px = 965
 
     kicker = (manifest.arc_type or "HIGHLIGHT").upper()
     return HookBarLayout(
@@ -546,7 +552,7 @@ def compute_smart_text_layout(
         fallback_y = int(beat.y_pos) if beat.y_pos is not None else 510
         ai_x, ai_y = _choose_smart_depth_coords(seg=scene_seg, fallback_y=fallback_y)
         if beat.y_pos is not None:
-            ai_y = max(200, min(900, int(beat.y_pos)))
+            ai_y = max(205, min(900, int(beat.y_pos)))
         hero_line = normalize_nfc((beat.text or "").strip())
         if not hero_line:
             continue
@@ -574,7 +580,7 @@ def compute_smart_text_layout(
             )
         )
 
-    hook_bar = _choose_smart_hook_bar(manifest=manifest, scene_layout_map=s_map)
+    hook_bar = _choose_smart_hook_bar(manifest=manifest, scene_layout_map=s_map, depth_cues=depth_cues)
     clip_end_est = max(
         [s.end for s in (manifest.shots or [])] + ([words[-1].end] if words else []),
         default=0.0,
@@ -696,6 +702,12 @@ def compute_smart_text_layout(
                     )
                 )
                 cue_counter += 1
+
+        # Smooth caption continuity across brief laugh/applause gaps (>= 1.8s pause -> linger up to +0.55s)
+        for ci in range(len(cues) - 1):
+            gap = cues[ci + 1].start_sec - cues[ci].end_sec
+            if gap >= 1.8:
+                cues[ci].end_sec = round(min(cues[ci + 1].start_sec - 0.10, cues[ci].end_sec + 0.55), 3)
 
     if existing_tl is not None and existing_tl.emoji_overlays and any(e.is_user_overridden for e in existing_tl.emoji_overlays):
         emoji_overlays = list(existing_tl.emoji_overlays)

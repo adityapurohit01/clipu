@@ -223,14 +223,22 @@ async def route_shot_layouts(
     settings: Settings | None = None,
     vlm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
+    pre_sampled_keyframes: list[tuple[str, float, bytes]] | None = None,
+    pre_sampled_heuristic_decisions: dict[str, ShotLayoutDecision] | None = None,
 ) -> tuple[dict[str, ShotLayoutDecision], str]:
     """Classify each shot into TRACK | SPLIT | SCREENCAST | GAMING | WIDE_BLUR via Qwen VLM."""
     settings = settings or get_settings()
     if not shots:
         return {}, "face_count_heuristic"
 
-    keyframes = sample_shot_keyframes(clip_path, shots, max_total_frames=12, target_width=768)
+    keyframes = (
+        pre_sampled_keyframes
+        if pre_sampled_keyframes is not None
+        else sample_shot_keyframes(clip_path, shots, max_total_frames=12, target_width=768)
+    )
     if not keyframes or (not settings.openrouter_api_key and vlm_transport is None):
+        if pre_sampled_heuristic_decisions is not None:
+            return pre_sampled_heuristic_decisions, "face_count_heuristic"
         return _face_count_heuristic_decisions(clip_path, shots), "face_count_heuristic"
 
     shot_summary = ", ".join(f"{s.shot_id} ({s.start:.1f}s-{s.end:.1f}s)" for s in shots)
@@ -310,6 +318,8 @@ async def route_shot_layouts(
                 logger.warning("Layout VLM %s failed (%s)", model_slug, exc)
 
     if parsed is None:
+        if pre_sampled_heuristic_decisions is not None:
+            return pre_sampled_heuristic_decisions, "face_count_heuristic"
         return _face_count_heuristic_decisions(clip_path, shots), "face_count_heuristic"
 
     decisions: dict[str, ShotLayoutDecision] = {}

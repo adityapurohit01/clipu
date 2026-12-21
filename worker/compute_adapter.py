@@ -163,3 +163,48 @@ def get_compute_profile(mode_override: str | None = None) -> ComputeProfile:
         torch_device="cpu",
         encoder=encoder,
     )
+
+
+def should_dispatch_to_modal(settings: Any | None = None) -> bool:
+    """Return True only when COMPUTE_MODE=modal_cuda, MODAL_REMOTE_DISPATCH=true, and `modal` is installed."""
+    mode = (
+        getattr(settings, "compute_mode", None) or os.environ.get("COMPUTE_MODE", "local_amd")
+    ).strip().lower()
+    if mode != "modal_cuda":
+        return False
+    flag = os.environ.get("MODAL_REMOTE_DISPATCH", "").strip().lower() in {"1", "true", "yes", "on"}
+    if not flag:
+        return False
+    try:
+        import modal  # noqa: F401
+
+        return True
+    except ImportError:
+        return False
+
+
+def dispatch_modal_job(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch whole-video orchestration cleanly to Modal CPU Orchestrator (`clipu-cloud`)."""
+    import modal
+
+    app_name = os.environ.get("MODAL_APP_NAME", "clipu-cloud").strip() or "clipu-cloud"
+    fn = modal.Function.from_name(app_name, "orchestrate_job")
+    return fn.remote(payload)
+
+
+def dispatch_modal_bake(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch fast NVENC studio bake to warmed Modal L4 interactive worker (`clipu-cloud`)."""
+    import modal
+
+    app_name = os.environ.get("MODAL_APP_NAME", "clipu-cloud").strip() or "clipu-cloud"
+    worker_cls = modal.Cls.from_name(app_name, "ClipuInteractiveWorker")
+    return worker_cls().bake_clip.remote(payload)
+
+
+def dispatch_modal_nle_kit(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch GPU NLE kit generation to warmed Modal L4 interactive worker (`clipu-cloud`)."""
+    import modal
+
+    app_name = os.environ.get("MODAL_APP_NAME", "clipu-cloud").strip() or "clipu-cloud"
+    worker_cls = modal.Cls.from_name(app_name, "ClipuInteractiveWorker")
+    return worker_cls().build_nle_kit.remote(payload)

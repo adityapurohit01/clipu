@@ -268,8 +268,8 @@ def test_async_episode_pack_and_overlapped_dag_barrier(tmp_path: Path, monkeypat
     assert events.index("vad_barrier") < events.index("branch_a_align")
     assert events.index("vad_barrier") < events.index("branch_b_vlm")
     assert events.index("vad_barrier") < events.index("branch_b_track")
-    # Overlapped stages (curate 0.25 + ep_pack 0.35 + branch_a 0.2 + vlm 0.2 + track 0.2 = 1.2s serial) finish much faster
-    assert elapsed < 0.95, f"Expected parallel overlap speedup, got {elapsed:.2f}s"
+    # Overlapped stages (curate 0.25 + ep_pack 0.35 + branch_a 0.2 + vlm 0.2 + track 0.2 = 1.2s + 0.4s stage7 = ~1.6s serial) finish much faster
+    assert elapsed < 1.15, f"Expected parallel overlap speedup, got {elapsed:.2f}s"
 
 
 def test_nle_zero_and_partial_rematting_reuse(tmp_path: Path):

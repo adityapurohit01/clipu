@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -28,6 +29,10 @@ DISALLOWED_MATTING_MODELS: tuple[str, ...] = (
     "robustvideomatting",
     "robust_video_matting",
     "matanyone",
+    "bria",
+    "rmbg",
+    "briaai",
+    "scrfd",
     "depth-anything-v2-large",
     "depth_anything_v2_large",
     "depth-anything-v2-base",
@@ -86,7 +91,12 @@ def _sigmoid(logits: np.ndarray) -> np.ndarray:
 
 
 class BiRefNetBackend(MattingBackend):
-    """MIT-licensed Cloud NVIDIA GPU matting backend (BiRefNet-matting / BiRefNet_lite-matting ONNX)."""
+    """MIT-licensed Cloud NVIDIA GPU tiered matting backend.
+
+    Tier A (`selective_burst` Hero Words): ZhengPeng7/BiRefNet-matting (1024x1024, N=1 every frame).
+    Tier B (`full_clip` Full Behind): ZhengPeng7/BiRefNet_lite-matting (768/1024, Adaptive N=2 + NeuFlow+FGF).
+    Supports PyTorch FP16 HuggingFace weights in VRAM as primary, plus optional ONNX Runtime fallback.
+    """
 
     backend_name = "BiRefNetBackend"
     license_name = "MIT"
@@ -98,24 +108,85 @@ class BiRefNetBackend(MattingBackend):
         model_cache_dir: Path | None = None,
         onnx_providers: Sequence[str] | None = None,
         model_path: Path | None = None,
+        lite_input_size: int | None = None,
+        use_torch_compile: bool | None = None,
+        torch_model_override: Any | None = None,
     ) -> None:
-        self.depth_mode = depth_mode
-        self.input_size = (1024, 1024)
+        self.depth_mode = depth_mode or "selective_burst"
+        self.is_lite_tier = self.depth_mode == "full_clip"
+        self.tier_skip_n = 2 if self.is_lite_tier else 1
+
+        env_lite_sz = int(os.environ.get("BIREFNET_LITE_SIZE", "1024") or 1024)
+        sz_lite = max(512, min(1024, int(lite_input_size or env_lite_sz)))
+        self.input_size = (sz_lite, sz_lite) if self.is_lite_tier else (1024, 1024)
         self.model_id = (
             "ZhengPeng7/BiRefNet_lite-matting"
-            if depth_mode == "full_clip"
-            else "emrikol/birefnet-matting-onnx"
+            if self.is_lite_tier
+            else "ZhengPeng7/BiRefNet-matting"
         )
         assert_commercial_safe_model(self.model_id)
+
         cache_root = model_cache_dir or get_settings().model_cache_dir
         self.cache_dir = Path(cache_root) / "birefnet"
+        self.hf_local_dir = self.cache_dir / (
+            "BiRefNet_lite-matting" if self.is_lite_tier else "BiRefNet-matting"
+        )
         self.providers = list(onnx_providers or ["CUDAExecutionProvider", "CPUExecutionProvider"])
-        default_file = "birefnet_lite_matting.onnx" if depth_mode == "full_clip" else "birefnet_matting.onnx"
+        default_file = "birefnet_lite_matting.onnx" if self.is_lite_tier else "birefnet_matting.onnx"
         self.model_path = Path(model_path) if model_path is not None else (self.cache_dir / default_file)
+        self.use_torch_compile = (
+            bool(use_torch_compile)
+            if use_torch_compile is not None
+            else os.environ.get("BIREFNET_TORCH_COMPILE", "").strip().lower() in {"1", "true", "yes"}
+        )
         self._session: Any = None
+        self._torch_model: Any = torch_model_override
+
+    @property
+    def supports_gpu_vram(self) -> bool:
+        return self._torch_model is not None or self.hf_local_dir.is_dir() or "CUDAExecutionProvider" in self.providers
 
     def is_available(self) -> bool:
-        return self.model_path.is_file() and self.model_path.stat().st_size > 10_000
+        if self._torch_model is not None:
+            return True
+        if self.hf_local_dir.is_dir() and any(self.hf_local_dir.glob("*.safetensors")):
+            return True
+        if self.model_path.is_file() and self.model_path.stat().st_size > 10_000:
+            return True
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _get_torch_model(self) -> Any:
+        if self._torch_model is not None:
+            return self._torch_model
+        with _MATTING_SESSION_LOCK:
+            if self._torch_model is not None:
+                return self._torch_model
+            import torch
+            from transformers import AutoModelForImageSegmentation
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            dtype = torch.float16 if device == "cuda" else torch.float32
+            src = str(self.hf_local_dir) if self.hf_local_dir.is_dir() else self.model_id
+            model = AutoModelForImageSegmentation.from_pretrained(
+                src,
+                trust_remote_code=True,
+                cache_dir=str(self.cache_dir),
+            )
+            model.to(device=device, dtype=dtype).eval()
+            if self.use_torch_compile and device == "cuda" and hasattr(torch, "compile"):
+                try:
+                    model = torch.compile(model, mode="reduce-overhead")
+                except Exception as exc:
+                    logger.debug("BiRefNet torch.compile skipped (%s)", exc)
+            self._torch_model = model
+            return self._torch_model
 
     def _get_session(self) -> Any:
         if self._session is not None:
@@ -123,7 +194,7 @@ class BiRefNetBackend(MattingBackend):
         with _MATTING_SESSION_LOCK:
             if self._session is not None:
                 return self._session
-            if not self.is_available():
+            if not (self.model_path.is_file() and self.model_path.stat().st_size > 10_000):
                 raise FileNotFoundError(
                     f"BiRefNet ONNX weights not found at {self.model_path}; download or mount MODEL_CACHE_DIR"
                 )
@@ -155,12 +226,66 @@ class BiRefNetBackend(MattingBackend):
         arr = np.squeeze(np.asarray(raw_output, dtype=np.float32))
         if arr.ndim > 2:
             arr = arr[0]
-        # Apply sigmoid if model outputs raw logits outside [0, 1]
         if float(arr.min()) < -0.05 or float(arr.max()) > 1.05:
             arr = _sigmoid(arr)
         return np.clip(arr, 0.0, 1.0).astype(np.float32)
 
+    def predict_alpha_gpu(self, rgb_full_tensor: Any) -> Any:
+        """Predict [0, 1] alpha directly in VRAM: input (B, 3, H, W) [0..1] -> output (B, 1, H, W)."""
+        import torch
+        import torch.nn.functional as F
+
+        _b, _c, out_h, out_w = rgb_full_tensor.shape
+        if self._torch_model is not None or not self.model_path.is_file():
+            model = self._get_torch_model()
+            device = next(model.parameters()).device if any(True for _ in model.parameters()) else rgb_full_tensor.device
+            dtype = next(model.parameters()).dtype if any(True for _ in model.parameters()) else rgb_full_tensor.dtype
+            mean_t = torch.tensor([0.485, 0.456, 0.406], device=device, dtype=dtype).view(1, 3, 1, 1)
+            std_t = torch.tensor([0.229, 0.224, 0.225], device=device, dtype=dtype).view(1, 3, 1, 1)
+            resized = F.interpolate(
+                rgb_full_tensor.to(device=device, dtype=dtype),
+                size=(self.input_size[1], self.input_size[0]),
+                mode="bilinear",
+                align_corners=False,
+            )
+            normed = (resized - mean_t) / std_t
+            with torch.inference_mode():
+                preds = model(normed)
+                if isinstance(preds, (list, tuple)):
+                    logits = preds[-1]
+                elif hasattr(preds, "logits"):
+                    logits = preds.logits
+                else:
+                    logits = preds
+                if logits.ndim == 3:
+                    logits = logits.unsqueeze(1)
+                prob = logits.float().sigmoid() if (logits.min() < -0.05 or logits.max() > 1.05) else logits.float()
+                up = F.interpolate(prob, size=(out_h, out_w), mode="bilinear", align_corners=False)
+                return torch.clamp(up, 0.0, 1.0).to(dtype=rgb_full_tensor.dtype)
+
+        # Fallback: run ONNX session and upload back to target device
+        rgb_np = (rgb_full_tensor[0].detach().float().clamp(0.0, 1.0).cpu().numpy().transpose(1, 2, 0) * 255.0).astype(np.uint8)
+        bgr_np = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
+        alpha_np = self.predict_alpha(bgr_np)
+        t = torch.from_numpy(alpha_np).to(device=rgb_full_tensor.device, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+        return F.interpolate(t, size=(out_h, out_w), mode="bilinear", align_corners=False).to(dtype=rgb_full_tensor.dtype)
+
     def predict_alpha(self, frame_bgr: np.ndarray) -> np.ndarray:
+        if self._torch_model is not None or not self.model_path.is_file():
+            try:
+                import torch
+
+                rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+                dtype = torch.float16 if device == "cuda" else torch.float32
+                t = torch.from_numpy(rgb.transpose(2, 0, 1)).unsqueeze(0).to(device=device, dtype=dtype)
+                alpha_t = self.predict_alpha_gpu(t)
+                return np.clip(alpha_t[0, 0].float().cpu().numpy(), 0.0, 1.0).astype(np.float32)
+            except Exception as exc:
+                if not self.model_path.is_file():
+                    raise
+                logger.debug("BiRefNet PyTorch fallback to ONNX (%s)", exc)
+
         sess = self._get_session()
         inp_name = sess.get_inputs()[0].name
         tensor = self.preprocess(frame_bgr, self.input_size)

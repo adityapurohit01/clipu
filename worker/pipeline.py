@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import gc
 import logging
+import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,6 +29,7 @@ from worker.aligner import align_clip_words
 from worker.audio_polish import polish_clip_audio
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
+from worker.compute_adapter import get_compute_profile
 from worker.director import plan_clip_templates
 from worker.hardware import HardwareProfile, detect_hardware_profile, log_hardware_profile_once
 from worker.highlights import (
@@ -65,6 +67,11 @@ from worker.shots import detect_shots
 from worker.spatial_layout import build_scene_layout_map, compute_smart_text_layout
 from worker.tracker import track_shot_speakers
 from worker.transcribe import TranscriptResult, transcribe_and_analyze_audio
+from worker.unified_cv import run_unified_cv_pass
+
+_ORIG_DETECT_SHOTS = detect_shots
+_ORIG_TRACK_SPEAKERS = track_shot_speakers
+_ORIG_ROUTE_LAYOUTS = route_shot_layouts
 
 logger = logging.getLogger(__name__)
 
@@ -198,15 +205,33 @@ def _process_single_clip_sync(
         f"Analyzing layouts & speakers ({idx + 1}/{total_clips})",
     )
 
-    # Stage 4: Shot Boundary Detection on canonical source_clip.mp4
-    shots, sbd_engine = detect_shots(
-        clip_path=source_clip_path,
-        fps=clip_meta.fps,
-        duration=clip_meta.duration,
-        models_dir=settings.models_dir,
+    use_unified_cv = (
+        detect_shots is _ORIG_DETECT_SHOTS
+        and track_shot_speakers is _ORIG_TRACK_SPEAKERS
+        and route_shot_layouts is _ORIG_ROUTE_LAYOUTS
     )
 
     clip_local_costs: list[float] = []
+    unified_cv = None
+    if use_unified_cv:
+        unified_cv = run_unified_cv_pass(
+            source_clip_path,
+            fps_sample_tracker=float(get_compute_profile(settings.compute_mode).face_detect_fps),
+            num_vlm_keyframes=10,
+            use_transnet_gpu=(hw.cuda_available and settings.compute_mode == "modal_cuda"),
+            models_dir=settings.models_dir,
+            hw=hw,
+        )
+        shots = unified_cv.shots
+        sbd_engine = unified_cv.shot_engine
+    else:
+        # Stage 4: Fallback per-stage SBD when monkeypatched by tests
+        shots, sbd_engine = detect_shots(
+            clip_path=source_clip_path,
+            fps=clip_meta.fps,
+            duration=clip_meta.duration,
+            models_dir=settings.models_dir,
+        )
 
     # Overlapped Per-Clip DAG: Branch A (Alignment + Hinglish) || Branch B (Qwen VLM + Face/ASD Tracking)
     def _run_branch_a_audio_words():
@@ -230,6 +255,32 @@ def _process_single_clip_sync(
 
     async def _run_overlapped_branches():
         branch_a_task = asyncio.to_thread(_run_branch_a_audio_words)
+        if unified_cv is not None:
+            vlm_task = asyncio.create_task(
+                route_shot_layouts(
+                    clip_path=source_clip_path,
+                    shots=shots,
+                    settings=settings,
+                    vlm_transport=vlm_transport,
+                    cost_accumulator=clip_local_costs,
+                    pre_sampled_keyframes=unified_cv.keyframes,
+                    pre_sampled_heuristic_decisions=unified_cv.heuristic_decisions,
+                )
+            )
+            (aligned, align_eng), (layout_decs, vlm_eng) = await asyncio.gather(
+                branch_a_task,
+                vlm_task,
+            )
+            return (
+                aligned,
+                align_eng,
+                layout_decs,
+                vlm_eng,
+                unified_cv.tracks_by_shot,
+                unified_cv.face_engine,
+                unified_cv.asd_engine,
+            )
+
         vlm_task = route_shot_layouts(
             clip_path=source_clip_path,
             shots=shots,
@@ -261,6 +312,61 @@ def _process_single_clip_sync(
         fd_engine,
         asd_engine,
     ) = asyncio.run(_run_overlapped_branches())
+
+    # Guard against trailing non-face outro promo slates (e.g., tour posters / end cards after final spoken word)
+    if len(shots) >= 2:
+        last_shot = shots[-1]
+        last_dec = layout_decisions.get(last_shot.shot_id)
+        last_tracks = tracks_by_shot.get(last_shot.shot_id) or []
+        last_word_end = max((w.end for w in aligned_words), default=0.0)
+        if (
+            last_dec is not None
+            and last_dec.layout in ("WIDE_BLUR", "SCREENCAST")
+            and not last_tracks
+            and (last_shot.end - last_shot.start) <= 8.5
+            and last_shot.start >= max(3.0, last_word_end - 0.15)
+        ):
+            trim_end = round(last_shot.start, 3)
+            trimmed_tmp = source_clip_path.with_name(f"._trim_{source_clip_path.name}")
+            trim_proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(source_clip_path),
+                    "-t",
+                    f"{trim_end:.3f}",
+                    "-c",
+                    "copy",
+                    str(trimmed_tmp),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if trim_proc.returncode == 0 and trimmed_tmp.exists() and trimmed_tmp.stat().st_size > 0:
+                trimmed_tmp.replace(source_clip_path)
+                shots = shots[:-1]
+                layout_decisions.pop(last_shot.shot_id, None)
+                tracks_by_shot.pop(last_shot.shot_id, None)
+                aligned_words = [w for w in aligned_words if w.start < trim_end]
+                for w in aligned_words:
+                    if w.end > trim_end:
+                        w.end = trim_end
+                working_beats = [b for b in working_beats if b.start_sec < trim_end - 0.2]
+                local_peaks = [p for p in local_peaks if p < trim_end]
+                clip_meta = probe_media(source_clip_path)
+                logger.info(
+                    "Trimmed trailing non-face outro slate shot %s at %.2fs for %s",
+                    last_shot.shot_id,
+                    trim_end,
+                    cand.clip_id,
+                )
+            else:
+                trimmed_tmp.unlink(missing_ok=True)
 
     has_headroom_portrait = assess_clip_headroom_portrait(
         layout_decisions=layout_decisions,

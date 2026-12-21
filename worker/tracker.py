@@ -789,35 +789,32 @@ def _interpolate_boxes_to_native(
     return out
 
 
-def track_shot_speakers(
+def build_tracks_from_detections(
+    *,
     clip_path: Path,
     shots: list[ShotBoundary],
     fps: float,
+    total_frames: int,
+    detections_by_frame: dict[int, list[FaceDetection]],
+    sampled_thumbs: dict[int, np.ndarray],
+    sample_stride: int,
+    asd_scale: float = 1.0,
     models_dir: Path | None = None,
-    hw: HardwareProfile | None = None,
-    face_detector_override: FaceDetectorBackend | None = None,
+    face_engine_name: str = "yunet_onnx",
 ) -> tuple[dict[str, list[TrackedFace]], str, str]:
-    """Run face detection (batched on CUDA, 1-by-1 on CPU/AMD), ByteTrack IoU association, and ASD per shot."""
-    profile = get_compute_profile()
-    hw_profile = hw or detect_hardware_profile()
-    vision_batch_size = max(1, int(hw_profile.vision_batch_size))
-    face_detector = face_detector_override or build_face_detector(models_dir)
+    """Run ByteTrack IoU association, median smoothing, interpolation, and ASD over pre-computed detections."""
     asd_detector: ActiveSpeakerDetector = MARAudioFusionDetector()
     if models_dir:
-        asd_path = models_dir / "light_asd.onnx"
+        asd_path = Path(models_dir) / "light_asd.onnx"
         if asd_path.exists() and asd_path.stat().st_size > 0:
             try:
                 asd_detector = LightASDOnnxDetector(asd_path)
             except Exception as exc:
                 logger.warning("Light-ASD ONNX unavailable (%s); using MAR+audio fusion", exc)
 
-    cap = cv2.VideoCapture(str(clip_path))
-    total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
-    actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or fps or 30.0)
-    audio_rms = _extract_per_frame_audio_rms(clip_path, total_frames, actual_fps)
-
-    # Sample at 10-15 FPS in local_amd mode to double speed, then linearly interpolate
-    sample_stride = max(1, int(round(actual_fps / max(1.0, profile.face_detect_fps))))
+    safe_total = max(1, int(total_frames))
+    actual_fps = float(fps or 30.0)
+    audio_rms = _extract_per_frame_audio_rms(clip_path, safe_total, actual_fps)
 
     tracks_by_shot: dict[str, list[TrackedFace]] = {}
     next_track_id = 1
@@ -856,68 +853,33 @@ def track_shot_speakers(
             if tid not in matched_tids:
                 missed_counts[tid] = missed_counts.get(tid, 0) + 1
 
+    sorted_det_frames = sorted(detections_by_frame.keys())
     for shot in shots:
-        sf = max(0, min(total_frames - 1, shot.start_frame))
-        ef = max(sf + 1, min(total_frames, shot.end_frame))
-        sampled_indices = list(range(sf, ef, sample_stride))
-        if (ef - 1) not in sampled_indices:
-            sampled_indices.append(ef - 1)
-
+        sf = max(0, min(safe_total - 1, shot.start_frame))
+        ef = max(sf + 1, min(safe_total, shot.end_frame))
         active_tracks: dict[int, dict[int, tuple[float, float, float, float]]] = {}
         missed_counts: dict[int, int] = {}
         sampled_frames: dict[int, np.ndarray] = {}
         sampled_mars: dict[tuple[int, int], float] = {}
-        asd_scale = 1.0
 
-        def _store_asd_thumb(f_idx: int, bgr: np.ndarray) -> None:
-            nonlocal asd_scale
-            h_f, w_f = bgr.shape[:2]
-            if w_f > 480:
-                asd_scale = 480.0 / float(w_f)
-                sampled_frames[f_idx] = cv2.resize(
-                    bgr,
-                    (480, max(2, int(round(h_f * asd_scale)))),
-                    interpolation=cv2.INTER_AREA,
+        for f_idx in sorted_det_frames:
+            if sf <= f_idx < ef:
+                if f_idx in sampled_thumbs:
+                    sampled_frames[f_idx] = sampled_thumbs[f_idx]
+                _associate_detections(
+                    f_idx,
+                    detections_by_frame[f_idx],
+                    active_tracks,
+                    missed_counts,
+                    sampled_mars,
                 )
-            else:
-                asd_scale = 1.0
-                sampled_frames[f_idx] = bgr
 
-        if vision_batch_size > 1:
-            batch_buf: list[tuple[int, np.ndarray]] = []
-            for f_idx in sampled_indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                _store_asd_thumb(f_idx, frame)
-                batch_buf.append((f_idx, frame))
-                if len(batch_buf) >= vision_batch_size:
-                    batch_dets = face_detector.detect_batch([item[1] for item in batch_buf])
-                    for (bf_idx, _), bdets in zip(batch_buf, batch_dets):
-                        _associate_detections(bf_idx, bdets, active_tracks, missed_counts, sampled_mars)
-                    batch_buf.clear()
-            if batch_buf:
-                batch_dets = face_detector.detect_batch([item[1] for item in batch_buf])
-                for (bf_idx, _), bdets in zip(batch_buf, batch_dets):
-                    _associate_detections(bf_idx, bdets, active_tracks, missed_counts, sampled_mars)
-        else:
-            for f_idx in sampled_indices:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                ok, frame = cap.read()
-                if not ok or frame is None:
-                    continue
-                _store_asd_thumb(f_idx, frame)
-                dets = face_detector.detect_frame(frame)
-                _associate_detections(f_idx, dets, active_tracks, missed_counts, sampled_mars)
-
-        # Discard micro-tracks (<10 native frames equivalent) and smooth + interpolate
         min_native_span = 10
         shot_tracks: list[TrackedFace] = []
         for tid, raw_hist in active_tracks.items():
             if not raw_hist:
                 continue
-            span = (max(raw_hist.keys()) - min(raw_hist.keys())) + sample_stride
+            span = (max(raw_hist.keys()) - min(raw_hist.keys())) + max(1, sample_stride)
             if span < min_native_span and (ef - sf) >= min_native_span:
                 continue
             smoothed = _median_smooth_boxes(raw_hist, window=5)
@@ -936,19 +898,100 @@ def track_shot_speakers(
                     )
                     for t in shot_tracks
                 ]
-                asd_detector.score_tracks(
-                    scaled_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps
-                )
+                asd_detector.score_tracks(scaled_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps)
                 for orig_t, sc_t in zip(shot_tracks, scaled_tracks):
                     orig_t.asd_scores_by_frame = sc_t.asd_scores_by_frame
             else:
-                asd_detector.score_tracks(
-                    shot_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps
-                )
+                asd_detector.score_tracks(shot_tracks, sampled_frames, sampled_mars, audio_rms, actual_fps)
             shot_tracks.sort(key=lambda t: t.mean_score, reverse=True)
 
         sampled_frames.clear()
         tracks_by_shot[shot.shot_id] = shot_tracks
 
+    return tracks_by_shot, face_engine_name, asd_detector.engine_name
+
+
+def track_shot_speakers(
+    clip_path: Path,
+    shots: list[ShotBoundary],
+    fps: float,
+    models_dir: Path | None = None,
+    hw: HardwareProfile | None = None,
+    face_detector_override: FaceDetectorBackend | None = None,
+) -> tuple[dict[str, list[TrackedFace]], str, str]:
+    """Run face detection (batched on CUDA, 1-by-1 on CPU/AMD), ByteTrack IoU association, and ASD per shot."""
+    profile = get_compute_profile()
+    hw_profile = hw or detect_hardware_profile()
+    vision_batch_size = max(1, int(hw_profile.vision_batch_size))
+    face_detector = face_detector_override or build_face_detector(models_dir)
+
+    cap = cv2.VideoCapture(str(clip_path))
+    total_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+    actual_fps = float(cap.get(cv2.CAP_PROP_FPS) or fps or 30.0)
+    sample_stride = max(1, int(round(actual_fps / max(1.0, profile.face_detect_fps))))
+
+    detections_by_frame: dict[int, list[FaceDetection]] = {}
+    sampled_thumbs: dict[int, np.ndarray] = {}
+    asd_scale = 1.0
+
+    def _store_asd_thumb(f_idx: int, bgr: np.ndarray) -> None:
+        nonlocal asd_scale
+        h_f, w_f = bgr.shape[:2]
+        if w_f > 480:
+            asd_scale = 480.0 / float(w_f)
+            sampled_thumbs[f_idx] = cv2.resize(
+                bgr,
+                (480, max(2, int(round(h_f * asd_scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            asd_scale = 1.0
+            sampled_thumbs[f_idx] = bgr
+
+    for shot in shots:
+        sf = max(0, min(total_frames - 1, shot.start_frame))
+        ef = max(sf + 1, min(total_frames, shot.end_frame))
+        sampled_indices = list(range(sf, ef, sample_stride))
+        if (ef - 1) not in sampled_indices:
+            sampled_indices.append(ef - 1)
+
+        if vision_batch_size > 1:
+            batch_buf: list[tuple[int, np.ndarray]] = []
+            for f_idx in sampled_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                _store_asd_thumb(f_idx, frame)
+                batch_buf.append((f_idx, frame))
+                if len(batch_buf) >= vision_batch_size:
+                    batch_dets = face_detector.detect_batch([item[1] for item in batch_buf])
+                    for (bf_idx, _), bdets in zip(batch_buf, batch_dets):
+                        detections_by_frame[bf_idx] = bdets
+                    batch_buf.clear()
+            if batch_buf:
+                batch_dets = face_detector.detect_batch([item[1] for item in batch_buf])
+                for (bf_idx, _), bdets in zip(batch_buf, batch_dets):
+                    detections_by_frame[bf_idx] = bdets
+        else:
+            for f_idx in sampled_indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    continue
+                _store_asd_thumb(f_idx, frame)
+                detections_by_frame[f_idx] = face_detector.detect_frame(frame)
+
     cap.release()
-    return tracks_by_shot, face_detector.engine_name, asd_detector.engine_name
+    return build_tracks_from_detections(
+        clip_path=clip_path,
+        shots=shots,
+        fps=actual_fps,
+        total_frames=total_frames,
+        detections_by_frame=detections_by_frame,
+        sampled_thumbs=sampled_thumbs,
+        sample_stride=sample_stride,
+        asd_scale=asd_scale,
+        models_dir=models_dir,
+        face_engine_name=face_detector.engine_name,
+    )

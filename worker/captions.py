@@ -654,8 +654,16 @@ def generate_depth_hero_ass(
         txt_lines = [_escape_ass_text(ln) for ln in case_lines]
         txt = r"\N".join(txt_lines)
         cx = int(tl_match.x_px) if tl_match is not None else 504
-        base_cy = int(tl_match.y_px) if tl_match is not None else (beat.y_pos if beat.y_pos is not None else default_y)
-        cy = max(160, min(1680, base_cy if tl_match is not None else (base_cy + hero_y_offset)))
+        is_user_pos = bool(tl_match is not None and getattr(tl_match, "is_user_overridden", False))
+        if is_user_pos and tl_match is not None:
+            base_cy = int(tl_match.y_px)
+        elif beat.y_pos is not None:
+            base_cy = int(beat.y_pos)
+        elif tl_match is not None:
+            base_cy = int(tl_match.y_px)
+        else:
+            base_cy = default_y
+        cy = max(160, min(1680, base_cy if is_user_pos else (base_cy + hero_y_offset)))
         scale_pct = int(round(max(0.5, min(2.0, float(tl_match.scale if tl_match is not None else 1.0))) * 100))
         rot_tag = f"\\frz{-float(tl_match.rotation_deg):.1f}" if (tl_match is not None and abs(float(tl_match.rotation_deg)) > 0.05) else ""
         fsp = r"\fsp0" if contains_devanagari("".join(raw_lines)) else ""
@@ -933,11 +941,15 @@ def generate_ass_subtitles(
             ]
             txt = r"\N".join(_escape_ass_text(ln) for ln in case_lines)
             cx = int(tl_b.x_px) if tl_b is not None else 504
-            cy = (
-                max(160, min(1680, int(tl_b.y_px)))
-                if tl_b is not None
-                else max(160, min(1680, (beat.y_pos if beat.y_pos is not None else default_y) + hero_y_offset))
-            )
+            is_user_b = bool(tl_b is not None and getattr(tl_b, "is_user_overridden", False))
+            if is_user_b and tl_b is not None:
+                cy = max(160, min(1680, int(tl_b.y_px)))
+            elif beat.y_pos is not None:
+                cy = max(160, min(1680, int(beat.y_pos) + hero_y_offset))
+            elif tl_b is not None:
+                cy = max(160, min(1680, int(tl_b.y_px)))
+            else:
+                cy = max(160, min(1680, default_y + hero_y_offset))
             b_scale_pct = int(round(max(0.5, min(2.0, float(tl_b.scale if tl_b is not None else 1.0))) * 100))
             base_fs = int(round(subs.styles[d_style].fontsize)) if d_style in subs.styles else 220
             fit_fs, _, _ = _fit_font_size_to_safe_width(

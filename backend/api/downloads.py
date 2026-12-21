@@ -30,9 +30,10 @@ from backend.database import ClipRecord, JobRecord, get_db_session, get_session_
 from backend.models.saas import UserRecord
 from backend.schemas import ClipSummary, DownloadUrlResponse, NleKitResponse, NleKitStatusResponse
 from backend.storage.manager import get_storage_backend, verify_local_media_signature
+from worker.compute_adapter import dispatch_modal_nle_kit, should_dispatch_to_modal
 from worker.highlights import format_episode_notes_txt
 from worker.manifest import ClipManifest, SceneLayoutMap, TemplateDirectorPlan, TextLayoutConfig
-from worker.nle_export import build_nle_guide_txt, generate_nle_kit_for_clip
+from worker.nle_export import NleKitArtifacts, build_nle_guide_txt, generate_nle_kit_for_clip
 from worker.nle_timeline import write_nle_timeline_files
 from worker.watermark import compute_watermark_rect
 
@@ -677,15 +678,36 @@ async def _run_nle_kit_background(
             entry["message"] = str(msg)
 
     try:
-        artifacts = await run_in_threadpool(
-            generate_nle_kit_for_clip,
-            manifest=manifest,
-            source_clip_path=source_clip_path,
-            clip_dir=clip_dir,
-            slug=slug,
-            settings=settings,
-            progress_cb=_progress,
-        )
+        if should_dispatch_to_modal(settings):
+            _progress(25, "Dispatching GPU NLE matting to Modal L4 worker...")
+            remote_nle = await run_in_threadpool(
+                dispatch_modal_nle_kit,
+                {
+                    "job_id": job_id,
+                    "clip_id": clip_id,
+                    "slug": slug,
+                    "manifest_json": manifest.model_dump(mode="json"),
+                },
+            )
+            artifacts = NleKitArtifacts(
+                clean_mp4=Path(str(remote_nle["clean_mp4"])),
+                luma_matte_mp4=Path(str(remote_nle["luma_matte_mp4"])),
+                captions_srt=Path(str(remote_nle.get("captions_srt", clip_dir / f"{slug}_captions.srt"))),
+                captions_ass=Path(str(remote_nle.get("captions_ass", clip_dir / f"{slug}_captions.ass"))),
+                depth_hero_ass=Path(str(remote_nle.get("depth_hero_ass", clip_dir / f"{slug}_depth_hero.ass"))),
+                guide_txt=Path(str(remote_nle.get("guide_txt", clip_dir / f"{slug}_README.txt"))),
+                matting_backend=str(remote_nle.get("matting_backend", "BiRefNetBackend")),
+            )
+        else:
+            artifacts = await run_in_threadpool(
+                generate_nle_kit_for_clip,
+                manifest=manifest,
+                source_clip_path=source_clip_path,
+                clip_dir=clip_dir,
+                slug=slug,
+                settings=settings,
+                progress_cb=_progress,
+            )
         _progress(85, "Uploading NLE assets to storage...")
         clean_key = await run_in_threadpool(
             storage.upload_clip_file,

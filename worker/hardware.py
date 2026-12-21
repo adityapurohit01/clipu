@@ -274,3 +274,13 @@ def log_hardware_profile_once(settings: Settings | None = None) -> HardwareProfi
             hw.ffmpeg_threads_per_worker,
         )
     return hw
+
+
+def resolve_modal_gpu_concurrency(hw: HardwareProfile | None = None) -> dict[str, int]:
+    """Return bounded semaphores tuned to saturate L4 dual NVENC without OOM."""
+    profile = hw or detect_hardware_profile()
+    if profile.cuda_available and profile.cuda_vram_mb >= 20000:
+        return {"ffmpeg_sem": 2, "matte_sem": 2, "api_sem": 8}
+    if profile.cuda_available:
+        return {"ffmpeg_sem": 2, "matte_sem": 1, "api_sem": 6}
+    return {"ffmpeg_sem": 1, "matte_sem": 1, "api_sem": 3}

@@ -216,36 +216,61 @@ def _apply_choke_feather_fullrange(
     return np.clip(np.round(remapped * 255.0), 0, 255).astype(np.uint8)
 
 
-def evaluate_and_adjust_hero_readability(
-    mattes_uint8: Sequence[np.ndarray],
-    fps: float,
+def evaluate_hero_beats_from_strip_lookup(
     beats: Sequence[DepthHeroBeat],
+    fps: float,
+    strip_lookup: Any,
+    candidate_indices_for_span: Any,
+    *,
     frame_w: int = 1080,
     frame_h: int = 1920,
     hero_band_h: int = 210,
-    hero_y_min: int = 320,
+    hero_y_min: int = 205,
     hero_y_max: int = 780,
 ) -> list[DepthHeroBeat]:
-    """Stage 5 Occlusion Readability Guard: nudge hero y ±80px if overlap >52%, or promote to front if >60% or <5%."""
-    if not beats or not mattes_uint8:
-        return [b.model_copy() for b in beats]
+    """Shared Stage 5 Occlusion Readability Guard over each beat's glyph bounding box [tx0..tx1, gy0..gy1]."""
+    if not beats:
+        return []
 
     safe_fps = max(1.0, float(fps or 30.0))
-    total = len(mattes_uint8)
-    x0 = max(0, int(round(frame_w * 0.12)))
-    x1 = min(frame_w, int(round(frame_w * 0.88)))
     default_center_y = (hero_y_min + hero_y_max) // 2
+    glyph_half_h = max(44, min(56, hero_band_h // 4))
 
-    def _overlap_for_band(indices: list[int], cy: int) -> float:
-        y0 = max(0, cy - hero_band_h // 2)
-        y1 = min(frame_h, cy + hero_band_h // 2)
-        if y1 <= y0 or x1 <= x0 or not indices:
-            return 0.0
+    def _box_overlap_for_beat(indices: list[int], cy: int, text: str) -> tuple[float, float, float]:
+        gy0 = max(0, cy - glyph_half_h)
+        gy1 = min(frame_h, cy + glyph_half_h)
+        if gy1 <= gy0 or not indices:
+            return 0.0, 0.0, 0.0
+        est_w = max(560, min(768, int(round(len((text or "").strip()) * 58))))
+        tx0 = max(40, (frame_w - est_w) // 2)
+        tx1 = min(frame_w - 40, tx0 + est_w)
         ratios: list[float] = []
+        top_ratios: list[float] = []
+        peak_col_win_ratios: list[float] = []
+        top_h = max(14, int(round((gy1 - gy0) * 0.48)))
         for idx in indices:
-            fg = mattes_uint8[idx][y0:y1, x0:x1] > 127
+            res = strip_lookup(idx, gy0, gy1, tx0, tx1)
+            if res is None or res.size == 0:
+                continue
+            fg = (res > 127).astype(np.float32)
             ratios.append(float(np.mean(fg)))
-        return float(np.mean(ratios)) if ratios else 0.0
+            top_slice = fg[: min(top_h, fg.shape[0]), :]
+            top_ratios.append(float(np.mean(top_slice)))
+            # Column-wise top-65% vertical occlusion averaged over any 25% horizontal word window:
+            # catches cases where the upper legible body of a whole word (e.g. "PANKHE") is buried behind the head.
+            top_legible = fg[: max(12, int(round(fg.shape[0] * 0.65))), :]
+            col_occ = np.mean(top_legible, axis=0)
+            win = max(1, min(col_occ.size, col_occ.size // 4))
+            if col_occ.size >= win and win > 1:
+                csum = np.cumsum(np.insert(col_occ, 0, 0.0))
+                win_means = (csum[win:] - csum[:-win]) / float(win)
+                peak_col_win_ratios.append(float(np.max(win_means)))
+            else:
+                peak_col_win_ratios.append(ratios[-1])
+        box_m = float(np.mean(ratios)) if ratios else 0.0
+        top_m = float(np.mean(top_ratios)) if top_ratios else 0.0
+        peak_win_m = float(np.percentile(peak_col_win_ratios, 75)) if peak_col_win_ratios else 0.0
+        return box_m, top_m, peak_win_m
 
     adjusted: list[DepthHeroBeat] = []
     for beat in beats:
@@ -255,42 +280,91 @@ def evaluate_and_adjust_hero_readability(
             continue
 
         f0 = max(0, int(np.floor(nb.start_sec * safe_fps)))
-        f1 = min(total - 1, int(np.ceil(nb.end_sec * safe_fps)))
-        sample_step = max(1, (f1 - f0 + 1) // 8)
-        indices = list(range(f0, f1 + 1, sample_step))
+        f1 = int(np.ceil(nb.end_sec * safe_fps))
+        indices = candidate_indices_for_span(f0, f1)
+        if not indices:
+            adjusted.append(nb)
+            continue
 
-        base_cy = nb.y_pos if nb.y_pos is not None else default_center_y
-        base_ov = _overlap_for_band(indices, base_cy)
+        base_cy = max(hero_y_min, nb.y_pos if nb.y_pos is not None else default_center_y)
+        base_ov, base_top, base_peak = _box_overlap_for_beat(indices, base_cy, nb.text)
 
         if base_ov < 0.05:
-            # No speaker detected behind text -> promote cleanly to front layer
             nb.promote_to_front = True
             nb.y_pos = base_cy
-        elif base_ov <= 0.52:
+        elif base_ov <= 0.30 and base_top <= 0.16 and base_peak <= 0.38:
             nb.y_pos = base_cy
         else:
-            # Nudge ±80px inside hero_y_min..hero_y_max to keep occlusion readable (<=52%, ideal 15..45%)
             best_cy = base_cy
             best_ov = base_ov
-            for delta in (-20, 20, -40, 40, -60, 60, -80, 80):
-                cand_cy = max(hero_y_min + hero_band_h // 4, min(hero_y_max - hero_band_h // 4, base_cy + delta))
-                ov = _overlap_for_band(indices, cand_cy)
-                # Prefer readable candidates (>=5% and <=52%), else lowest overlap
-                if 0.05 <= ov <= 0.52:
-                    best_cy = cand_cy
-                    best_ov = ov
+            best_top = base_top
+            best_peak = base_peak
+            # Prefer fine upward crown-skimming placement down to hero_y_min where every word stays legible
+            cand_deltas = list(range(-25, -400, -25)) + [25, 50]
+            seen_cy: set[int] = set()
+            for delta in cand_deltas:
+                cand_cy = max(
+                    hero_y_min,
+                    min(hero_y_max - glyph_half_h, base_cy + delta),
+                )
+                if cand_cy in seen_cy:
+                    continue
+                seen_cy.add(cand_cy)
+                ov, top_ov, peak_ov = _box_overlap_for_beat(indices, cand_cy, nb.text)
+                if 0.05 <= ov <= 0.30 and top_ov <= 0.16 and peak_ov <= 0.38:
+                    best_cy, best_ov, best_top, best_peak = cand_cy, ov, top_ov, peak_ov
                     break
-                if ov < best_ov:
-                    best_cy = cand_cy
-                    best_ov = ov
+                cur_cost = best_ov + best_top * 0.8 + best_peak * 0.8
+                cand_cost = ov + top_ov * 0.8 + peak_ov * 0.8
+                if cand_cost < cur_cost and ov >= 0.05:
+                    best_cy, best_ov, best_top, best_peak = cand_cy, ov, top_ov, peak_ov
 
             nb.y_pos = best_cy
-            if best_ov > 0.60 or best_ov < 0.05:
+            if best_ov > 0.38 or best_top > 0.22 or best_peak > 0.44 or best_ov < 0.05:
                 nb.promote_to_front = True
 
         adjusted.append(nb)
-
     return adjusted
+
+
+def evaluate_and_adjust_hero_readability(
+    mattes_uint8: Sequence[np.ndarray],
+    fps: float,
+    beats: Sequence[DepthHeroBeat],
+    frame_w: int = 1080,
+    frame_h: int = 1920,
+    hero_band_h: int = 210,
+    hero_y_min: int = 205,
+    hero_y_max: int = 780,
+) -> list[DepthHeroBeat]:
+    """Stage 5 Occlusion Readability Guard on full uint8 mattes."""
+    if not beats or not mattes_uint8:
+        return [b.model_copy() for b in beats]
+
+    total = len(mattes_uint8)
+
+    def _lookup(idx: int, y0: int, y1: int, tx0: int, tx1: int) -> np.ndarray | None:
+        if 0 <= idx < total:
+            return mattes_uint8[idx][y0:y1, tx0:tx1]
+        return None
+
+    def _span(f0: int, f1: int) -> list[int]:
+        s = max(0, f0)
+        e = min(total - 1, f1)
+        step = max(1, (e - s + 1) // 8)
+        return list(range(s, e + 1, step))
+
+    return evaluate_hero_beats_from_strip_lookup(
+        beats,
+        fps,
+        _lookup,
+        _span,
+        frame_w=frame_w,
+        frame_h=frame_h,
+        hero_band_h=hero_band_h,
+        hero_y_min=hero_y_min,
+        hero_y_max=hero_y_max,
+    )
 
 
 def stabilize_matte_sequence(

@@ -29,6 +29,7 @@ from worker.manifest import CaptionWord, ClipManifest, DepthHeroBeat, PaneSpec, 
 from worker.matte_stabilizer import (
     _apply_choke_feather_fullrange,
     _warp_alpha_by_flow,
+    evaluate_hero_beats_from_strip_lookup,
     fast_guided_filter,
     is_hard_shot_cut,
     resolve_dis_flow_size,
@@ -950,73 +951,68 @@ def _evaluate_occlusion_from_samples(
     frame_w: int = 1080,
     frame_h: int = 1920,
     hero_band_h: int = 210,
-    hero_y_min: int = 320,
+    hero_y_min: int = 205,
     hero_y_max: int = 780,
+    strip_x0: int = 0,
 ) -> list[DepthHeroBeat]:
     """Streaming Stage 5 Occlusion Readability Guard over sampled horizontal matte strips (low RAM)."""
     if not beats or not sampled_strips:
         return [b.model_copy() for b in beats]
 
-    safe_fps = max(1.0, float(fps or 30.0))
-    default_center_y = (hero_y_min + hero_y_max) // 2
+    def _lookup(idx: int, y0: int, y1: int, tx0: int, tx1: int) -> np.ndarray | None:
+        item = sampled_strips.get(idx)
+        if item is None:
+            return None
+        strip_y0, strip = item
+        ly0 = max(0, y0 - strip_y0)
+        ly1 = min(strip.shape[0], y1 - strip_y0)
+        lx0 = max(0, tx0 - strip_x0)
+        lx1 = min(strip.shape[1], tx1 - strip_x0)
+        if ly1 <= ly0 or lx1 <= lx0:
+            return None
+        return strip[ly0:ly1, lx0:lx1]
 
-    def _overlap_for_band(indices: list[int], cy: int) -> float:
-        y0 = max(0, cy - hero_band_h // 2)
-        y1 = min(frame_h, cy + hero_band_h // 2)
-        if y1 <= y0 or not indices:
-            return 0.0
-        ratios: list[float] = []
-        for idx in indices:
-            item = sampled_strips.get(idx)
-            if item is None:
-                continue
-            strip_y0, strip = item
-            ly0 = max(0, y0 - strip_y0)
-            ly1 = min(strip.shape[0], y1 - strip_y0)
-            if ly1 <= ly0:
-                continue
-            ratios.append(float(np.mean(strip[ly0:ly1, :] > 127)))
-        return float(np.mean(ratios)) if ratios else 0.0
+    def _span(f0: int, f1: int) -> list[int]:
+        return sorted(k for k in sampled_strips if f0 <= k <= f1)
 
-    adjusted: list[DepthHeroBeat] = []
-    for beat in beats:
-        nb = beat.model_copy()
-        if nb.promote_to_front:
-            adjusted.append(nb)
+    return evaluate_hero_beats_from_strip_lookup(
+        beats,
+        fps,
+        _lookup,
+        _span,
+        frame_w=frame_w,
+        frame_h=frame_h,
+        hero_band_h=hero_band_h,
+        hero_y_min=hero_y_min,
+        hero_y_max=hero_y_max,
+    )
+
+
+def _sync_depth_beats_to_text_layout(manifest: ClipManifest, adjusted_beats: Sequence[DepthHeroBeat]) -> None:
+    """Propagate Stage 5 occlusion adjustments (y_pos, promote_to_front) into text_layout.depth_beats."""
+    tl = getattr(manifest, "text_layout", None)
+    if tl is None or not tl.depth_beats:
+        return
+    for idx, tb in enumerate(tl.depth_beats):
+        if getattr(tb, "is_user_overridden", False):
             continue
-
-        f0 = max(0, int(np.floor(nb.start_sec * safe_fps)))
-        f1 = int(np.ceil(nb.end_sec * safe_fps))
-        cand_idxs = sorted(k for k in sampled_strips if f0 <= k <= f1)
-        if not cand_idxs:
-            adjusted.append(nb)
-            continue
-
-        base_cy = nb.y_pos if nb.y_pos is not None else default_center_y
-        base_ov = _overlap_for_band(cand_idxs, base_cy)
-        if base_ov < 0.05:
-            nb.promote_to_front = True
-            nb.y_pos = base_cy
-        elif base_ov <= 0.52:
-            nb.y_pos = base_cy
-        else:
-            best_cy = base_cy
-            best_ov = base_ov
-            for delta in (-20, 20, -40, 40, -60, 60, -80, 80):
-                cand_cy = max(hero_y_min + hero_band_h // 4, min(hero_y_max - hero_band_h // 4, base_cy + delta))
-                ov = _overlap_for_band(cand_idxs, cand_cy)
-                if 0.05 <= ov <= 0.52:
-                    best_cy = cand_cy
-                    best_ov = ov
-                    break
-                if ov < best_ov:
-                    best_cy = cand_cy
-                    best_ov = ov
-            nb.y_pos = best_cy
-            if best_ov > 0.60 or best_ov < 0.05:
-                nb.promote_to_front = True
-        adjusted.append(nb)
-    return adjusted
+        match = None
+        if idx < len(adjusted_beats):
+            cand = adjusted_beats[idx]
+            if abs(cand.start_sec - tb.start_sec) <= 0.35 or (cand.text or "").strip().lower() == " ".join(tb.lines).strip().lower():
+                match = cand
+        if match is None:
+            tb_txt = " ".join(tb.lines).strip().lower()
+            match = next(
+                (b for b in adjusted_beats if (b.text or "").strip().lower() == tb_txt),
+                None,
+            )
+        if match is not None:
+            if match.y_pos is not None:
+                tb.y_px = int(match.y_pos)
+                tb.ai_y_px = int(match.y_pos)
+            tb.promote_to_front = bool(match.promote_to_front)
+            tb.layer = "front" if match.promote_to_front else "behind"
 
 
 def _stream_depth_matte_to_mp4(
@@ -1036,6 +1032,7 @@ def _stream_depth_matte_to_mp4(
     threads: int,
     existing_matte_path: Path | None = None,
     merge_beats: Sequence[DepthHeroBeat] = (),
+    stabilizer_override: Any | None = None,
 ) -> tuple[bool, list[DepthHeroBeat], str]:
     """Stream frames 1-by-1 through matting + optical-flow stabilization straight to FFmpeg stdin (<200MB RAM)."""
     cap = cv2.VideoCapture(str(clean_video_path))
@@ -1080,9 +1077,9 @@ def _stream_depth_matte_to_mp4(
         for k in range(bf0, bf1 + 1, step):
             sample_set.add(k)
 
-    strip_x0 = max(0, int(round(out_w * 0.12)))
-    strip_x1 = min(out_w, int(round(out_w * 0.88)))
-    strip_y0 = max(0, 200)
+    strip_x0 = 0
+    strip_x1 = out_w
+    strip_y0 = max(0, 120)
     strip_y1 = min(out_h, 900)
     sampled_strips: dict[int, tuple[int, np.ndarray]] = {}
 
@@ -1137,6 +1134,33 @@ def _stream_depth_matte_to_mp4(
     prev_active_idx = -2
     frames_written = 0
 
+    skip_stride = max(1, int(getattr(backend, "tier_skip_n", 1)))
+    use_gpu_vram = bool(stabilizer_override is not None or (hw.cuda_available and hasattr(backend, "predict_alpha_gpu")))
+    gpu_stabilizer: Any = None
+    gpu_prev_rgb: Any = None
+    gpu_prev_alpha: Any = None
+    gpu_torch = None
+    if use_gpu_vram:
+        try:
+            import torch
+            from worker.gpu_postprocess import (
+                NeuFlowV2Stabilizer,
+                gpu_fast_guided_filter,
+                should_run_full_matte_adaptive,
+            )
+
+            gpu_torch = torch
+            gpu_stabilizer = stabilizer_override or NeuFlowV2Stabilizer(
+                model_cache_dir=getattr(backend, "cache_dir", Path("/models")),
+                device="cuda" if torch.cuda.is_available() else "cpu",
+            )
+            if not gpu_stabilizer.is_available() and stabilizer_override is None:
+                # If NeuFlow weights aren't present, force N=1 neural BiRefNet + GPU guided filter
+                skip_stride = 1
+        except Exception as exc:
+            logger.debug("GPU postprocess unavailable (%s); using local CPU DIS+FGF", exc)
+            use_gpu_vram = False
+
     try:
         sem = get_matting_semaphore(hw)
         with sem:
@@ -1166,6 +1190,8 @@ def _stream_depth_matte_to_mp4(
                     prev_alpha_model = None
                     prev_small_bgr = None
                     prev_flow_gray = None
+                    gpu_prev_rgb = None
+                    gpu_prev_alpha = None
                     frames_written += 1
                     idx += 1
                     continue
@@ -1179,40 +1205,88 @@ def _stream_depth_matte_to_mp4(
                 if frame.shape[1] != out_w or frame.shape[0] != out_h:
                     frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
 
-                raw_alpha = backend.predict_alpha(frame)
-                small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
-                flow_gray = cv2.cvtColor(
-                    cv2.resize(frame, (flow_w, flow_h), interpolation=cv2.INTER_AREA),
-                    cv2.COLOR_BGR2GRAY,
-                )
+                if use_gpu_vram and gpu_torch is not None:
+                    # GPU-native path: keep matte + NeuFlow v2 + FP16 Guided Filter in VRAM
+                    if idx != prev_active_idx + 1 or any(abs(idx - sc) <= 1 for sc in shot_cut_frames):
+                        if any(abs(idx - sc) <= 1 for sc in shot_cut_frames):
+                            gpu_prev_alpha = None
+                            gpu_prev_rgb = None
+                    rgb_f = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+                    dev = gpu_stabilizer.device
+                    dt = gpu_stabilizer.dtype
+                    curr_rgb_t = gpu_torch.from_numpy(rgb_f.transpose(2, 0, 1)).unsqueeze(0).to(device=dev, dtype=dt)
 
-                if prev_alpha_model is not None and (
-                    idx != prev_active_idx + 1
-                    or idx in shot_cut_frames
-                    or (prev_small_bgr is not None and is_hard_shot_cut(prev_small_bgr, small_bgr))
-                ):
-                    prev_alpha_model = None
-
-                raw_f = np.clip(np.asarray(raw_alpha, dtype=np.float32), 0.0, 1.0)
-                if prev_alpha_model is not None and prev_flow_gray is not None and prev_alpha_model.shape == raw_f.shape:
-                    warped_prev, blend_w = _warp_alpha_by_flow(
-                        prev_alpha_model,
-                        prev_flow_gray,
-                        flow_gray,
-                        dis_flow,
-                        flow_size=(flow_w, flow_h),
+                    run_full, _reason = should_run_full_matte_adaptive(
+                        frame_idx=idx,
+                        skip_stride=skip_stride,
+                        shot_cut_frames=shot_cut_frames,
+                        mean_flow_px=None,
                     )
-                    stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
+                    flow_1080p = None
+                    if not run_full and gpu_prev_rgb is not None and gpu_prev_alpha is not None and gpu_stabilizer.is_available():
+                        flow_1080p, mean_disp = gpu_stabilizer.compute_backward_flow(curr_rgb_t, gpu_prev_rgb)
+                        run_full, _reason = should_run_full_matte_adaptive(
+                            frame_idx=idx,
+                            skip_stride=skip_stride,
+                            shot_cut_frames=shot_cut_frames,
+                            mean_flow_px=mean_disp,
+                        )
+                    else:
+                        run_full = True
+
+                    if run_full or gpu_prev_alpha is None or flow_1080p is None:
+                        if hasattr(backend, "predict_alpha_gpu"):
+                            raw_t = backend.predict_alpha_gpu(curr_rgb_t)
+                        else:
+                            raw_np = np.clip(np.asarray(backend.predict_alpha(frame), dtype=np.float32), 0.0, 1.0)
+                            raw_t = gpu_torch.from_numpy(raw_np).to(device=dev, dtype=dt).unsqueeze(0).unsqueeze(0)
+                            raw_t = gpu_torch.nn.functional.interpolate(raw_t, size=(out_h, out_w), mode="bilinear", align_corners=False)
+                        alpha_t = gpu_fast_guided_filter(curr_rgb_t, raw_t, radius=16, eps=1e-4, subsample=4)
+                    else:
+                        warped_t = gpu_stabilizer.warp_alpha(gpu_prev_alpha, flow_1080p)
+                        alpha_t = gpu_fast_guided_filter(curr_rgb_t, warped_t, radius=16, eps=1e-4, subsample=4)
+
+                    gpu_prev_rgb = curr_rgb_t
+                    gpu_prev_alpha = alpha_t
+                    prev_active_idx = idx
+                    guided_np = np.clip(alpha_t[0, 0].float().cpu().numpy(), 0.0, 1.0).astype(np.float32)
+                    u8 = _apply_choke_feather_fullrange(guided_np, choke_px=choke_px, feather_px=feather_px)
                 else:
-                    stab_model = raw_f
+                    raw_alpha = backend.predict_alpha(frame)
+                    small_bgr = cv2.resize(frame, (192, 340), interpolation=cv2.INTER_AREA)
+                    flow_gray = cv2.cvtColor(
+                        cv2.resize(frame, (flow_w, flow_h), interpolation=cv2.INTER_AREA),
+                        cv2.COLOR_BGR2GRAY,
+                    )
 
-                prev_alpha_model = stab_model
-                prev_small_bgr = small_bgr
-                prev_flow_gray = flow_gray
-                prev_active_idx = idx
+                    if prev_alpha_model is not None and (
+                        idx != prev_active_idx + 1
+                        or idx in shot_cut_frames
+                        or (prev_small_bgr is not None and is_hard_shot_cut(prev_small_bgr, small_bgr))
+                    ):
+                        prev_alpha_model = None
 
-                guided = fast_guided_filter(frame, stab_model, radius=4, eps=1e-4, subsample=2)
-                u8 = _apply_choke_feather_fullrange(guided, choke_px=choke_px, feather_px=feather_px)
+                    raw_f = np.clip(np.asarray(raw_alpha, dtype=np.float32), 0.0, 1.0)
+                    if prev_alpha_model is not None and prev_flow_gray is not None and prev_alpha_model.shape == raw_f.shape:
+                        warped_prev, blend_w = _warp_alpha_by_flow(
+                            prev_alpha_model,
+                            prev_flow_gray,
+                            flow_gray,
+                            dis_flow,
+                            flow_size=(flow_w, flow_h),
+                        )
+                        stab_model = np.clip(blend_w * raw_f + (1.0 - blend_w) * warped_prev, 0.0, 1.0).astype(np.float32)
+                    else:
+                        stab_model = raw_f
+
+                    prev_alpha_model = stab_model
+                    prev_small_bgr = small_bgr
+                    prev_flow_gray = flow_gray
+                    prev_active_idx = idx
+
+                    guided = fast_guided_filter(frame, stab_model, radius=4, eps=1e-4, subsample=2)
+                    u8 = _apply_choke_feather_fullrange(guided, choke_px=choke_px, feather_px=feather_px)
+
                 if idx in sample_set and strip_y1 > strip_y0 and strip_x1 > strip_x0:
                     sampled_strips[idx] = (strip_y0, u8[strip_y0:strip_y1, strip_x0:strip_x1].copy())
 
@@ -1238,6 +1312,7 @@ def _stream_depth_matte_to_mp4(
             beats=beats,
             frame_w=out_w,
             frame_h=out_h,
+            strip_x0=strip_x0,
         )
         return True, adjusted, "ok"
     except Exception as exc:
@@ -1510,6 +1585,7 @@ def _try_depth_composited_render(
             raise RuntimeError(stream_err or "Matting inference did not succeed")
 
         manifest.depth_hero_beats = adjusted_beats
+        _sync_depth_beats_to_text_layout(manifest, adjusted_beats)
         active_depth_beats = [b for b in adjusted_beats if not b.promote_to_front]
         if not active_depth_beats:
             logger.info(
@@ -1922,12 +1998,26 @@ def render_clip_from_manifest(
             matting_backend=matting_backend,
             bake_upfront=bake_upfront,
         )
+        if render_manifest is not manifest:
+            manifest.metadata = render_manifest.metadata
+            manifest.depth_applied = render_manifest.depth_applied
+            manifest.depth_fallback_reason = render_manifest.depth_fallback_reason
+            manifest.depth_matte_intervals = render_manifest.depth_matte_intervals
+            if render_manifest.depth_hero_beats:
+                for orig_b in manifest.depth_hero_beats:
+                    rm_match = next(
+                        (
+                            rb
+                            for rb in render_manifest.depth_hero_beats
+                            if (rb.text or "").strip().lower() == (orig_b.text or "").strip().lower()
+                        ),
+                        None,
+                    )
+                    if rm_match is not None:
+                        orig_b.y_pos = rm_match.y_pos
+                        orig_b.promote_to_front = bool(rm_match.promote_to_front)
+                _sync_depth_beats_to_text_layout(manifest, manifest.depth_hero_beats)
         if depth_ok:
-            if render_manifest is not manifest:
-                manifest.metadata = render_manifest.metadata
-                manifest.depth_applied = render_manifest.depth_applied
-                manifest.depth_fallback_reason = render_manifest.depth_fallback_reason
-                manifest.depth_matte_intervals = render_manifest.depth_matte_intervals
             if generate_thumbnails:
                 thumb_text = (manifest.thumbnail.thumbnail_text or manifest.hook_title or "").strip()
                 manifest.thumbnail = generate_thumbnails_from_raw(

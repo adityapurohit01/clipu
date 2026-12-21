@@ -102,15 +102,21 @@ def _solve_single_pane_trajectory(
                 best_score = cs
 
         if best_cand.track_id != active_track.track_id:
-            if sustained_challenger_id == best_cand.track_id:
-                challenger_streak += 1
-            else:
-                sustained_challenger_id = best_cand.track_id
-                challenger_streak = 1
-            if challenger_streak >= hysteresis_frames:
+            if not inc_present:
+                # Incumbent left frame: switch immediately without hysteresis delay
                 active_track = best_cand
                 sustained_challenger_id = None
                 challenger_streak = 0
+            else:
+                if sustained_challenger_id == best_cand.track_id:
+                    challenger_streak += 1
+                else:
+                    sustained_challenger_id = best_cand.track_id
+                    challenger_streak = 1
+                if challenger_streak >= hysteresis_frames:
+                    active_track = best_cand
+                    sustained_challenger_id = None
+                    challenger_streak = 0
         else:
             sustained_challenger_id = None
             challenger_streak = 0
@@ -136,33 +142,52 @@ def _solve_single_pane_trajectory(
     peak_set = set(peak_seconds)
     has_peak = any(int(shot.start) <= p <= int(shot.end) for p in peak_set)
 
+    # Wide-stage portrait tightening: if speaker face is small (<11% of >=1080p height), gently zoom to waist-up framing
+    med_face_h = float(
+        sorted(
+            (b[3] - b[1])
+            for t in (active_track,)
+            for b in t.boxes_by_frame.values()
+            if len(b) == 4
+        )[max(0, len(active_track.boxes_by_frame) // 2)]
+    ) if active_track.boxes_by_frame else 0.0
+    base_zoom = 1.22 if (src_h >= 1080 and 0.0 < med_face_h < 0.11 * src_h) else 1.0
+
     if x_span <= dead_zone_px and not has_peak:
         med_cx = float(sorted(raw_centers_x)[len(raw_centers_x) // 2])
         med_cy = float(sorted(raw_centers_y)[len(raw_centers_y) // 2])
-        box = _clamp_crop_box(med_cx, med_cy, crop_w, crop_h, src_w, src_h)
-        return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=[])
+        eff_w = int(round(crop_w / base_zoom))
+        eff_h = int(round(crop_h / base_zoom))
+        box = _clamp_crop_box(med_cx, med_cy, eff_w, eff_h, src_w, src_h)
+        kfs = [PaneKeyframe(t=0.0, crop_box=box, zoom=base_zoom)] if base_zoom > 1.01 else []
+        return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=kfs)
 
-    # Rule 3 (Velocity Cap): max pan speed <= 1.0 crop_width per second (FPS-independent)
+    # Rule 3 (Velocity Cap): smooth first, THEN apply strict <= 1.0 crop_width/sec cap (no 0.25x double damping)
     max_step_px = float(crop_w) / max(1.0, fps)
     smooth_x = [raw_centers_x[0]]
     smooth_y = [raw_centers_y[0]]
     for idx in range(1, len(raw_centers_x)):
         dx = raw_centers_x[idx] - smooth_x[-1]
         dy = raw_centers_y[idx] - smooth_y[-1]
-        dx = max(-max_step_px, min(max_step_px, dx))
-        dy = max(-max_step_px * 0.5, min(max_step_px * 0.5, dy))
-        smooth_x.append(smooth_x[-1] + dx * 0.25)
-        smooth_y.append(smooth_y[-1] + dy * 0.25)
+        # Catch up faster when brisk walk pushes face toward crop boundary (>28% of crop_w offset)
+        ema_alpha = 0.65 if abs(dx) > (crop_w * 0.28) else 0.35
+        step_x = max(-max_step_px, min(max_step_px, dx * ema_alpha))
+        step_y = max(-max_step_px * 0.5, min(max_step_px * 0.5, dy * 0.30))
+        smooth_x.append(smooth_x[-1] + step_x)
+        smooth_y.append(smooth_y[-1] + step_y)
 
     # Rule 5 (Sub-pixel panning + optional 1.05x smart punch-in on acoustic peak)
-    base_box = _clamp_crop_box(smooth_x[0], smooth_y[0], crop_w, crop_h, src_w, src_h)
+    base_eff_w = int(round(crop_w / base_zoom))
+    base_eff_h = int(round(crop_h / base_zoom))
+    base_box = _clamp_crop_box(smooth_x[0], smooth_y[0], base_eff_w, base_eff_h, src_w, src_h)
     keyframes: list[PaneKeyframe] = []
-    sample_interval = max(1, int(round(fps * 0.5)))  # keyframe every 0.5s
+    kf_sec = 0.25 if x_span > (0.15 * src_w) else 0.5
+    sample_interval = max(1, int(round(fps * kf_sec)))
 
     for offset in range(0, len(smooth_x), sample_interval):
         t_rel = round(offset / max(1.0, fps), 3)
         abs_sec = int(shot.start + t_rel)
-        zoom = 1.05 if abs_sec in peak_set else 1.0
+        zoom = max(base_zoom, 1.05 if abs_sec in peak_set else 1.0)
         eff_w = int(round(crop_w / zoom))
         eff_h = int(round(crop_h / zoom))
         kf_box = _clamp_crop_box(smooth_x[offset], smooth_y[offset], eff_w, eff_h, src_w, src_h)
@@ -170,8 +195,8 @@ def _solve_single_pane_trajectory(
 
     if keyframes and keyframes[-1].t < round((len(smooth_x) - 1) / max(1.0, fps), 3):
         t_end = round((len(smooth_x) - 1) / max(1.0, fps), 3)
-        kf_end = _clamp_crop_box(smooth_x[-1], smooth_y[-1], crop_w, crop_h, src_w, src_h)
-        keyframes.append(PaneKeyframe(t=t_end, crop_box=kf_end, zoom=1.0))
+        kf_end = _clamp_crop_box(smooth_x[-1], smooth_y[-1], base_eff_w, base_eff_h, src_w, src_h)
+        keyframes.append(PaneKeyframe(t=t_end, crop_box=kf_end, zoom=base_zoom))
 
     return PaneSpec(mode="DYNAMIC_PAN", crop_box=base_box, keyframes=keyframes)
 

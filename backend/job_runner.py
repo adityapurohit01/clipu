@@ -16,7 +16,11 @@ from backend.config import CaptionScript, PacingMode, STTMode, get_settings
 from backend.database import ClipRecord, JobRecord, get_session_factory
 from backend.models.saas import UserRecord
 from backend.storage.manager import get_storage_backend
-from worker.compute_adapter import get_compute_profile
+from worker.compute_adapter import (
+    dispatch_modal_bake,
+    get_compute_profile,
+    should_dispatch_to_modal,
+)
 from worker.hardware import log_hardware_profile_once
 from worker.manifest import CaptionPreset
 from worker.pipeline import bake_clip, rerender_clip, run_full_pipeline
@@ -635,9 +639,18 @@ async def run_deferred_bake(
             user_id = job.user_id
             manifest.watermark = bool(job.is_watermarked)
 
-    rendered_path, used_fast, rematted = await asyncio.to_thread(
-        bake_clip, job_id, clip_id, manifest, settings
-    )
+    if should_dispatch_to_modal(settings):
+        remote_res = await asyncio.to_thread(
+            dispatch_modal_bake,
+            {"job_id": job_id, "clip_id": clip_id, "manifest_json": manifest.model_dump(mode="json")},
+        )
+        rendered_path = Path(str(remote_res["rendered_path"]))
+        used_fast = bool(remote_res.get("used_fast", True))
+        rematted = list(remote_res.get("rematted") or [])
+    else:
+        rendered_path, used_fast, rematted = await asyncio.to_thread(
+            bake_clip, job_id, clip_id, manifest, settings
+        )
     rendered_duration_sec = await _probe_rendered_duration_sec(rendered_path)
     clip_dir = rendered_path.parent
     storage = get_storage_backend(settings)
