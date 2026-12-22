@@ -213,6 +213,131 @@ def render_text_plate_rgba(
     return img
 
 
+def render_mixed_accent_plate_rgba(
+    text: str,
+    font_size: int,
+    *,
+    base_hex: str = "#FFF8E7",
+    accent_hex: str = "#F5C451",
+    base_role: str = "sans_bold",
+    accent_role: str = "serif_italic",
+    outline_hex: str = "#14110B",
+    outline_px: int = 2,
+    max_width: int = 760,
+    accent_words: Sequence[str] | None = None,
+    fonts_dir: Path | None = None,
+) -> Image.Image:
+    """Render mixed Sans Bold + Gold Italic Serif inline emphasis (OrionEdits Aurora signature), Devanagari-safe."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        clean = "INSIGHT"
+
+    # Devanagari / complex scripts delegate straight to HarfBuzz/FFmpeg plate for 100% matra fidelity
+    if contains_devanagari(clean):
+        stripped = clean.replace("*", "")
+        return render_text_plate_rgba(
+            stripped,
+            font_size,
+            base_hex,
+            role="sans_bold",
+            outline_hex=outline_hex,
+            outline_px=outline_px,
+            max_width=max_width,
+            fonts_dir=fonts_dir,
+        )
+
+    # Parse inline *starred* tokens OR explicit accent_words; fallback highlights strongest non-stopword
+    explicit_acc = {w.strip().lower() for w in (accent_words or []) if str(w).strip()}
+    raw_tokens = clean.split(" ")
+    tokens: list[tuple[str, bool]] = []
+    any_marked = any("*" in tok for tok in raw_tokens)
+    for tok in raw_tokens:
+        is_acc = False
+        disp = tok
+        if "*" in tok:
+            is_acc = True
+            disp = tok.replace("*", "")
+        elif explicit_acc:
+            norm = "".join(ch for ch in tok.lower() if ch.isalnum())
+            if norm and norm in explicit_acc:
+                is_acc = True
+        if disp:
+            tokens.append((disp, is_acc))
+
+    if not any_marked and not explicit_acc and tokens:
+        stop = {"the", "a", "an", "is", "are", "was", "to", "of", "and", "in", "it", "for", "that", "this", "your", "you"}
+        cands = [i for i, (w, _) in enumerate(tokens) if w.lower().strip(".,!?\"'") not in stop and len(w) >= 3]
+        if cands:
+            pick = cands[len(cands) // 2]
+            tokens[pick] = (tokens[pick][0], True)
+
+    f_base = load_pil_font(base_role, font_size, text=clean, fonts_dir=fonts_dir)
+    f_acc = load_pil_font(accent_role, int(round(font_size * 1.06)), text=clean, fonts_dir=fonts_dir)
+    dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    d0 = ImageDraw.Draw(dummy)
+    space_w = max(8, int(round(font_size * 0.28)))
+
+    measured: list[tuple[str, bool, int, int, int]] = []
+    for w_txt, is_acc in tokens:
+        fn = f_acc if is_acc else f_base
+        try:
+            bb = d0.textbbox((0, 0), w_txt, font=fn, stroke_width=max(0, int(outline_px)))
+            tw = max(4, bb[2] - bb[0])
+            th = max(8, bb[3] - bb[1])
+            oy = -bb[1]
+        except Exception:
+            tw, th, oy = max(8, int(len(w_txt) * font_size * 0.56)), int(font_size * 1.2), 0
+        measured.append((w_txt, is_acc, tw, th, oy))
+
+    lines: list[list[tuple[str, bool, int, int, int]]] = []
+    cur_ln: list[tuple[str, bool, int, int, int]] = []
+    cur_w = 0
+    for item in measured:
+        add_w = item[2] + (space_w if cur_ln else 0)
+        if cur_ln and cur_w + add_w > max_width:
+            lines.append(cur_ln)
+            cur_ln = [item]
+            cur_w = item[2]
+        else:
+            cur_ln.append(item)
+            cur_w += add_w
+    if cur_ln:
+        lines.append(cur_ln)
+
+    pad = max(8, int(outline_px) + 6)
+    line_gap = max(8, int(round(font_size * 0.24)))
+    line_widths = [sum(it[2] for it in ln) + space_w * max(0, len(ln) - 1) for ln in lines]
+    line_heights = [max((it[3] for it in ln), default=font_size) for ln in lines]
+    img_w = max(32, max(line_widths, default=font_size) + pad * 2)
+    img_h = max(32, sum(line_heights) + line_gap * max(0, len(lines) - 1) + pad * 2)
+
+    img = Image.new("RGBA", (img_w, img_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    col_base = hex_to_rgba(base_hex, 255)
+    col_acc = hex_to_rgba(accent_hex, 255)
+    sw = max(0, int(outline_px))
+    stroke_col = hex_to_rgba(outline_hex, 255) if sw > 0 else None
+
+    y_cur = pad
+    for ln, lw, lh in zip(lines, line_widths, line_heights):
+        x_cur = (img_w - lw) // 2
+        for idx_t, (w_txt, is_acc, tw, th, oy) in enumerate(ln):
+            fn = f_acc if is_acc else f_base
+            col = col_acc if is_acc else col_base
+            dy_align = (lh - th) // 2
+            draw.text(
+                (x_cur, y_cur + dy_align + oy),
+                w_txt,
+                font=fn,
+                fill=col,
+                stroke_width=sw,
+                stroke_fill=stroke_col,
+            )
+            x_cur += tw + space_w
+        y_cur += lh + line_gap
+    return img
+
+
 def _paste_center(
     canvas: Image.Image,
     plate: Image.Image,
@@ -472,6 +597,52 @@ def _draw_frosted_glass_card(
         canvas.alpha_composite(bg)
         return
 
+    if variant == "flow_comparison":
+        # OrionEdits Before/After style 2-Node Animated Flow Card: Node A -> glowing arrow -> Node B
+        pop_b = ease_out_cubic(clamp01((u - 0.18) / 0.28))
+        arr_u = ease_out_cubic(clamp01((u - 0.14) / 0.26))
+        fade = 1.0 - max(0.0, (u - 0.84) / 0.16)
+        if cue.layer == "interstitial":
+            backdrop = Image.new("RGBA", (w, h), (14, 11, 7, int(195 * min(1.0, u * 3.0) * fade)))
+            canvas.alpha_composite(backdrop)
+        cw = int(round(min(safe["max_text_width"] * 0.88, w * 0.72) * sc))
+        nh = max(126, int(round(h * 0.088 * sc)))
+        cy = _face_safe_card_y(w, h, int(round(h * 0.45)), nh * 2 + 120, context, cue.start + t_local, has_ov)
+        label_a = str(cue.params.get("label_a") or (rows[0].split(":")[0] if len(rows) > 0 and ":" in rows[0] else "SETUP")).upper()[:24]
+        val_a = str(cue.params.get("text_a") or (rows[0].split(":", 1)[1].strip() if len(rows) > 0 and ":" in rows[0] else (rows[0] if rows else title)))
+        label_b = str(cue.params.get("label_b") or (rows[1].split(":")[0] if len(rows) > 1 and ":" in rows[1] else "PAYOFF")).upper()[:24]
+        val_b = str(cue.params.get("text_b") or (rows[1].split(":", 1)[1].strip() if len(rows) > 1 and ":" in rows[1] else (rows[1] if len(rows) > 1 else "Key result")))
+
+        ov_f = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        dr = ImageDraw.Draw(ov_f)
+        ax0, ay0 = cx - cw // 2, cy - nh - 42
+        # Node A card
+        dr.rounded_rectangle([ax0, ay0, ax0 + cw, ay0 + nh], radius=22, fill=(24, 20, 16, int(232 * pop * fade)), outline=hex_to_rgba(accent, int(180 * pop * fade)), width=2)
+        la_pl = render_text_plate_rgba(label_a, max(16, int(w * 0.019)), accent, role="sans_bold", max_width=cw - 48)
+        va_pl = render_mixed_accent_plate_rgba(val_a, max(26, int(w * 0.032)), base_hex="#FFF8E7", accent_hex=accent, max_width=cw - 56, outline_px=1)
+        _paste_center(ov_f, la_pl, cx, ay0 + 28, opacity=pop * fade)
+        _paste_center(ov_f, va_pl, cx, ay0 + nh // 2 + 16, opacity=pop * fade)
+
+        # Animated golden arrow connector
+        arr_y0 = ay0 + nh + 10
+        arr_y1 = arr_y0 + int(round(62 * arr_u))
+        if arr_y1 > arr_y0 + 6:
+            dr.line([(cx, arr_y0), (cx, arr_y1)], fill=hex_to_rgba(accent, int(245 * fade)), width=5)
+            if arr_u > 0.65:
+                dr.polygon([(cx, arr_y1 + 8), (cx - 11, arr_y1 - 6), (cx + 11, arr_y1 - 6)], fill=hex_to_rgba(accent, int(250 * fade)))
+
+        # Node B card (warm lit highlight)
+        by0 = ay0 + nh + 84
+        if pop_b > 0.04:
+            dr.rounded_rectangle([ax0, by0, ax0 + cw, by0 + nh], radius=22, fill=(40, 28, 12, int(240 * pop_b * fade)), outline=hex_to_rgba(accent, int(245 * pop_b * fade)), width=3)
+            lb_pl = render_text_plate_rgba(label_b, max(16, int(w * 0.019)), "#FDE68A", role="sans_bold", max_width=cw - 48)
+            vb_pl = render_mixed_accent_plate_rgba(val_b, max(28, int(w * 0.035)), base_hex="#FFFFFF", accent_hex=accent, max_width=cw - 56, outline_px=1)
+            _paste_center(ov_f, lb_pl, cx, by0 + 28, opacity=pop_b * fade)
+            _paste_center(ov_f, vb_pl, cx, by0 + nh // 2 + 16, opacity=pop_b * fade)
+
+        canvas.alpha_composite(ov_f)
+        return
+
     card_w = int(round(min(safe["max_text_width"], w * 0.62) * sc))
     card_h = int(round((card_w * 1.45 if variant == "wine_phone" else card_w * 0.58)))
     if cue.layer == "foreground":
@@ -515,31 +686,77 @@ def _draw_blurred_pull_quote(
     pop = ease_out_cubic(min(1.0, u / 0.25))
 
     if variant == "aurora_title_card":
-        card = Image.new("RGBA", (w, h), hex_to_rgba("#2B1805", int(235 * pop)))
+        # OrionEdits dotted amber-orb interstitial title card + metallic gold wipe transitions
+        fade = 1.0 - max(0.0, (u - 0.85) / 0.15)
+        card = Image.new("RGBA", (w, h), hex_to_rgba("#140D05", int(246 * pop * fade)))
         draw = ImageDraw.Draw(card)
-        draw.rectangle([safe["left"], h // 2 - 120, safe["left"] + 10, h // 2 + 120], fill=hex_to_rgba(accent, 255))
-        pl = render_text_plate_rgba(quote, max(36, int(w * 0.056)), "#FFF8E7", role="serif", max_width=safe["max_text_width"] - 60)
-        _paste_center(card, pl, safe["center_x"], h // 2, opacity=pop)
+        # Subtle warm amber dot-matrix pattern
+        step_d = max(24, int(w * 0.032))
+        dot_col = hex_to_rgba(accent, int(44 * pop * fade))
+        for gx in range(step_d // 2, w, step_d):
+            for gy in range(step_d // 2, h, step_d):
+                draw.ellipse([gx - 2, gy - 2, gx + 2, gy + 2], fill=dot_col)
+        # Glowing warm 3D amber orb accent above headline
+        orb_cx, orb_cy = safe["center_x"], int(h * 0.36)
+        orb_r = max(32, int(w * 0.042))
+        glow_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        gd = ImageDraw.Draw(glow_layer)
+        gd.ellipse([orb_cx - orb_r * 3, orb_cy - orb_r * 3, orb_cx + orb_r * 3, orb_cy + orb_r * 3], fill=hex_to_rgba(accent, int(95 * fade)))
+        glow_layer = glow_layer.filter(ImageFilter.GaussianBlur(radius=38))
+        card.alpha_composite(glow_layer)
+        d_orb = ImageDraw.Draw(card)
+        d_orb.ellipse([orb_cx - orb_r, orb_cy - orb_r, orb_cx + orb_r, orb_cy + orb_r], fill=hex_to_rgba(accent, int(245 * pop * fade)), outline=(255, 248, 231, int(210 * pop * fade)), width=3)
+
+        pl = render_mixed_accent_plate_rgba(
+            quote.upper() if not contains_devanagari(quote) else quote,
+            max(40, int(w * 0.056)),
+            base_hex="#FFF8E7",
+            accent_hex=accent,
+            max_width=safe["max_text_width"] - 56,
+            outline_px=2,
+            accent_words=cue.params.get("accent_words"),
+        )
+        _paste_center(card, pl, safe["center_x"], int(h * 0.50), scale=0.95 + 0.05 * pop, opacity=pop * fade)
+
+        # Metallic gold wipe streak on entry / exit
+        if u < 0.16 or u > 0.86:
+            wp = (u / 0.16) if u < 0.16 else ((u - 0.86) / 0.14)
+            wx = int(round(w * clamp01(wp)))
+            d_orb.rectangle([max(0, wx - 45), 0, min(w, wx + 45), h], fill=hex_to_rgba(accent, 115))
+            d_orb.rectangle([max(0, wx - 10), 0, min(w, wx + 10), h], fill=(255, 248, 231, 180))
         canvas.alpha_composite(card)
         return
 
-    # Frosted/blurred editorial vignette backdrop + bold quote + accent bar
-    overlay = Image.new("RGBA", (w, h), (14, 12, 10, int(218 * pop)))
-    box_w = int(safe["max_text_width"] * 0.92)
-    pl = render_text_plate_rgba(
+    # Borderless floating pull quote over Gaussian-blurred close-up footage + thin gold rule & highlight accent
+    fade = 1.0 - max(0.0, (u - 0.84) / 0.16)
+    scrim_alpha = int((170 if context.get("blur_applied") else 208) * pop * fade)
+    overlay = Image.new("RGBA", (w, h), (14, 11, 7, scrim_alpha))
+    pl = render_mixed_accent_plate_rgba(
         f'"{quote}"',
-        max(34, int(w * 0.048)),
-        "#FFF8E7",
-        role="serif_italic",
-        max_width=box_w - 92,
+        max(38, int(w * 0.052)),
+        base_hex="#FFF8E7",
+        accent_hex=accent,
+        max_width=int(safe["max_text_width"] * 0.90),
+        outline_px=2,
+        accent_words=cue.params.get("accent_words"),
     )
-    box_h = max(int(h * 0.16), pl.height + 76)
-    bx0 = safe["center_x"] - box_w // 2
-    by0 = int(h * 0.44) - box_h // 2
+    q_cy = int(h * 0.45)
     draw = ImageDraw.Draw(overlay)
-    draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=24, fill=(24, 20, 16, int(238 * pop)), outline=hex_to_rgba(accent, 225), width=3)
-    draw.rounded_rectangle([bx0 + 24, by0 + 26, bx0 + 34, by0 + box_h - 26], radius=4, fill=hex_to_rgba(accent, 255))
-    _paste_center(overlay, pl, safe["center_x"] + 12, by0 + box_h // 2, opacity=pop)
+    # Soft warm amber highlight band behind quote center + thin centered gold rule above (no box outline!)
+    strip_w = min(int(safe["max_text_width"] * 0.94), pl.width + 64)
+    strip_h = pl.height + 36
+    draw.rounded_rectangle(
+        [safe["center_x"] - strip_w // 2, q_cy - strip_h // 2, safe["center_x"] + strip_w // 2, q_cy + strip_h // 2],
+        radius=20,
+        fill=hex_to_rgba(accent, int(26 * pop * fade)),
+    )
+    rule_w = max(84, int(130 * pop))
+    draw.rounded_rectangle(
+        [safe["center_x"] - rule_w // 2, q_cy - strip_h // 2 - 22, safe["center_x"] + rule_w // 2, q_cy - strip_h // 2 - 17],
+        radius=3,
+        fill=hex_to_rgba(accent, int(245 * pop * fade)),
+    )
+    _paste_center(overlay, pl, safe["center_x"], q_cy, scale=0.96 + 0.04 * pop, opacity=pop * fade)
     canvas.alpha_composite(overlay)
 
 
@@ -552,41 +769,83 @@ def _draw_landing_page_card_dive(
     h: int,
     context: dict[str, Any],
 ) -> None:
-    """3D perspective card/page fly-over as a true frosted cutaway (never blocking sharp eyes underneath)."""
-    variant = str(cue.params.get("variant") or "aurora_dive")
+    """OrionEdits 3D dark-glass Explorer/UI mockup with slider timeline & embedded live footage cards."""
     accent = str(cue.params.get("accent_hex") or "#F5C451")
-    title = str(cue.params.get("title") or cue.params.get("text") or "CASE STUDY")
+    title = str(cue.params.get("title") or cue.params.get("text") or "EXPLORER STORY")
+    badge = str(cue.params.get("badge") or "FEATURED").strip()[:20]
     rows = [
         str(r).strip()
-        for r in (cue.params.get("rows") or [title, "Key setup beat", "Main payoff reveal"])
+        for r in (cue.params.get("rows") or ["New insight", "Key beat", "Live proof"])
         if str(r).strip()
     ][:3]
     prog = ease_out_cubic(u)
-    fade = 1.0 - max(0.0, (u - 0.78) / 0.22)
+    fade = 1.0 - max(0.0, (u - 0.80) / 0.20)
 
-    # Full-frame frosted cutaway backdrop so the card reads as an intentional editorial cutaway
-    backdrop = Image.new("RGBA", (w, h), (12, 14, 20, int(212 * min(1.0, prog * 2.2) * fade)))
+    backdrop_a = int((168 if context.get("blur_applied") else 218) * min(1.0, prog * 2.2) * fade)
+    backdrop = Image.new("RGBA", (w, h), (12, 14, 20, backdrop_a))
     canvas.alpha_composite(backdrop)
 
-    pw, ph = int(w * 0.64), int(h * 0.28)
-    page = Image.new("RGBA", (pw, ph), (18, 22, 32, 245))
+    pw, ph = int(w * 0.72), int(h * 0.36)
+    page = Image.new("RGBA", (pw, ph), (16, 19, 28, 245))
     draw = ImageDraw.Draw(page)
-    draw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=24, outline=hex_to_rgba(accent, 240), width=4)
-    draw.rectangle([0, 0, pw, 54], fill=hex_to_rgba(accent, 240))
-    row_slot = int((ph - 84) / max(1, len(rows)))
-    for i, r_txt in enumerate(rows):
-        yy = 74 + i * row_slot
-        bh_row = max(46, row_slot - 16)
-        draw.rounded_rectangle([26, yy, pw - 26, yy + bh_row], radius=14, fill=(36, 42, 56, 242), outline=hex_to_rgba(accent, 110), width=2)
-        r_pl = render_text_plate_rgba(r_txt, max(28, int(pw * 0.052)), "#F9FAFB", role="sans_bold", max_width=pw - 76)
-        _paste_center(page, r_pl, pw // 2, yy + bh_row // 2)
-    pl = render_text_plate_rgba(title, max(28, int(pw * 0.055)), "#111111", role="sans_bold", max_width=pw - 60)
-    _paste_center(page, pl, pw // 2, 27)
+    draw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=26, outline=hex_to_rgba(accent, 210), width=3)
+
+    # Top centered glass badge pill (e.g. EXPLORER / topic pill)
+    bp = render_text_plate_rgba(badge.upper(), max(16, int(pw * 0.025)), "#FFF8E7", role="sans_bold", max_width=pw - 80)
+    bp_w = bp.width + 34
+    draw.rounded_rectangle([pw // 2 - bp_w // 2, 22, pw // 2 + bp_w // 2, 54], radius=16, fill=(38, 42, 54, 240), outline=hex_to_rgba(accent, 180), width=2)
+    _paste_center(page, bp, pw // 2, 38)
+
+    # Mixed Sans + Gold Italic headline
+    hd_pl = render_mixed_accent_plate_rgba(
+        title,
+        max(28, int(pw * 0.056)),
+        base_hex="#FFFFFF",
+        accent_hex=accent,
+        max_width=pw - 64,
+        outline_px=1,
+        accent_words=cue.params.get("accent_words"),
+    )
+    _paste_center(page, hd_pl, pw // 2, int(ph * 0.24))
+
+    # Horizontal interactive timeline slider bar
+    sl_x0, sl_x1, sl_y = 64, pw - 64, int(ph * 0.43)
+    draw.line([(sl_x0, sl_y), (sl_x1, sl_y)], fill=(255, 255, 255, 65), width=4)
+    thumb_x = int(sl_x0 + (sl_x1 - sl_x0) * clamp01(u * 1.1))
+    draw.line([(sl_x0, sl_y), (thumb_x, sl_y)], fill=hex_to_rgba(accent, 235), width=5)
+    for idx_s, lbl in enumerate(rows[:3]):
+        nx = int(sl_x0 + (sl_x1 - sl_x0) * (idx_s / 2.0))
+        draw.ellipse([nx - 6, sl_y - 6, nx + 6, sl_y + 6], fill=hex_to_rgba(accent, 240))
+        lb_pl = render_text_plate_rgba(lbl[:16], max(15, int(pw * 0.022)), "#CBD5E1", role="sans", max_width=160)
+        _paste_center(page, lb_pl, nx, sl_y + 24)
+    draw.ellipse([thumb_x - 10, sl_y - 10, thumb_x + 10, sl_y + 10], fill=(255, 248, 231, 255), outline=hex_to_rgba(accent, 255), width=3)
+
+    # Lower 2 live video-frame thumbnail cards inside the UI mockup
+    samples = list(context.get("sample_frames") or [])
+    card_top = int(ph * 0.56)
+    card_h = ph - card_top - 26
+    card_w = (pw - 96) // 2
+    for c_i in range(2):
+        cx0 = 36 + c_i * (card_w + 24)
+        draw.rounded_rectangle([cx0, card_top, cx0 + card_w, card_top + card_h], radius=16, fill=(28, 32, 46, 240), outline=hex_to_rgba(accent, 140), width=2)
+        if samples:
+            fr_bgr = samples[c_i % len(samples)]
+            try:
+                rgb_s = cv2.cvtColor(fr_bgr, cv2.COLOR_BGR2RGB)
+                pil_s = Image.fromarray(rgb_s).resize((max(8, card_w - 8), max(8, card_h - 36)), Image.Resampling.LANCZOS).convert("RGBA")
+                page.alpha_composite(pil_s, dest=(cx0 + 4, card_top + 4))
+            except Exception:
+                pass
+        else:
+            draw.rounded_rectangle([cx0 + 14, card_top + 14, cx0 + card_w - 14, card_top + card_h - 40], radius=10, fill=hex_to_rgba(accent, 42))
+        cap_txt = rows[c_i] if c_i < len(rows) else title
+        cp_pl = render_text_plate_rgba(cap_txt[:18], max(15, int(pw * 0.024)), "#FFF8E7", role="sans_bold", max_width=card_w - 18)
+        _paste_center(page, cp_pl, cx0 + card_w // 2, card_top + card_h - 17)
 
     src_pts = np.float32([[0, 0], [pw, 0], [pw, ph], [0, ph]])
-    tilt = int(round(pw * 0.14 * (1.0 - prog)))
+    tilt = int(round(pw * 0.13 * (1.0 - prog)))
     cx, cy = w // 2, int(h * (0.45 - 0.04 * prog))
-    sc = 0.78 + 0.22 * prog
+    sc = 0.80 + 0.24 * prog
     dw, dh = int(pw * sc), int(ph * sc)
     x0, y0 = cx - dw // 2, cy - dh // 2
     dst_pts = np.float32([

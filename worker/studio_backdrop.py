@@ -79,15 +79,33 @@ def compose_4layer_studio_frame(
     alpha = _normalize_alpha(alpha_matte, h, w)
     inv_alpha = 1.0 - alpha
 
-    # Layer 1: Background (original, grade_tint, or seamless virtual_studio)
+    # Layer 1: Background (original, grade_tint with radial vignette, or seamless virtual_studio)
     if cfg.mode == "virtual_studio":
         bg = _build_virtual_studio_bg(h, w, cfg.studio_bg_hex, cfg.studio_vignette)
     elif cfg.mode == "grade_tint" and cfg.tint_strength > 0.0:
         tint = _hex_to_bgr_float(cfg.tint_hex).reshape(1, 1, 3)
         k = float(cfg.tint_strength)
         bg = frame * (1.0 - k) + tint * k
+        # Subtle darkened studio edge falloff so subject pops cleanly
+        vig_strength = max(0.18, float(cfg.studio_vignette or 0.25))
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        dist2 = np.clip(((xx - w * 0.5) / max(1.0, w * 0.5)) ** 2 + ((yy - h * 0.44) / max(1.0, h * 0.56)) ** 2, 0.0, 2.0)
+        vig_map = np.clip(1.04 - vig_strength * 0.24 * dist2, 0.65, 1.05)[:, :, None]
+        bg = bg * vig_map
     else:
         bg = frame.copy()
+
+    # Layer 1B: Behind-subject warm cutout aura / radial spotlight halo (OrionEdits Aurora depth)
+    halo_str = float(getattr(cfg, "ambient_halo_strength", 0.0) or 0.0)
+    if halo_str > 0.01 and cfg.mode != "original" and float(alpha.max()) > 0.05 and float(alpha.min()) < 0.95:
+        qh, qw = max(16, h // 4), max(16, w // 4)
+        small_a = cv2.resize(alpha, (qw, qh), interpolation=cv2.INTER_AREA)
+        dil_a = cv2.dilate(small_a, np.ones((7, 7), dtype=np.float32))
+        bloom_s = cv2.GaussianBlur(dil_a, (0, 0), sigmaX=16.0, sigmaY=16.0)
+        bloom = cv2.resize(bloom_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        halo_bgr = _hex_to_bgr_float(getattr(cfg, "ambient_halo_hex", "#F5C451") or "#F5C451").reshape(1, 1, 3)
+        halo_mask = np.clip(bloom * (1.0 - alpha * 0.42) * halo_str * 0.68, 0.0, 0.55)[:, :, None]
+        bg = np.clip(bg * (1.0 - halo_mask * 0.28) + halo_bgr * halo_mask, 0.0, 255.0)
 
     # Optional warm grade on subject + bg
     if abs(cfg.warm_grade) > 1e-4:
@@ -177,6 +195,14 @@ def compose_4layer_studio_tensor(
         bg = rgb_tensor * (1.0 - cfg.tint_strength) + tint * cfg.tint_strength
     else:
         bg = rgb_tensor
+
+    halo_str = float(getattr(cfg, "ambient_halo_strength", 0.0) or 0.0)
+    if halo_str > 0.01 and cfg.mode != "original":
+        halo_bgr = _hex_to_bgr_float(getattr(cfg, "ambient_halo_hex", "#F5C451") or "#F5C451") / 255.0
+        halo_rgb = torch.tensor([halo_bgr[2], halo_bgr[1], halo_bgr[0]], device=device, dtype=dtype).view(1, 3, 1, 1)
+        bloom = F.avg_pool2d(alpha, kernel_size=31, stride=1, padding=15)
+        halo_mask = torch.clamp(bloom * (1.0 - alpha * 0.42) * halo_str * 0.65, 0.0, 0.55)
+        bg = torch.clamp(bg * (1.0 - halo_mask * 0.28) + halo_rgb * halo_mask, 0.0, 1.0)
 
     if midground_rgba_tensor is not None:
         mg_rgb = midground_rgba_tensor[:, :3]

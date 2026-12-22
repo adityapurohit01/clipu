@@ -12,6 +12,7 @@ import {
   SlidersHorizontal,
   Timer,
 } from "lucide-react";
+import { AGENT_MASCOTS, HERO_MASCOT_SRC } from "@/lib/mascots";
 import { JobRecord } from "@/types/manifest";
 import { formatElapsedClock, parseUtcMs } from "@/lib/time";
 
@@ -21,6 +22,8 @@ interface PipelineStepDef {
   subtitle: string;
   etaHint: string;
   icon: typeof DownloadCloud;
+  mascotSrc: string;
+  agentName: string;
 }
 
 const STUDIO_STEPS: PipelineStepDef[] = [
@@ -30,6 +33,8 @@ const STUDIO_STEPS: PipelineStepDef[] = [
     subtitle: "Downloading source media & isolating crisp 16 kHz mono waveform",
     etaHint: "Stage 1",
     icon: DownloadCloud,
+    mascotSrc: "/mascots/agents/sound.webp",
+    agentName: "Sound Agent",
   },
   {
     key: "transcribing",
@@ -37,6 +42,8 @@ const STUDIO_STEPS: PipelineStepDef[] = [
     subtitle: "Generating word timestamps, multi-language speech & energy peaks",
     etaHint: "Stage 2",
     icon: AudioLines,
+    mascotSrc: "/mascots/agents/type.webp",
+    agentName: "Type Agent",
   },
   {
     key: "finding_hooks",
@@ -44,6 +51,8 @@ const STUDIO_STEPS: PipelineStepDef[] = [
     subtitle: "Finding complete setups, punchlines, crowd reactions & scroll hooks",
     etaHint: "Stage 3",
     icon: BrainCircuit,
+    mascotSrc: "/mascots/agents/cut.webp",
+    agentName: "Cut & Scout",
   },
   {
     key: "analyzing_layouts",
@@ -51,6 +60,8 @@ const STUDIO_STEPS: PipelineStepDef[] = [
     subtitle: "Tracking active speakers, 50/50 split panes & 2026 safe zones",
     etaHint: "Stage 4–6",
     icon: ScanFace,
+    mascotSrc: "/mascots/agents/motion.webp",
+    agentName: "Motion Agent",
   },
   {
     key: "rendering",
@@ -58,6 +69,8 @@ const STUDIO_STEPS: PipelineStepDef[] = [
     subtitle: "Compositing behind-head depth, karaoke captions & -14 LUFS loudness",
     etaHint: "Stage 7",
     icon: Clapperboard,
+    mascotSrc: "/mascots/agents/camera.webp",
+    agentName: "Camera & Critic",
   },
 ];
 
@@ -121,9 +134,8 @@ export function ProcessingStageTheater({ job }: { job: JobRecord }) {
       {/* Top Studio Telemetry Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#181715]/10 pb-4">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="relative flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#E54826]/12 border border-[#E54826]/25">
-            <span className="absolute inline-flex h-7 w-7 animate-ping rounded-full bg-[#E54826]/30" />
-            <Clapperboard className="relative h-5 w-5 text-[#E54826]" />
+          <div className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-[#E54826]/12 border border-[#E54826]/25">
+            <img src={HERO_MASCOT_SRC} alt="Clipu Director" className="h-10 w-10 object-contain" />
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -185,6 +197,33 @@ export function ProcessingStageTheater({ job }: { job: JobRecord }) {
           </span>
           <span>Auto-polling live updates every 2s</span>
         </div>
+
+        {/* Live 5-Agent Crew Dock */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          {AGENT_MASCOTS.map((ag, idxAg) => {
+            const isWorking = idxAg === Math.min(AGENT_MASCOTS.length - 1, activeIdx);
+            const isDoneAg = idxAg < activeIdx;
+            return (
+              <div
+                key={ag.id}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-all ${
+                  isWorking
+                    ? "border-[#E54826] bg-[#FCFBF8] font-bold text-[#181715] shadow-clay-sm"
+                    : isDoneAg
+                    ? "border-[#168457]/30 bg-[#168457]/8 text-[#168457]"
+                    : "border-[#181715]/10 bg-[#F5F2EB]/60 text-[#5E5A53] opacity-75"
+                }`}
+              >
+                <img
+                  src={ag.src}
+                  alt={ag.name}
+                  className={`h-6 w-6 object-contain ${isWorking ? "animate-bounce" : ""}`}
+                />
+                <span>{ag.name}</span>
+              </div>
+            );
+          })}
+        </div>
       </div>
 
       {/* Two-Column Interactive Pipeline Steps + Live 9:16 Studio Deck Preview */}
@@ -208,18 +247,21 @@ export function ProcessingStageTheater({ job }: { job: JobRecord }) {
               >
                 <div className="flex items-center gap-3 min-w-0">
                   <div
-                    className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors ${
+                    className={`relative flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors ${
                       isDone
-                        ? "bg-[#168457] text-[#FCFBF8]"
+                        ? "bg-[#168457]/15"
                         : isCurr
-                        ? "bg-[#E54826] text-[#FCFBF8]"
-                        : "bg-[#EAE5DC] text-[#5E5A53]"
+                        ? "bg-[#E54826]/15 ring-2 ring-[#E54826]/40"
+                        : "bg-[#EAE5DC]/70"
                     }`}
                   >
-                    {isDone ? (
-                      <CheckCircle2 className="h-5 w-5" />
-                    ) : (
-                      <Icon className={`h-4 w-4 ${isCurr ? "animate-pulse" : ""}`} />
+                    <img
+                      src={step.mascotSrc}
+                      alt={step.agentName}
+                      className={`h-9 w-9 object-contain ${isCurr ? "animate-bounce" : ""}`}
+                    />
+                    {isDone && (
+                      <CheckCircle2 className="absolute -right-1 -top-1 h-4 w-4 rounded-full bg-[#FCFBF8] text-[#168457]" />
                     )}
                   </div>
                   <div className="min-w-0">
@@ -228,7 +270,7 @@ export function ProcessingStageTheater({ job }: { job: JobRecord }) {
                         {step.title}
                       </p>
                       <span className="hidden sm:inline font-mono text-[10px] text-[#5E5A53]">
-                        {step.etaHint}
+                        {step.agentName}
                       </span>
                     </div>
                     <p className="text-[11px] text-[#5E5A53] line-clamp-1">

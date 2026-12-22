@@ -1261,7 +1261,11 @@ def generate_ass_subtitles(
     pull_quote_spans = [
         (float(mc.get("start", 0.0)), float(mc.get("end", 0.0)))
         for mc in (overrides.get("mograph_cues") or [])
-        if isinstance(mc, dict) and str(mc.get("primitive") or "") == "blurred_pull_quote"
+        if isinstance(mc, dict)
+        and (
+            str(mc.get("primitive") or "") == "blurred_pull_quote"
+            or str(mc.get("layer") or "") == "interstitial"
+        )
     ]
     if manifest.captions.enabled and tl_cfg is not None and tl_cfg.foreground_cues:
         # Canonical interactive text_layout execution path (exact x_px, y_px, scale, rotation_deg, lines \N)

@@ -54,7 +54,9 @@ import {
   upgradeClipNleKit,
   uploadCustomFont,
 } from "@/lib/api";
+import { BeforeAfterCompare } from "@/components/BeforeAfterCompare";
 import { DepthPreviewPlayer } from "@/components/DepthPreviewPlayer";
+import { getApprovalRowAgentSrc, getLookMascotSrc } from "@/lib/mascots";
 import { DepthStyleDrawer } from "@/components/DepthStyleDrawer";
 import { InteractiveItemKind } from "@/components/InteractiveStageOverlay";
 import { MobileClipSheet } from "@/components/MobileClipSheet";
@@ -121,7 +123,7 @@ export default function JobStudioPage() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [selectedIndex, setSelectedIndex] = useState(0);
-  const [stageView, setStageView] = useState<"video" | "thumb_text" | "thumb_clean">("video");
+  const [stageView, setStageView] = useState<"video" | "compare" | "thumb_text" | "thumb_clean">("video");
   const [copyTab, setCopyTab] = useState<"youtube" | "instagram">("youtube");
   const [includeCredit, setIncludeCredit] = useState(true);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -1493,7 +1495,12 @@ export default function JobStudioPage() {
 
       <div className="flex flex-wrap items-center gap-2">
         {selectedClip.look_preset && selectedClip.look_preset !== "classic" && (
-          <span className="rounded-full bg-[#181715] px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#FCFBF8]">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#181715] pl-1.5 pr-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#FCFBF8]">
+            <img
+              src={getLookMascotSrc(selectedClip.look_preset)}
+              alt={`${selectedClip.look_preset} look`}
+              className="h-5 w-5 object-contain"
+            />
             Look: {selectedClip.look_preset}
           </span>
         )}
@@ -1501,8 +1508,9 @@ export default function JobStudioPage() {
           <button
             type="button"
             onClick={() => setCriticDrawerOpen((o) => !o)}
-            className="min-h-[36px] rounded-full border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1 font-mono text-[10px] font-bold text-[#181715] hover:bg-[#EAE5DC]"
+            className="inline-flex items-center gap-1.5 min-h-[36px] rounded-full border border-[#181715]/15 bg-[#FCFBF8] pl-1.5 pr-3 py-1 font-mono text-[10px] font-bold text-[#181715] hover:bg-[#EAE5DC]"
           >
+            <img src="/mascots/agents/camera.webp" alt="Critic Agent" className="h-5 w-5 object-contain" />
             Critic {(selectedClip.critic_scorecard.pass_b?.overall_score ?? selectedClip.critic_scorecard.pass_a.overall_score).toFixed(1)}/10{" "}
             {criticDrawerOpen ? "▲" : "▼"}
           </button>
@@ -1580,7 +1588,12 @@ export default function JobStudioPage() {
                   className="h-4 w-4 accent-[#E54826]"
                 />
                 <span className="font-mono text-[10px] text-[#5E5A53] shrink-0">{row.time_range}</span>
-                <span className="rounded bg-[#EAE5DC] px-1.5 py-0.5 font-mono text-[9px] text-[#181715] shrink-0">
+                <span className="inline-flex items-center gap-1 rounded bg-[#EAE5DC] px-1.5 py-0.5 font-mono text-[9px] text-[#181715] shrink-0">
+                  <img
+                    src={getApprovalRowAgentSrc(row.kind)}
+                    alt={row.kind}
+                    className="h-4 w-4 object-contain"
+                  />
                   {row.kind}
                 </span>
                 <input
@@ -2110,6 +2123,14 @@ export default function JobStudioPage() {
                   <div className="aspect-[9/16] flex flex-col items-center justify-center rounded-2xl bg-[#23211E] p-4 text-center text-xs text-[#FCFBF8]/70">
                     Assets Expired
                   </div>
+                ) : stageView === "compare" ? (
+                  <BeforeAfterCompare
+                    beforeUrl={activeCleanVideoUrl || activeVideoUrl}
+                    afterUrl={activeVideoUrl}
+                    beforeLabel="Raw Clean Plate"
+                    afterLabel={`Final (${selectedClip.look_preset || "classic"})`}
+                    accentHex={selectedClip.look_accent_color || "#F5C451"}
+                  />
                 ) : (
                   <DepthPreviewPlayer
                     depthProxyUrl={activeDepthProxyUrl}
@@ -2483,6 +2504,7 @@ export default function JobStudioPage() {
                     {(
                       [
                         { id: "video", label: "Video" },
+                        { id: "compare", label: "Before / After" },
                         { id: "thumb_text", label: "Text Thumb" },
                         { id: "thumb_clean", label: "Clean Thumb" },
                       ] as const
@@ -2583,6 +2605,14 @@ export default function JobStudioPage() {
                     isMuted={isMuted}
                     onToggleMute={() => setIsMuted((m) => !m)}
                     fallbackVideoRef={videoRef}
+                  />
+                ) : stageView === "compare" ? (
+                  <BeforeAfterCompare
+                    beforeUrl={activeCleanVideoUrl || activeVideoUrl}
+                    afterUrl={activeVideoUrl}
+                    beforeLabel="Raw Clean Plate"
+                    afterLabel={`Final (${selectedClip.look_preset || "classic"})`}
+                    accentHex={selectedClip.look_accent_color || "#F5C451"}
                   />
                 ) : stageView === "thumb_text" ? (
                   <div className="relative w-full max-w-[330px] aspect-[9/16] overflow-hidden rounded-2xl bg-[#23211E] border border-white/10">

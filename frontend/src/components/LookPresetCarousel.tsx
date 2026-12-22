@@ -1,6 +1,7 @@
 "use client";
 
 import { Sparkles } from "lucide-react";
+import { getLookMascotSrc } from "@/lib/mascots";
 import { LookPresetSummary } from "@/types/manifest";
 
 const ACCENT_SWATCHES = ["#F5C451", "#E5E7EB", "#E8FF47", "#4A0E1B", "#2563EB", "#7C3AED", "#E85D4A", "#1F5FA8"];
@@ -58,8 +59,15 @@ export function LookPresetCarousel({
               : "border-[#181715]/12 bg-[#FCFBF8] hover:border-[#181715]/30"
           }`}
         >
-          <div className="flex items-center justify-between gap-1">
-            <span className="font-display text-xs font-bold text-[#181715]">Classic</span>
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <img
+                src={getLookMascotSrc("classic")}
+                alt="Classic Clipu look mascot"
+                className="h-8 w-8 shrink-0 object-contain"
+              />
+              <span className="font-display text-xs font-bold text-[#181715]">Classic</span>
+            </div>
             <span className="rounded-full bg-[#EAE5DC] px-2 py-0.5 font-mono text-[9px] text-[#5E5A53]">
               9:16
             </span>
@@ -83,9 +91,16 @@ export function LookPresetCarousel({
               }`}
             >
               <div className="flex items-center justify-between gap-1.5">
-                <span className="truncate font-display text-xs font-bold text-[#181715]">
-                  {look.display_name}
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <img
+                    src={getLookMascotSrc(look.preset_id)}
+                    alt={`${look.display_name} mascot`}
+                    className="h-8 w-8 shrink-0 object-contain"
+                  />
+                  <span className="truncate font-display text-xs font-bold text-[#181715]">
+                    {look.display_name}
+                  </span>
+                </div>
                 <span
                   className="h-3 w-3 shrink-0 rounded-full border border-black/20"
                   style={{ backgroundColor: look.accent_hex }}

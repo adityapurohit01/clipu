@@ -123,6 +123,7 @@ def _pick_card_rows(words: Sequence[TranscriptWord], start: float, end: float, t
 
 _UI_ONLY_PRIMS = frozenset({
     "landing_page_card_dive",
+    "frosted_glass_card",
     "typing_search_bar",
     "checklist_and_rolling_numbers",
     "cursor_button_click",
@@ -231,7 +232,50 @@ def _deterministic_rhythm_plan(
             idx += 1
         return RhythmPlanResult(visual_beats=beats, mograph_cues=cues)
 
-    # Aurora / Layercut / Classic default rhythm grid (3-5s pattern interrupts)
+    # Aurora signature OrionEdits flow: behind_head_word -> rings -> floating pull quote -> flow_comparison -> 3D card -> orb title card
+    if pid == "aurora" and genre != "music":
+        seq = [
+            "behind_head_word",
+            "behind_head_ambient_gfx",
+            "blurred_pull_quote",
+            "frosted_glass_card",
+            "landing_page_card_dive",
+            "blurred_pull_quote",
+        ]
+        cadence = max(3.0, float(look.mograph.beat_cadence_sec or 4.2))
+        t = 0.4
+        idx = 0
+        while t + 1.0 < dur and len(cues) < 6:
+            prim = seq[idx % len(seq)]
+            e = round(min(dur - 0.2, t + 2.6), 3)
+            word_txt = _pick_impact_words(words, t, e, count=2)
+            c_params: dict[str, Any] = {"text": word_txt, "style": look.mograph.behind_head_style, "accent_hex": accent}
+            layer = "behind_head" if prim in ("behind_head_word", "behind_head_ambient_gfx") else "interstitial"
+            if prim == "blurred_pull_quote":
+                q_phrase = _pick_quote_phrase(words, t, e)
+                c_params["text"] = q_phrase
+                if idx % len(seq) == 5:
+                    c_params["variant"] = "aurora_title_card"
+            elif prim == "frosted_glass_card":
+                c_params["variant"] = "flow_comparison"
+                c_params["title"] = word_txt
+                rows = _pick_card_rows(words, t, e, word_txt)
+                c_params["rows"] = rows
+                c_params["label_a"] = "SETUP"
+                c_params["text_a"] = rows[0] if rows else word_txt
+                c_params["label_b"] = "PAYOFF"
+                c_params["text_b"] = rows[1] if len(rows) > 1 else word_txt
+            elif prim == "landing_page_card_dive":
+                c_params["title"] = word_txt
+                c_params["badge"] = "KEY MOMENT"
+                c_params["rows"] = _pick_card_rows(words, t, e, word_txt)
+            cues.append(MographCue(id=f"mg_{len(cues)+1:03d}", primitive=prim, layer=layer, start=round(t, 3), end=e, params=c_params))  # type: ignore[arg-type]
+            beats.append(VisualBeat(start=round(t, 3), end=e, beat_type="depth_hero" if layer == "behind_head" else "mograph", label=prim, query_or_text=word_txt, layer=layer))  # type: ignore[arg-type]
+            t += cadence
+            idx += 1
+        return RhythmPlanResult(visual_beats=beats, mograph_cues=cues)
+
+    # Layercut / Classic default rhythm grid (3-5s pattern interrupts)
     cadence = max(2.8, float(look.mograph.beat_cadence_sec or 4.0))
     t = 0.4
     prims = _effective_allowed_prims(look, genre)
@@ -429,6 +473,7 @@ async def run_rhythm_planner(
         "- Never repeat the same behind_head_word text; pick impactful nouns/numbers (never 'हां','तो','है','मैं').\n"
         "- For blurred_pull_quote, set params.text to a vivid 4-7 word quote.\n"
         "- For landing_page_card_dive/frosted_glass_card, set params.title (2-3 words) and params.rows (3 concise bullet strings).\n"
+        "- For Aurora flow comparison, use primitive='frosted_glass_card' with layer='interstitial', params.variant='flow_comparison', params.label_a, params.text_a, params.label_b, params.text_b; use params.variant='aurora_title_card' on blurred_pull_quote for an orb title card.\n"
         'JSON: {"mograph_cues": [{"id": str, "primitive": str, "layer": "behind_head|foreground|interstitial", "start": float, "end": float, "params": {"text": str, "rows": [str]}}], '
         '"visual_beats": [{"start": float, "end": float, "beat_type": "depth_hero|broll|zoom_punch_in|mograph", "label": str, "query_or_text": str, "layer": "behind_head|foreground|interstitial"}]}\n'
         f"TRANSCRIPT:\n{digest}"

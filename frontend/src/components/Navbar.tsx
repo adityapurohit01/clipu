@@ -25,6 +25,8 @@ import { fetchSystemHealth, runSystemCleanup } from "@/lib/api";
 import { useAuth } from "@/lib/supabase";
 import { CleanupResult, SystemHealth } from "@/types/manifest";
 
+import { HERO_MASCOT_SRC } from "@/lib/mascots";
+
 const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME || "Clipu";
 
 function formatBytes(bytes: number): string {
@@ -122,7 +124,11 @@ export function Navbar() {
         <div className="glass-bar mx-auto flex max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full px-2.5 py-2 sm:px-4">
           <div className="flex items-center gap-2 sm:gap-6 min-w-0">
             <Link href="/" className="flex min-h-[44px] items-center gap-2 pl-0.5 sm:pl-1 shrink-0">
-              <ClipuMark className="h-7 w-7 sm:h-8 sm:w-8 shadow-clay-sm rounded-[10px]" />
+              <img
+                src={HERO_MASCOT_SRC}
+                alt={`${APP_NAME} mascot`}
+                className="h-8 w-8 sm:h-9 sm:w-9 rounded-[10px] object-contain drop-shadow-sm transition-transform hover:scale-105"
+              />
               <span className="font-display text-base sm:text-lg font-bold tracking-tight text-[#181715]">
                 {APP_NAME}
               </span>

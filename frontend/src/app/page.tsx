@@ -14,7 +14,9 @@ import {
   Sliders,
   Zap,
 } from "lucide-react";
+import { BeforeAfterCompare } from "@/components/BeforeAfterCompare";
 import { getBillingPlans } from "@/lib/api";
+import { AGENT_MASCOTS, getLookMascotSrc } from "@/lib/mascots";
 import { useAuth } from "@/lib/supabase";
 import { CreditPack } from "@/types/manifest";
 
@@ -206,6 +208,98 @@ export default function LandingPage() {
                   </p>
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* 5 Specialized Agents + Interactive Before & After + 9 Looks Showcase */}
+      <section className="space-y-8">
+        <div className="clay-card p-6 sm:p-8 space-y-6">
+          <div className="flex flex-wrap items-end justify-between gap-4">
+            <div className="space-y-1">
+              <p className="font-mono text-xs uppercase tracking-wider text-[#E54826] font-semibold">
+                5 Specialized Editorial Agents + 9 Signature Looks
+              </p>
+              <h2 className="font-display text-2xl font-bold text-[#181715] sm:text-3xl">
+                Every frame passes through your studio crew.
+              </h2>
+            </div>
+            <Link
+              href={authenticated ? "/dashboard" : "/signup"}
+              className="clay-button clay-button-paper px-4 py-2 text-xs font-semibold"
+            >
+              Try All 9 Looks <ArrowRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
+
+          <div className="grid gap-6 lg:grid-cols-12 items-center">
+            <div className="lg:col-span-7 space-y-3">
+              {AGENT_MASCOTS.map((ag) => (
+                <div
+                  key={ag.id}
+                  className="group flex items-center gap-3.5 rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-3.5 transition-all hover:-translate-y-0.5 hover:shadow-clay-sm"
+                >
+                  <div
+                    className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-[#181715]/10 bg-[#F5F2EB] transition-transform group-hover:scale-105"
+                  >
+                    <img src={ag.src} alt={ag.name} className="h-12 w-12 object-contain" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-display text-sm font-bold text-[#181715]">{ag.name}</h3>
+                      <span
+                        className="rounded-full px-2 py-0.5 font-mono text-[9px] font-bold uppercase text-white"
+                        style={{ backgroundColor: ag.accentHex }}
+                      >
+                        {ag.role}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs leading-relaxed text-[#5E5A53]">{ag.caption}</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="lg:col-span-5">
+              <BeforeAfterCompare
+                beforeLabel="Before · Raw Clip"
+                afterLabel="After · Aurora Look"
+                accentHex="#F5C451"
+              />
+            </div>
+          </div>
+
+          {/* 9 Signature Looks Mascot Gallery */}
+          <div className="border-t border-[#181715]/10 pt-5 space-y-3">
+            <p className="font-mono text-[11px] font-bold uppercase tracking-wider text-[#5E5A53]">
+              9 Art-Directed Looks (Plus Cloned Creator Styles)
+            </p>
+            <div className="grid grid-cols-3 sm:grid-cols-5 lg:grid-cols-9 gap-2.5">
+              {[
+                { id: "aurora", name: "Aurora", tag: "Gold & Serif" },
+                { id: "layercut", name: "Layercut", tag: "Glass & 3D" },
+                { id: "billboard", name: "Billboard", tag: "Neon 1.06x" },
+                { id: "wine", name: "Wine", tag: "Velvet Studio" },
+                { id: "eclipse", name: "Eclipse", tag: "Cobalt Slam" },
+                { id: "spiral", name: "Spiral", tag: "Violet Orbs" },
+                { id: "explainer", name: "Explainer", tag: "Paper Board" },
+                { id: "retro", name: "Retro", tag: "16fps Poster" },
+                { id: "vox_collage", name: "Vox Collage", tag: "Torn Maps" },
+              ].map((lk) => (
+                <div
+                  key={lk.id}
+                  className="flex flex-col items-center rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-2.5 text-center transition-transform hover:-translate-y-0.5"
+                >
+                  <img
+                    src={getLookMascotSrc(lk.id)}
+                    alt={`${lk.name} look mascot`}
+                    className="h-12 w-12 object-contain"
+                  />
+                  <span className="mt-1.5 font-display text-xs font-bold text-[#181715]">{lk.name}</span>
+                  <span className="font-mono text-[9px] text-[#5E5A53]">{lk.tag}</span>
+                </div>
+              ))}
             </div>
           </div>
         </div>

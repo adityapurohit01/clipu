@@ -120,7 +120,7 @@ def _enforce_edl_invariants(
         else max(0, min(3, int(look.mograph.max_behind_head_beats or 3)))
     )
     cleaned_cues: list[MographCue] = []
-    music_ui_ban = {"landing_page_card_dive", "typing_search_bar", "checklist_and_rolling_numbers", "cursor_button_click", "trend_line_cutaway"}
+    music_ui_ban = {"landing_page_card_dive", "frosted_glass_card", "typing_search_bar", "checklist_and_rolling_numbers", "cursor_button_click", "trend_line_cutaway"}
     for cue in sorted(edl.mograph_cues, key=lambda c: (c.start, c.end)):
         if edl.genre == "music" and cue.primitive in music_ui_ban:
             continue

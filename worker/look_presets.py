@@ -20,6 +20,8 @@ class RoomGradeConfig(BaseModel):
     edge_light_wrap: float = Field(default=0.0, ge=0.0, le=0.6)
     rim_light_hex: str = "#F5C451"
     rim_light_px: int = Field(default=0, ge=0, le=6)
+    ambient_halo_strength: float = Field(default=0.0, ge=0.0, le=0.8)
+    ambient_halo_hex: str = "#F5C451"
     film_grain: float = Field(default=0.0, ge=0.0, le=0.25)
     warm_grade: float = Field(default=0.0, ge=-0.5, le=0.5)
 
@@ -138,13 +140,15 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
         accent_swatches=["#F5C451", "#D97706", "#FFF8E7"],
         room_grade=RoomGradeConfig(
             mode="grade_tint",
-            tint_hex="#261808",
-            tint_strength=0.16,
-            edge_light_wrap=0.18,
+            tint_hex="#1E1306",
+            tint_strength=0.22,
+            edge_light_wrap=0.24,
             rim_light_hex="#F5C451",
-            rim_light_px=1,
+            rim_light_px=2,
+            ambient_halo_strength=0.42,
+            ambient_halo_hex="#F5C451",
             film_grain=0.045,
-            warm_grade=0.18,
+            warm_grade=0.20,
         ),
         captions=CaptionLookConfig(
             style_family="aurora_gold_pill",
@@ -170,6 +174,7 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
                 "behind_head_word",
                 "behind_head_ambient_gfx",
                 "blurred_pull_quote",
+                "frosted_glass_card",
                 "landing_page_card_dive",
             ],
             behind_head_style="cream_gold_rise",
@@ -193,10 +198,12 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
         room_grade=RoomGradeConfig(
             mode="grade_tint",
             tint_hex="#0F172A",
-            tint_strength=0.12,
-            edge_light_wrap=0.20,
+            tint_strength=0.14,
+            edge_light_wrap=0.22,
             rim_light_hex="#E5E7EB",
             rim_light_px=1,
+            ambient_halo_strength=0.24,
+            ambient_halo_hex="#93C5FD",
             film_grain=0.02,
         ),
         captions=CaptionLookConfig(
@@ -248,6 +255,8 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
             edge_light_wrap=0.22,
             rim_light_hex="#E8FF47",
             rim_light_px=2,
+            ambient_halo_strength=0.28,
+            ambient_halo_hex="#E8FF47",
             film_grain=0.03,
         ),
         captions=CaptionLookConfig(
@@ -306,6 +315,8 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
             edge_light_wrap=0.26,
             rim_light_hex="#8B1D36",
             rim_light_px=2,
+            ambient_halo_strength=0.32,
+            ambient_halo_hex="#F5C451",
             film_grain=0.03,
         ),
         captions=CaptionLookConfig(
@@ -359,6 +370,8 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
             edge_light_wrap=0.24,
             rim_light_hex="#2563EB",
             rim_light_px=2,
+            ambient_halo_strength=0.30,
+            ambient_halo_hex="#2563EB",
             film_grain=0.025,
         ),
         captions=CaptionLookConfig(
@@ -410,6 +423,8 @@ LOOK_PRESETS: dict[str, LookPresetConfig] = {
             edge_light_wrap=0.24,
             rim_light_hex="#7C3AED",
             rim_light_px=2,
+            ambient_halo_strength=0.32,
+            ambient_halo_hex="#7C3AED",
             film_grain=0.03,
         ),
         captions=CaptionLookConfig(

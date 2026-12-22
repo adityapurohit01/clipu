@@ -56,3 +56,22 @@ def test_4layer_studio_compositor_light_wrap_and_timing() -> None:
     assert float(np.mean(edge_ring)) > 1.0
     # Generous CI timing bound (< 80 ms/frame at 540x960)
     assert dt_ms < 80.0, f"4-layer compositor too slow: {dt_ms:.1f}ms"
+
+
+def test_ambient_cutout_halo_bloom_in_grade_tint_mode() -> None:
+    """Verify ambient_halo_strength adds warm studio aura behind segmented foreground without touching center subject."""
+    h, w = 480, 270
+    bgr = np.full((h, w, 3), 24, dtype=np.uint8)
+    cv2.circle(bgr, (w // 2, h // 2), 65, (140, 175, 220), -1)
+    alpha = np.zeros((h, w), dtype=np.float32)
+    cv2.circle(alpha, (w // 2, h // 2), 65, 1.0, -1)
+
+    cfg_base = RoomGradeConfig(mode="grade_tint", tint_hex="#1E1306", tint_strength=0.22, ambient_halo_strength=0.0)
+    cfg_halo = cfg_base.model_copy(update={"ambient_halo_strength": 0.50, "ambient_halo_hex": "#F5C451"})
+
+    out_base = compose_4layer_studio_frame(bgr, alpha, cfg_base, frame_idx=0)
+    out_halo = compose_4layer_studio_frame(bgr, alpha, cfg_halo, frame_idx=0)
+    # Aura ring just outside radius 65 gets warmer gold tint (higher R channel) than un-haloed bg
+    ring_base_r = float(out_base[h // 2, w // 2 + 80, 2])
+    ring_halo_r = float(out_halo[h // 2, w // 2 + 80, 2])
+    assert ring_halo_r > ring_base_r + 8.0

@@ -1521,6 +1521,32 @@ def _filter_streaming_behind_cues(
     return behind_cues
 
 
+def _sample_card_frames(video_path: Path | None, count: int = 3) -> list[np.ndarray]:
+    """Grab up to `count` lightweight 360px BGR frames for embedding inside 3D landing_page_card_dive UI cards."""
+    if video_path is None or not video_path.exists():
+        return []
+    import av
+
+    out: list[np.ndarray] = []
+    try:
+        with av.open(str(video_path)) as c:
+            vs = c.streams.video[0]
+            dur = float((vs.duration * vs.time_base) if (vs.duration and vs.time_base) else 6.0)
+            for idx in range(count):
+                t = max(0.1, dur * (0.2 + idx * 0.28))
+                c.seek(int(t / vs.time_base) if vs.time_base else int(t * 1000))
+                for fr in c.decode(video=0):
+                    bgr = fr.to_ndarray(format="bgr24")
+                    h, w = bgr.shape[:2]
+                    nw = 360
+                    nh = max(2, int(round(h * (nw / max(1, w)))))
+                    out.append(cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA))
+                    break
+    except Exception:
+        pass
+    return out
+
+
 def _append_foreground_burst_overlays(
     lines: list[str],
     in_label: str,
@@ -1532,6 +1558,7 @@ def _append_foreground_burst_overlays(
     out_w: int,
     out_h: int,
     out_fps: float,
+    clean_reframed_path: Path | None = None,
 ) -> tuple[list[str], int]:
     """Render and attach foreground/interstitial MographCues via sparse RGBA burst overlays cleanly."""
     _, mograph_cues, _ = _extract_look_and_mograph(manifest)
@@ -1543,10 +1570,12 @@ def _append_foreground_burst_overlays(
     burst_dir.mkdir(parents=True, exist_ok=True)
     ov = dict(manifest.captions.template_overrides or {})
     renderer = MographSceneRenderer()
+    has_dive = any(c.primitive == "landing_page_card_dive" for c in burst_cues)
     ctx = {
         "text_layout": getattr(manifest, "text_layout", None),
         "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
         "scene_layout_map": getattr(manifest, "scene_layout_map", None),
+        "sample_frames": _sample_card_frames(clean_reframed_path) if has_dive else [],
     }
     extra_inputs: list[str] = []
     cur = in_label
@@ -1602,10 +1631,13 @@ def _render_streaming_4layer_master(
     look, mograph_cues, _ = _extract_look_and_mograph(manifest)
     ov = dict(manifest.captions.template_overrides or {})
     renderer = MographSceneRenderer()
+    has_dive = any(c.primitive == "landing_page_card_dive" for c in mograph_cues)
     ctx = {
         "text_layout": manifest.text_layout,
         "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
         "scene_layout_map": getattr(manifest, "scene_layout_map", None),
+        "sample_frames": _sample_card_frames(clean_reframed_path) if has_dive else [],
+        "blur_applied": True,
     }
 
     all_beats_for_dedup = list(getattr(manifest, "depth_hero_beats", None) or active_depth_beats or ())
@@ -2757,6 +2789,7 @@ def render_clip_from_manifest(
         out_w=out_w,
         out_h=out_h,
         out_fps=float(manifest.output_video.fps or 30.0),
+        clean_reframed_path=clean_reframed_path if clean_reframed_path.exists() else source_clip_path,
     )
 
     if need_ass:
@@ -3349,6 +3382,7 @@ def bake_clip_from_clean_plate(
         out_w=out_w,
         out_h=out_h,
         out_fps=out_fps,
+        clean_reframed_path=clean_reframed_path,
     )
     use_complex_fg_bake = bool(emoji_items or fx_inputs or burst_bake_inputs or has_audio_fx or is_wm)
     if use_complex_fg_bake:

@@ -172,3 +172,63 @@ def test_stopword_filtering_and_nonempty_dive_and_ambient_contrast() -> None:
         fps=15.0,
     )
     assert int(dive[:, :, 3].max()) >= 200
+
+
+def test_orionedits_aurora_flow_mixed_fonts_title_card_and_live_dive() -> None:
+    """Verify inline Sans+Gold-Italic plates, 2-node flow_comparison, dotted orb title card & embedded live video dive."""
+    from worker.mograph_engine import render_mixed_accent_plate_rgba
+
+    mixed = render_mixed_accent_plate_rgba(
+        "Real-life *Tony Stark* insight",
+        38,
+        base_hex="#FFF8E7",
+        accent_hex="#F5C451",
+        max_width=640,
+    )
+    assert mixed.width > 80 and mixed.height > 30 and int(np.asarray(mixed)[:, :, 3].max()) > 200
+
+    dev_mixed = render_mixed_accent_plate_rgba("प्यार या धोखा", 40, max_width=640)
+    assert int(np.asarray(dev_mixed)[:, :, 3].max()) > 200
+
+    renderer = MographSceneRenderer()
+    flow_cue = MographCue(
+        id="fc_1",
+        primitive="frosted_glass_card",
+        layer="interstitial",
+        start=0.0,
+        end=2.5,
+        params={
+            "variant": "flow_comparison",
+            "label_a": "EACH ONE",
+            "text_a": "Very *hard*",
+            "label_b": "MAKES ME FEEL",
+            "text_b": "Incredibly *optimistic*",
+            "accent_hex": "#F5C451",
+        },
+    )
+    f0 = renderer.render_cue_frame(flow_cue, 1, 30, 540, 960, 15.0)
+    f1 = renderer.render_cue_frame(flow_cue, 18, 30, 540, 960, 15.0)
+    assert not np.array_equal(f0, f1)
+
+    orb_cue = MographCue(
+        id="orb_1",
+        primitive="blurred_pull_quote",
+        layer="interstitial",
+        start=0.0,
+        end=2.0,
+        params={"variant": "aurora_title_card", "text": "IT'S NOT ABOUT *CONNECTING*", "accent_hex": "#F5C451"},
+    )
+    orb_f = renderer.render_cue_frame(orb_cue, 3, 30, 540, 960, 15.0)
+    assert int(orb_f[:, :, 3].max()) >= 230
+
+    sample_bgr = np.full((180, 320, 3), (40, 120, 210), dtype=np.uint8)
+    dive_cue = MographCue(
+        id="dive_live",
+        primitive="landing_page_card_dive",
+        layer="interstitial",
+        start=0.0,
+        end=2.0,
+        params={"title": "EXPLORER *PAGE*", "badge": "FEATURED", "rows": ["New people", "Climax", "Payoff"], "accent_hex": "#F5C451"},
+    )
+    dive_f = renderer.render_cue_frame(dive_cue, 14, 30, 540, 960, 15.0, context={"sample_frames": [sample_bgr]})
+    assert int(dive_f[:, :, 3].max()) >= 200
