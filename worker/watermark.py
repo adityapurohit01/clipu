@@ -9,10 +9,11 @@ from typing import Any
 
 import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 logger = logging.getLogger(__name__)
 
-# Supersample 3x for razor-sharp antialiased rounded edges, icon mark, and text
+# Supersample 3x for razor-sharp antialiased rounded edges, mascot mark, and typography
 _SCALE = 3
 _W = 172
 _H = 54
@@ -89,6 +90,35 @@ def sync_clipu_watermark_assets(src_png: Path | None = None) -> list[Path]:
     return synced
 
 
+def _find_mascot_logo_path() -> Path | None:
+    root = Path(__file__).resolve().parent.parent
+    for cand in (
+        root / "assets" / "branding" / "clipu_mascot.png",
+        root / "frontend" / "public" / "mascots" / "hero.webp",
+    ):
+        if cand.exists() and cand.stat().st_size > 256:
+            return cand
+    return None
+
+
+def _load_wordmark_font(size_px: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    root = Path(__file__).resolve().parent.parent
+    fonts_dir = root / "assets" / "fonts"
+    for fname in ("Poppins-Bold.ttf", "Montserrat-Bold.ttf", "Inter-Bold.ttf", "arialbd.ttf"):
+        fp = fonts_dir / fname
+        if fp.exists():
+            try:
+                return ImageFont.truetype(str(fp), size_px)
+            except Exception:
+                continue
+    try:
+        from worker.font_registry import load_pil_font
+
+        return load_pil_font("sans_bold", size_px, text="Clipu")
+    except Exception:
+        return ImageFont.load_default()
+
+
 def _fill_rounded_rect(
     canvas: np.ndarray,
     x0: int,
@@ -124,77 +154,102 @@ def _stroke_rounded_rect(
     cv2.ellipse(canvas, (x1 - r, y1 - r), (r, r), 0, 0, 90, bgra, thickness, lineType=cv2.LINE_AA)
 
 
-def ensure_clipu_watermark_png(output_path: Path | None = None) -> Path:
-    """Idempotently generate the official semi-transparent Clipu badge PNG (`172x54` BGRA)."""
+def ensure_clipu_watermark_png(output_path: Path | None = None, force: bool = False) -> Path:
+    """Idempotently generate the official semi-transparent Clipu mascot+wordmark badge PNG (`172x54` BGRA)."""
     target = output_path or (Path(__file__).resolve().parent.parent / "assets" / "branding" / "clipu_watermark.png")
-    if target.exists() and target.stat().st_size > 512:
+    if not force and target.exists() and target.stat().st_size > 512:
         if output_path is None:
             sync_clipu_watermark_assets(target)
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
     sw, sh = _W * _SCALE, _H * _SCALE
-    canvas = np.zeros((sh, sw, 4), dtype=np.uint8)
+    pil_canvas = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(pil_canvas)
 
-    # Outer frosted dark pill (#171614 @ ~75% alpha) with warm specular border
+    # Frosted dark pill (#171614 @ ~78% opacity) with crisp warm-white hairline border
     pad = 2 * _SCALE
-    _fill_rounded_rect(canvas, pad, pad, sw - pad, sh - pad, 14 * _SCALE, (20, 22, 23, 192))
-    _stroke_rounded_rect(canvas, pad, pad, sw - pad, sh - pad, 14 * _SCALE, (248, 251, 252, 70), max(2, _SCALE))
+    radius = 15 * _SCALE
+    draw.rounded_rectangle(
+        [pad, pad, sw - pad - 1, sh - pad - 1],
+        radius=radius,
+        fill=(23, 22, 20, 198),
+        outline=(252, 251, 248, 86),
+        width=max(2, int(1.2 * _SCALE)),
+    )
 
-    # Vermilion Clipu cinema-frame mark (#E54826 -> BGR (38, 72, 229))
+    mascot_path = _find_mascot_logo_path()
+    icon_box = 42 * _SCALE
     icon_x0 = 10 * _SCALE
-    icon_y0 = 9 * _SCALE
-    icon_sz = 36 * _SCALE
-    _fill_rounded_rect(
-        canvas,
-        icon_x0,
-        icon_y0,
-        icon_x0 + icon_sz,
-        icon_y0 + icon_sz,
-        9 * _SCALE,
-        (38, 72, 229, 245),
-    )
-    # Inner vertical 9:16 phone outline in warm white (#FCFBF8)
-    _stroke_rounded_rect(
-        canvas,
-        icon_x0 + 10 * _SCALE,
-        icon_y0 + 6 * _SCALE,
-        icon_x0 + icon_sz - 10 * _SCALE,
-        icon_y0 + icon_sz - 6 * _SCALE,
-        3 * _SCALE,
-        (248, 251, 252, 255),
-        max(2, int(2.2 * _SCALE)),
-    )
-    # Crisp centered play triangle
-    tri = np.array(
-        [
-            [icon_x0 + 15 * _SCALE, icon_y0 + 13 * _SCALE],
-            [icon_x0 + 15 * _SCALE, icon_y0 + 23 * _SCALE],
-            [icon_x0 + 23 * _SCALE, icon_y0 + 18 * _SCALE],
-        ],
-        dtype=np.int32,
-    )
-    cv2.fillPoly(canvas, [tri], (248, 251, 252, 255), lineType=cv2.LINE_AA)
+    icon_y0 = (sh - icon_box) // 2
 
-    # Crisp "CLIPU" wordmark in warm white
-    text_x = icon_x0 + icon_sz + 13 * _SCALE
-    text_y = 37 * _SCALE
-    cv2.putText(
-        canvas,
-        "CLIPU",
-        (text_x, text_y),
-        cv2.FONT_HERSHEY_DUPLEX,
-        1.05 * _SCALE,
-        (248, 251, 252, 245),
-        max(2, int(2.4 * _SCALE)),
-        cv2.LINE_AA,
-    )
+    if mascot_path is not None:
+        try:
+            with Image.open(mascot_path) as raw_m:
+                m_rgba = raw_m.convert("RGBA")
+                bbox = m_rgba.getbbox()
+                if bbox:
+                    m_rgba = m_rgba.crop(bbox)
+                mw, mh = m_rgba.size
+                scale_fit = min(icon_box / max(1, mw), icon_box / max(1, mh))
+                nw = max(1, int(round(mw * scale_fit)))
+                nh = max(1, int(round(mh * scale_fit)))
+                m_resized = m_rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+                px = icon_x0 + (icon_box - nw) // 2
+                py = (sh - nh) // 2
+                pil_canvas.alpha_composite(m_resized, (px, py))
+                right_of_icon = icon_x0 + icon_box + 5 * _SCALE
+        except Exception as exc:
+            logger.debug("Mascot logo composite failed (%s); falling back to vector mark", exc)
+            mascot_path = None
 
-    resized = cv2.resize(canvas, (_W, _H), interpolation=cv2.INTER_AREA)
-    ok = cv2.imwrite(str(target), resized)
-    if not ok:
+    if mascot_path is None:
+        # Geometric fallback mark if mascot file is absent
+        np_fb = cv2.cvtColor(np.array(pil_canvas), cv2.COLOR_RGBA2BGRA)
+        fb_sz = 36 * _SCALE
+        fb_y0 = (sh - fb_sz) // 2
+        _fill_rounded_rect(np_fb, icon_x0, fb_y0, icon_x0 + fb_sz, fb_y0 + fb_sz, 9 * _SCALE, (38, 72, 229, 245))
+        _stroke_rounded_rect(
+            np_fb,
+            icon_x0 + 10 * _SCALE,
+            fb_y0 + 6 * _SCALE,
+            icon_x0 + fb_sz - 10 * _SCALE,
+            fb_y0 + fb_sz - 6 * _SCALE,
+            3 * _SCALE,
+            (248, 251, 252, 255),
+            max(2, int(2.2 * _SCALE)),
+        )
+        tri = np.array(
+            [
+                [icon_x0 + 15 * _SCALE, fb_y0 + 13 * _SCALE],
+                [icon_x0 + 15 * _SCALE, fb_y0 + 23 * _SCALE],
+                [icon_x0 + 23 * _SCALE, fb_y0 + 18 * _SCALE],
+            ],
+            dtype=np.int32,
+        )
+        cv2.fillPoly(np_fb, [tri], (248, 251, 252, 255), lineType=cv2.LINE_AA)
+        pil_canvas = Image.fromarray(cv2.cvtColor(np_fb, cv2.COLOR_BGRA2RGBA), mode="RGBA")
+        draw = ImageDraw.Draw(pil_canvas)
+        right_of_icon = icon_x0 + fb_sz + 10 * _SCALE
+
+    # Render bold "Clipu" wordmark matching the app header typography
+    word_font = _load_wordmark_font(int(round(29.0 * _SCALE)))
+    word_text = "Clipu"
+    tb = draw.textbbox((0, 0), word_text, font=word_font)
+    tw = tb[2] - tb[0]
+    th = tb[3] - tb[1]
+    avail_right = sw - 11 * _SCALE
+    tx = right_of_icon + max(0, (avail_right - right_of_icon - tw) // 2) - tb[0]
+    ty = (sh - th) // 2 - tb[1] - int(0.5 * _SCALE)
+    # Subtle soft drop shadow for legibility + warm white wordmark (#FCFBF8)
+    draw.text((tx, ty + _SCALE), word_text, font=word_font, fill=(0, 0, 0, 120))
+    draw.text((tx, ty), word_text, font=word_font, fill=(252, 251, 248, 250))
+
+    resized = pil_canvas.resize((_W, _H), Image.Resampling.LANCZOS)
+    resized.save(target, format="PNG")
+    if not target.exists() or target.stat().st_size == 0:
         raise RuntimeError(f"Failed writing watermark PNG at {target}")
-    logger.info("Generated official Clipu watermark PNG at %s", target)
+    logger.info("Generated official Clipu mascot watermark PNG at %s", target)
     if output_path is None:
         sync_clipu_watermark_assets(target)
     return target
