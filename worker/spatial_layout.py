@@ -288,20 +288,16 @@ def _choose_smart_fg_coords(
 
         # Prefer clean lower safe-zone slots before placing directly below chin/beard
         lowest_face_y2 = max(fb[3] for fb in faces)
-        max_lower_y = max(safe_bot, min(int(safe.get("critical_bottom", 1500)) - 50, lowest_face_y2 + 115))
         lower_candidates = [
             1225,
             1240,
             1195,
             lowest_face_y2 + 95,
-            lowest_face_y2 + 125,
-            1360,
-            1420,
             1150,
             1085,
         ]
         for cand in lower_candidates:
-            c_clamped = max(safe_top, min(max_lower_y, int(cand)))
+            c_clamped = max(safe_top, min(safe_bot, int(cand)))
             if not _hits_faces(c_clamped, pad=72) and not _hits_blocked(c_clamped):
                 return center_x, c_clamped
 
@@ -319,9 +315,7 @@ def _choose_smart_fg_coords(
         if above_y >= 310 and not _hits_faces(above_y, pad=40) and not _hits_blocked(above_y):
             return center_x, min(safe_bot, above_y)
 
-        # Fallback: pick clean lower dialogue band clear of chin & HookBar/DepthBeat
-        if lowest_face_y2 >= 1120 and not _hits_blocked(max_lower_y):
-            return center_x, max_lower_y
+        # Fallback: pick clean lower dialogue band that never overlaps HookBar or DepthHero beats
         for fallback_low in (1220, 1185, 1145, 1080):
             if not _hits_blocked(fallback_low):
                 return center_x, fallback_low
@@ -477,7 +471,7 @@ def _choose_smart_hook_bar(
         early_faces = [
             z.face_box
             for seg in scene_layout_map.segments
-            if seg.start_sec < 8.0 and seg.layout != "SPLIT"
+            if seg.start_sec < 10.0 and seg.layout != "SPLIT"
             for z in seg.zones
         ]
         if early_faces:

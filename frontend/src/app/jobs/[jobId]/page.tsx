@@ -180,6 +180,7 @@ export default function JobStudioPage() {
 
   // Decoupled Live Interactive Drag-and-Slide Text Canvas & Deferred HD Bake
   const [interactiveEditMode, setInteractiveEditMode] = useState(false);
+  const [captionDragSyncMode, setCaptionDragSyncMode] = useState<"all" | "following" | "single">("all");
   const [selectedCue, setSelectedCue] = useState<{ id: string; kind: InteractiveItemKind } | null>(
     null
   );
@@ -415,6 +416,17 @@ export default function JobStudioPage() {
     setTimeout(() => setCopiedKey(null), 1600);
   }
 
+  function matchesFgSyncTarget(
+    cueId: string,
+    cueIdx: number,
+    targetId: string,
+    targetIdx: number
+  ): boolean {
+    if (captionDragSyncMode === "all") return true;
+    if (captionDragSyncMode === "following") return targetIdx >= 0 ? cueIdx >= targetIdx : cueId === targetId;
+    return cueId === targetId;
+  }
+
   function handleUpdateCuePosition(
     id: string,
     kind: InteractiveItemKind,
@@ -424,15 +436,18 @@ export default function JobStudioPage() {
     if (!textLayoutDraft) return;
     if (kind === "fg") {
       updateTextLayout(
-        (prev) =>
-          prev
-            ? {
-                ...prev,
-                foreground_cues: prev.foreground_cues.map((c) =>
-                  c.id === id ? { ...c, x_px: xPx, y_px: yPx, is_user_overridden: true } : c
-                ),
-              }
-            : prev,
+        (prev) => {
+          if (!prev) return prev;
+          const targetIdx = prev.foreground_cues.findIndex((c) => c.id === id);
+          return {
+            ...prev,
+            foreground_cues: prev.foreground_cues.map((c, idx) =>
+              matchesFgSyncTarget(c.id, idx, id, targetIdx)
+                ? { ...c, x_px: xPx, y_px: yPx, is_user_overridden: true }
+                : c
+            ),
+          };
+        },
         { isDragging: true }
       );
     } else if (kind === "depth") {
@@ -497,35 +512,37 @@ export default function JobStudioPage() {
   }) {
     if (!textLayoutDraft || !selectedCue) return;
     if (selectedCue.kind === "fg") {
-      updateTextLayout((prev) =>
-        prev
-          ? {
-              ...prev,
-              foreground_cues: prev.foreground_cues.map((c) => {
-                if (c.id !== selectedCue.id) return c;
-                if (patch.resetToAi) {
-                  return {
-                    ...c,
-                    x_px: c.ai_x_px,
-                    y_px: c.ai_y_px,
-                    scale: 1.0,
-                    rotation_deg: 0.0,
-                    is_user_overridden: false,
-                  };
-                }
-                return {
-                  ...c,
-                  ...(patch.scale !== undefined ? { scale: patch.scale } : {}),
-                  ...(patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
-                  ...(patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
-                  ...(patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
-                  ...(patch.lines !== undefined ? { lines: patch.lines } : {}),
-                  is_user_overridden: true,
-                };
-              }),
+      updateTextLayout((prev) => {
+        if (!prev) return prev;
+        const targetIdx = prev.foreground_cues.findIndex((c) => c.id === selectedCue.id);
+        return {
+          ...prev,
+          foreground_cues: prev.foreground_cues.map((c, idx) => {
+            const isExactTarget = c.id === selectedCue.id;
+            const isSyncTarget = matchesFgSyncTarget(c.id, idx, selectedCue.id, targetIdx);
+            if (!isExactTarget && !isSyncTarget) return c;
+            if (patch.resetToAi && isSyncTarget) {
+              return {
+                ...c,
+                x_px: c.ai_x_px,
+                y_px: c.ai_y_px,
+                scale: 1.0,
+                rotation_deg: 0.0,
+                is_user_overridden: false,
+              };
             }
-          : prev
-      );
+            return {
+              ...c,
+              ...(isExactTarget && patch.lines !== undefined ? { lines: patch.lines } : {}),
+              ...(isSyncTarget && patch.scale !== undefined ? { scale: patch.scale } : {}),
+              ...(isSyncTarget && patch.rotation_deg !== undefined ? { rotation_deg: patch.rotation_deg } : {}),
+              ...(isSyncTarget && patch.x_px !== undefined ? { x_px: patch.x_px } : {}),
+              ...(isSyncTarget && patch.y_px !== undefined ? { y_px: patch.y_px } : {}),
+              ...(isSyncTarget ? { is_user_overridden: true } : {}),
+            };
+          }),
+        };
+      });
     } else if (selectedCue.kind === "depth") {
       updateTextLayout((prev) =>
         prev
@@ -1367,7 +1384,25 @@ export default function JobStudioPage() {
               />
             </label>
           </div>
-          <div className="flex flex-wrap gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedCue?.kind === "fg" && (
+              <button
+                type="button"
+                onClick={() =>
+                  setCaptionDragSyncMode((m) =>
+                    m === "all" ? "following" : m === "following" ? "single" : "all"
+                  )
+                }
+                title="Choose whether dragging/scaling applies to all captions, from here onward, or just this cue"
+                className="min-h-[44px] lg:min-h-0 rounded-lg bg-[#168457]/25 border border-[#168457]/50 px-2.5 py-1 font-mono text-[10px] font-semibold text-[#86EFAC] hover:bg-[#168457]/40"
+              >
+                {captionDragSyncMode === "all"
+                  ? "Sync: All Captions"
+                  : captionDragSyncMode === "following"
+                    ? "Sync: From Here →"
+                    : "Sync: This Cue Only"}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => handleUpdateSelectedCueProps({ x_px: 540 })}

@@ -122,8 +122,8 @@ export function InteractiveStageOverlay({
     hookBar &&
       hookBar.enabled &&
       (hookBar.title || hookBar.kicker) &&
-      currentTime >= hookEffectiveStart - 0.01 &&
-      (hookBar.is_user_overridden || currentTime <= hookEffectiveStart + 5.0)
+      ((currentTime >= hookEffectiveStart - 0.01 && currentTime <= hookEffectiveStart + 3.8) ||
+        (interactiveEditMode && selectedItemId === "hook_bar"))
   );
 
   const progressPct =
@@ -334,7 +334,7 @@ export function InteractiveStageOverlay({
             top: `${(hookBar.y_px / 1920) * 100}%`,
             transform: `translate(-50%, -50%) scale(${hookBar.scale || 1}) rotate(${hookBar.rotation_deg || 0}deg)`,
           }}
-          className={`${interactiveEditMode ? "pointer-events-auto cursor-grab active:cursor-grabbing" : "pointer-events-none"} touch-none absolute max-w-[82%] select-none rounded-xl px-3 py-1.5 text-center shadow-lg transition-shadow ${
+          className={`${interactiveEditMode ? "pointer-events-auto cursor-grab active:cursor-grabbing" : "pointer-events-none"} touch-none absolute w-max max-w-[86%] select-none rounded-xl px-3 py-1.5 text-center shadow-lg transition-shadow ${
             hookBar.style === "vermilion_pill"
               ? "bg-[#E54826] text-[#FCFBF8]"
               : hookBar.style === "minimal_paper"
@@ -464,9 +464,9 @@ export function InteractiveStageOverlay({
                 top: `${(cue.y_px / 1920) * 100}%`,
                 transform: `translate(-50%, -50%) scale(${cue.scale || 1}) rotate(${cue.rotation_deg || 0}deg)`,
               }}
-              className={`${interactiveEditMode ? "pointer-events-auto cursor-grab active:cursor-grabbing" : "pointer-events-none"} touch-none absolute max-w-[82%] select-none rounded-xl px-2.5 py-1 text-center ${
+              className={`${interactiveEditMode ? "pointer-events-auto cursor-grab active:cursor-grabbing" : "pointer-events-none"} touch-none absolute w-max max-w-[86%] select-none rounded-xl px-2.5 py-1 text-center ${
                 selected
-                  ? "ring-2 ring-[#E54826] ring-offset-1 ring-offset-transparent"
+                  ? "z-[6] ring-2 ring-[#E54826] ring-offset-1 ring-offset-transparent"
                   : "hover:ring-1 hover:ring-white/50"
               }`}
             >

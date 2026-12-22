@@ -562,7 +562,7 @@ export function DepthPreviewPlayer({
                 hasWebglFrame ? "opacity-100" : "opacity-0"
               }`}
             />
-            <span className="pointer-events-none absolute top-2.5 left-2.5 z-[3] rounded-full bg-[#171614]/80 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#FEF08A] border border-white/10">
+            <span className="pointer-events-none absolute bottom-2.5 left-2.5 z-[3] rounded-full bg-[#171614]/80 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#FEF08A] border border-white/10">
               WebGL2 Live Depth{activeBeatText ? ` • ${activeBeatText}` : ""}
             </span>
           </>

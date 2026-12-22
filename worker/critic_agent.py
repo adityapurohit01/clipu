@@ -397,22 +397,22 @@ def _apply_bounded_nudges(
                 early_faces = [
                     z.face_box
                     for seg in s_map.segments
-                    if seg.start_sec < 8.0 and seg.layout != "SPLIT"
+                    if seg.start_sec < 12.0 and seg.layout != "SPLIT"
                     for z in seg.zones
                 ]
                 if early_faces:
                     for fb in early_faces:
                         fh = max(60, fb[3] - fb[1])
                         crown_y = fb[1] - 0.30 * fh
-                        if (crown_y - 30) <= cand_y <= (fb[3] + 40):
+                        if (crown_y - 30) <= cand_y <= (fb[3] + 50):
                             # Never push HookBar ONTO head/face; move clear ABOVE crown, or keep out of face band
                             above = int(round(crown_y - 55))
                             if above >= int(safe["critical_top"]) + 40:
                                 cand_y = above
-                            elif old_y < crown_y - 25 or old_y > fb[3] + 40:
+                            elif old_y < crown_y - 25 or old_y > fb[3] + 50:
                                 cand_y = old_y
                             else:
-                                tl.hook_bar.enabled = False
+                                cand_y = old_y if old_y <= 340 else int(safe["critical_top"]) + 60
                             break
             tl.hook_bar.x_px = cand_x
             tl.hook_bar.y_px = cand_y
