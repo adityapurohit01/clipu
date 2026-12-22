@@ -191,6 +191,7 @@ export default function JobStudioPage() {
   const [approvalNeedsMatte, setApprovalNeedsMatte] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const syncedApprovalClipRef = useRef<string>("");
   const [isMuted, setIsMuted] = useState(false);
 
   useEffect(() => {
@@ -308,6 +309,21 @@ export default function JobStudioPage() {
     updateManifest,
     updateHeroBeats,
   } = studioState;
+
+  // Sync Words & Scenes approval rows when switching clips (must execute unconditionally before early returns)
+  useEffect(() => {
+    const cid = selectedClip?.clip_id || "";
+    if (!cid) {
+      syncedApprovalClipRef.current = "";
+      setApprovalRows([]);
+      setApprovalNeedsMatte(false);
+      return;
+    }
+    if (syncedApprovalClipRef.current === cid) return;
+    syncedApprovalClipRef.current = cid;
+    setApprovalRows(selectedClip?.approval_table || []);
+    setApprovalNeedsMatte(false);
+  }, [selectedClip]);
 
   useEffect(() => {
     if (nlePollTimerRef.current) {
@@ -1473,16 +1489,6 @@ export default function JobStudioPage() {
       )}
     </div>
   );
-
-  // Sync Words & Scenes approval rows when switching clips
-  const syncedApprovalClipRef = useRef<string>("");
-  useEffect(() => {
-    const cid = selectedClip?.clip_id || "";
-    if (!cid || syncedApprovalClipRef.current === cid) return;
-    syncedApprovalClipRef.current = cid;
-    setApprovalRows(selectedClip?.approval_table || []);
-    setApprovalNeedsMatte(false);
-  }, [selectedClip]);
 
   // Shared Editorial Brain: Critic Pill, Disable Teaser, & Pre-Bake Words & Scenes Approval Table
   const editorialSection = selectedClip && (
