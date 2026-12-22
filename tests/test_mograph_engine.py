@@ -94,6 +94,15 @@ def test_burst_filter_expr_and_qtrle_overlay_encode(tmp_path: Path) -> None:
 
 
 def test_mograph_text_layout_drag_override_and_rss_memory() -> None:
+    import os
+    try:
+        import psutil
+        proc = psutil.Process(os.getpid())
+        rss_before = proc.memory_info().rss / (1024 * 1024)
+    except ImportError:
+        proc = None
+        rss_before = 0.0
+
     renderer = MographSceneRenderer()
     cue = MographCue(
         id="db_001",
@@ -109,14 +118,10 @@ def test_mograph_text_layout_drag_override_and_rss_memory() -> None:
     fb = renderer.render_cue_frame(cue, 15, 30, 540, 960, 30.0, context=ctx_b)
     assert not np.array_equal(fa, fb)
 
-    # Check peak RSS stays well below 500 MB
-    import os
-    try:
-        import psutil
-        rss_mb = psutil.Process(os.getpid()).memory_info().rss / (1024 * 1024)
-        assert rss_mb < 500.0
-    except ImportError:
-        pass
+    if proc is not None:
+        rss_mb = proc.memory_info().rss / (1024 * 1024)
+        assert (rss_mb - rss_before) < 200.0
+        assert rss_mb < 600.0
 
 
 def test_stopword_filtering_and_nonempty_dive_and_ambient_contrast() -> None:

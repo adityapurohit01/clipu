@@ -655,3 +655,99 @@ def test_minority_split_cutaway_preserves_top_progressbar_and_track_mograph(tmp_
     ass_txt = ass_path.read_text(encoding="utf-8")
     assert r"\pos(120,108)" in ass_txt
     assert r"\pos(120,957)" not in ass_txt
+
+
+def test_music_genre_bans_ui_cards_hookbar_face_nudge_and_pullquote_dedup(tmp_path: Path) -> None:
+    """Verify music genre strips SaaS UI cards, Critic won't shove HookBar onto faces, and pull quotes suppress double captions."""
+    from worker.critic_agent import _apply_bounded_nudges
+    from worker.editorial_agents import _deterministic_rhythm_plan
+    from worker.editorial_orchestrator import _enforce_edl_invariants
+    from worker.manifest import HookBarLayout
+    from worker.mograph_engine import MographSceneRenderer
+    from worker.spatial_layout import compute_smart_text_layout
+
+    man = _sample_manifest(clip_id="c_mus_vis", job_id="j_mus_vis", dur=16.0, has_headroom=True, layout="TRACK")
+    look = resolve_look_preset("aurora")
+
+    # 1. RhythmPlanner & Showrunner strip SaaS UI primitives on music videos
+    det = _deterministic_rhythm_plan(
+        words=[CaptionWord(id=f"w{i}", word=f"lyric{i}", start=i * 0.5, end=(i + 1) * 0.5) for i in range(20)],
+        clip_duration=16.0,
+        look=look,
+        climax_ts=12.0,
+        genre="music",
+    )
+    ui_prims = {"landing_page_card_dive", "typing_search_bar", "checklist_and_rolling_numbers", "cursor_button_click", "trend_line_cutaway"}
+    assert all(c.primitive not in ui_prims for c in det.mograph_cues)
+
+    edl = ClipEDL(
+        clip_id="c_mus_vis",
+        job_id="j_mus_vis",
+        genre="music",
+        duration_sec=16.0,
+        look_preset="aurora",
+        hook_plan=HookPlan(hook_mode="straight_cold_open", hook_bar_text="Pure Vibe"),
+        mograph_cues=[
+            MographCue(id="mg_ui", primitive="landing_page_card_dive", layer="interstitial", start=4.0, end=7.0, params={"title": "Dashboard"}),
+            MographCue(id="mg_pq", primitive="blurred_pull_quote", layer="interstitial", start=8.0, end=11.0, params={"text": "Heartbeats echo loudest"}),
+            MographCue(id="mg_bh", primitive="behind_head_word", layer="behind_head", start=0.4, end=2.8, params={"text": "VIBE"}),
+        ],
+    )
+    edl = _enforce_edl_invariants(edl=edl, look=look, manifest=man, scene_layout_map=None)
+    assert all(c.primitive != "landing_page_card_dive" for c in edl.mograph_cues)
+    assert any(c.primitive == "blurred_pull_quote" for c in edl.mograph_cues)
+
+    # 2. Blurred pull quote suppresses overlapping ASS foreground caption pills so text isn't duplicated
+    man.captions.template_overrides = {
+        "look_caption_family": "aurora_gold_pill",
+        "mograph_cues": [c.model_dump() for c in edl.mograph_cues],
+    }
+    man.captions.words = [
+        CaptionWord(id="w1", word="Before", start=0.5, end=1.2),
+        CaptionWord(id="w2", word="Beat", start=1.3, end=2.0),
+        CaptionWord(id="w3", word="Echo", start=8.5, end=9.3),
+        CaptionWord(id="w4", word="Loud", start=9.4, end=10.2),
+    ]
+    smap = SceneLayoutMap(
+        segments=[
+            SceneLayoutSegment(
+                shot_id="s1",
+                start_sec=0.0,
+                end_sec=16.0,
+                layout="TRACK",
+                person_count=1,
+                zones=[ScenePersonZone(slot="primary", face_box=[320, 380, 740, 820], torso_box=[180, 820, 900, 1750])],
+            )
+        ]
+    )
+    man.scene_layout_map = smap
+    man.text_layout = compute_smart_text_layout(manifest=man, scene_layout_map=smap)
+    ass_p = tmp_path / "mus_pq.ass"
+    generate_ass_subtitles(man, ass_p, watermark=False)
+    ass_txt = ass_p.read_text(encoding="utf-8")
+    assert "BEFORE" in ass_txt
+    assert "ECHO" not in ass_txt
+
+    # 3. Critic _apply_bounded_nudges must NOT shove HookBar down onto face crown/eyes [248..820]
+    man.text_layout.hook_bar = HookBarLayout(enabled=True, kicker="SCENE", title="Pure Vibe", x_px=504, y_px=202)
+    applied: list[dict] = []
+    _apply_bounded_nudges(
+        manifest=man,
+        nudges=[{"target": "hook_bar", "dx_px": 0, "dy_px": 120}],
+        applied_out=applied,
+    )
+    assert man.text_layout.hook_bar.y_px <= 230
+
+    # 4. Behind-head word anchors safely above face crown without crossing top progress bar
+    renderer = MographSceneRenderer()
+    fr = renderer.render_cue_frame(
+        MographCue(id="mg_bh", primitive="behind_head_word", layer="behind_head", start=0.4, end=2.8, params={"text": "VIBE", "style": "cream_gold_rise"}),
+        frame_idx=5,
+        total_frames=10,
+        width=1080,
+        height=1920,
+        fps=30.0,
+        context={"scene_layout_map": smap},
+    )
+    assert fr.shape == (1920, 1080, 4)
+    assert int(fr[:, :, 3].max()) > 150

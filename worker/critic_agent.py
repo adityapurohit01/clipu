@@ -363,10 +363,36 @@ def _apply_bounded_nudges(
             continue
 
         if target == "hook_bar" and tl.hook_bar is not None and not tl.hook_bar.is_user_overridden:
-            tl.hook_bar.x_px = max(safe["left"] + 80, min(safe["right"] - 80, int(tl.hook_bar.x_px + dx)))
-            tl.hook_bar.y_px = max(safe["top"], min(safe["bottom"] - 60, int(tl.hook_bar.y_px + dy)))
-            if applied_out is not None:
-                applied_out.append({"target": "hook_bar", "dx_px": dx, "dy_px": dy})
+            old_x, old_y = int(tl.hook_bar.x_px), int(tl.hook_bar.y_px)
+            cand_x = max(safe["left"] + 80, min(safe["right"] - 80, old_x + dx))
+            cand_y = max(int(safe["critical_top"]) + 40, min(safe["bottom"] - 60, old_y + dy))
+            s_map = getattr(manifest, "scene_layout_map", None)
+            if s_map and getattr(s_map, "segments", None):
+                early_faces = [
+                    z.face_box
+                    for seg in s_map.segments
+                    if seg.start_sec < 8.0 and seg.layout != "SPLIT"
+                    for z in seg.zones
+                ]
+                if early_faces:
+                    for fb in early_faces:
+                        fh = max(60, fb[3] - fb[1])
+                        crown_y = fb[1] - 0.30 * fh
+                        if (crown_y - 30) <= cand_y <= (fb[3] + 40):
+                            # Never push HookBar ONTO head/face; move clear ABOVE crown, or keep out of face band
+                            above = int(round(crown_y - 55))
+                            if above >= int(safe["critical_top"]) + 40:
+                                cand_y = above
+                            elif old_y < crown_y - 25 or old_y > fb[3] + 40:
+                                cand_y = old_y
+                            else:
+                                tl.hook_bar.enabled = False
+                            break
+            tl.hook_bar.x_px = cand_x
+            tl.hook_bar.y_px = cand_y
+            actual_dy = int(cand_y - old_y)
+            if applied_out is not None and (dx != 0 or actual_dy != 0 or not tl.hook_bar.enabled):
+                applied_out.append({"target": "hook_bar", "dx_px": dx, "dy_px": actual_dy})
         elif target == "captions":
             touched = 0
             for fc in tl.foreground_cues:

@@ -465,6 +465,7 @@ def _choose_smart_hook_bar(
     first_layout = first_seg.layout if first_seg else (manifest.shots[0].layout if manifest.shots else "TRACK")
     y_px = 820 if first_layout == "SPLIT" else 310
     opening_depth_y = next((int(db.y_px) for db in depth_cues if db.start_sec < 3.5), None)
+    is_music_mv = bool((manifest.captions.template_overrides or {}).get("is_music_video")) or (manifest.arc_type == "music")
     if scene_layout_map and scene_layout_map.segments and first_layout != "SPLIT":
         early_faces = [
             z.face_box
@@ -475,10 +476,12 @@ def _choose_smart_hook_bar(
         if early_faces:
             # Reserve ~30% above eyebrow box for hair/crown; NEVER drop HookBar over chin/mic when top headroom exists
             min_crown_y = min(fb[1] - 0.30 * max(40, fb[3] - fb[1]) for fb in early_faces)
-            top_candidate = max(195, int(round(min_crown_y - 55)))
-            top_clear = (min_crown_y - 55) >= 195
+            top_candidate = max(175, int(round(min_crown_y - 60)))
+            top_clear = (min_crown_y - 60) >= 175
             if top_clear:
                 y_px = min(310, top_candidate)
+            elif is_music_mv:
+                return HookBarLayout(enabled=False, kicker="", title="", x_px=540, y_px=330)
             else:
                 # Tight close-up with no top headroom: anchor cleanly in pre-caption lower safe band (above y=1215 captions)
                 y_px = 965
@@ -636,10 +639,13 @@ def compute_smart_text_layout(
             if variant:
                 seg_ov["variant"] = variant
             tpl = resolve_template_for_clip(tpl_id, manifest.captions.preset, seg_ov)
-            raw_lines = _split_words_into_lines(seg_words, max_words_per_line=tpl.max_words_per_line)
+            look_fam = str(overrides.get("look_caption_family") or "").strip().lower()
+            is_sleek_pill_look = look_fam in ("aurora_gold_pill", "wine_peach_gold_karaoke", "eclipse_dark_plate_wipe")
+            eff_max_w = 3 if is_sleek_pill_look else tpl.max_words_per_line
+            raw_lines = _split_words_into_lines(seg_words, max_words_per_line=eff_max_w)
 
-            # Group 1 or 2 visual lines per interactive cue
-            step = max(1, min(2, int(tpl.max_lines or 2)))
+            # Group 1 sleek line for pill signature looks, else 1-2 visual lines per interactive cue
+            step = 1 if is_sleek_pill_look else max(1, min(2, int(tpl.max_lines or 2)))
             idx = 0
             while idx < len(raw_lines):
                 chunk_lines = raw_lines[idx : idx + step]

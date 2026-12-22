@@ -237,8 +237,9 @@ def _paste_center(
     canvas.alpha_composite(p, dest=(max(-p.width + 2, x0), max(-p.height + 2, y0)))
 
 
-def _resolve_cue_override(cue: MographCue, context: dict[str, Any], default_x: int, default_y: int) -> tuple[int, int, float]:
-    """Honor user-dragged (x, y, scale) from text_layout_json if present."""
+def _resolve_cue_override(cue: MographCue, context: dict[str, Any], default_x: int, default_y: int) -> tuple[int, int, float, bool]:
+    """Honor user-dragged (x, y, scale) from text_layout_json if present; also report explicit override."""
+    has_override = ("x_px" in cue.params) or ("y_px" in cue.params)
     x = int(cue.params.get("x_px", default_x))
     y = int(cue.params.get("y_px", default_y))
     sc = float(cue.params.get("scale", 1.0) or 1.0)
@@ -252,8 +253,82 @@ def _resolve_cue_override(cue: MographCue, context: dict[str, Any], default_x: i
                 x = int(tb.get("x_px", x) if isinstance(tb, dict) else getattr(tb, "x_px", x))
                 y = int(tb.get("y_px", y) if isinstance(tb, dict) else getattr(tb, "y_px", y))
                 sc = float(tb.get("scale", sc) if isinstance(tb, dict) else getattr(tb, "scale", sc))
+                is_uo = tb.get("is_user_overridden", False) if isinstance(tb, dict) else getattr(tb, "is_user_overridden", False)
+                if is_uo:
+                    has_override = True
                 break
-    return x, y, max(0.4, min(2.2, sc))
+    return x, y, max(0.4, min(2.2, sc)), has_override
+
+
+def _active_face_box(context: dict[str, Any], t_sec: float, w: int, h: int) -> tuple[int, int, int, int] | None:
+    """Return primary (fx1, fy1, fx2, fy2) scaled to (w, h) from SceneLayoutMap at t_sec, if present."""
+    s_map = context.get("scene_layout_map")
+    if s_map is None:
+        return None
+    segs = getattr(s_map, "segments", None) if not isinstance(s_map, dict) else s_map.get("segments", [])
+    if not segs:
+        return None
+    canvas_info = getattr(s_map, "canvas", None) if not isinstance(s_map, dict) else s_map.get("canvas", {})
+    ref_w = max(1, int((canvas_info or {}).get("width", 1080) if isinstance(canvas_info, dict) else 1080))
+    ref_h = max(1, int((canvas_info or {}).get("height", 1920) if isinstance(canvas_info, dict) else 1920))
+
+    match_seg = None
+    for seg in segs:
+        s0 = float(seg.get("start_sec", 0.0) if isinstance(seg, dict) else getattr(seg, "start_sec", 0.0))
+        s1 = float(seg.get("end_sec", 0.0) if isinstance(seg, dict) else getattr(seg, "end_sec", 0.0))
+        if s0 <= t_sec <= s1:
+            match_seg = seg
+            break
+    if match_seg is None:
+        return None
+    zones = match_seg.get("zones", []) if isinstance(match_seg, dict) else getattr(match_seg, "zones", [])
+    if not zones:
+        return None
+    fb = zones[0].get("face_box", None) if isinstance(zones[0], dict) else getattr(zones[0], "face_box", None)
+    if not fb or len(fb) < 4:
+        return None
+    sx = w / float(ref_w)
+    sy = h / float(ref_h)
+    fx1, fy1, fx2, fy2 = int(round(fb[0] * sx)), int(round(fb[1] * sy)), int(round(fb[2] * sx)), int(round(fb[3] * sy))
+    if fx2 <= fx1 or fy2 <= fy1:
+        return None
+    return (fx1, fy1, fx2, fy2)
+
+
+def _face_safe_card_y(
+    w: int,
+    h: int,
+    default_cy: int,
+    box_h: int,
+    context: dict[str, Any],
+    t_sec: float,
+    has_override: bool,
+) -> int:
+    """Shift foreground card out of active face band when no user override exists."""
+    if has_override:
+        return default_cy
+    fb = _active_face_box(context, t_sec, w, h)
+    if fb is None:
+        return default_cy
+    _, fy1, _, fy2 = fb
+    top_edge = default_cy - box_h // 2
+    bot_edge = default_cy + box_h // 2
+    # Check intersection with protected face band [fy1 - 0.20*fh, fy2 + 24]
+    face_h = max(60, fy2 - fy1)
+    prot_top = max(0, int(fy1 - 0.20 * face_h))
+    prot_bot = fy2 + 24
+    if bot_edge < prot_top or top_edge > prot_bot:
+        return default_cy
+    safe = canvas_safe_rect(w, h)
+    # Try docking below chin while staying clear above lower captions
+    below_y = prot_bot + box_h // 2 + 18
+    if below_y + box_h // 2 <= int(h * 0.62):
+        return below_y
+    # Otherwise try clear top band above hair
+    above_y = prot_top - box_h // 2 - 14
+    if above_y - box_h // 2 >= int(safe["critical_top"]) + 10:
+        return above_y
+    return default_cy
 
 
 # --- 14 Procedural Primitive Renderers ---
@@ -272,7 +347,19 @@ def _draw_behind_head_word(
     text = str(cue.params.get("text") or "IMPACT").strip()
     style = str(cue.params.get("style") or "cream_gold_rise")
     accent = str(cue.params.get("accent_hex") or "#F5C451")
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(round(h * 0.27)))
+    def_cx = safe["center_x"]
+    def_cy = max(int(safe["progress_y_default"]) + int(h * 0.085), int(round(h * 0.21)))
+    fb = _active_face_box(context, cue.start + t_local, w, h)
+    if fb is not None:
+        fx1, fy1, fx2, fy2 = fb
+        face_h = max(80, fy2 - fy1)
+        crown_y = fy1 - 0.24 * face_h
+        def_cx = max(safe["left"] + 160, min(safe["right"] - 160, (fx1 + fx2) // 2))
+        def_cy = max(
+            int(safe["progress_y_default"]) + int(h * 0.085),
+            min(int(h * 0.34), int(round(crown_y - 0.02 * h))),
+        )
+    cx, cy, sc, _ = _resolve_cue_override(cue, context, def_cx, def_cy)
 
     # Optional 3-photo opening zoom-out (Billboard)
     photos = list(cue.params.get("opening_photo_paths") or context.get("opening_photo_paths") or [])
@@ -292,7 +379,7 @@ def _draw_behind_head_word(
                 pim = Image.new("RGBA", (card_w, card_h), hex_to_rgba(accent, 190))
             _paste_center(canvas, pim, cx + px_off, py, opacity=max(0.0, 1.0 - p_prog * 0.9))
 
-    base_fs = int(round(min(w, h) * 0.16 * sc))
+    base_fs = int(round(min(w, h) * 0.145 * sc))
     if style == "cobalt_slam_marquee_drift":
         pop = overshoot_back(min(1.0, u / 0.22))
         dx = int(round(-w * 0.14 * u))
@@ -332,16 +419,17 @@ def _draw_behind_head_word(
         )
         _paste_center(canvas, plate, cx, cy, scale=0.85 + 0.15 * pop, opacity=0.96)
     else:
-        # cream_gold_rise
+        # cream_gold_rise: luminous warm gold/cream so text reads crisply behind dark hair/walls
         rise = ease_out_cubic(min(1.0, u / 0.30))
-        dy = int(round((1.0 - rise) * 48))
+        dy = int(round((1.0 - rise) * 42))
+        fill_hex = "#F5C451" if accent.upper() in ("#D97706", "#B45309") else accent
         plate = render_text_plate_rgba(
             text.upper(),
             base_fs,
-            accent,
+            fill_hex,
             role="display",
             outline_hex="#14110B",
-            outline_px=5,
+            outline_px=6,
             max_width=int(w * 0.88),
         )
         _paste_center(canvas, plate, cx, cy + dy, scale=0.94 + 0.06 * rise, opacity=min(1.0, rise * 1.15))
@@ -351,7 +439,7 @@ def _draw_frosted_glass_card(
     canvas: Image.Image,
     cue: MographCue,
     u: float,
-    _t_local: float,
+    t_local: float,
     w: int,
     h: int,
     context: dict[str, Any],
@@ -362,7 +450,7 @@ def _draw_frosted_glass_card(
     title = str(cue.params.get("title") or cue.params.get("text") or "KEY SIGNAL")
     rows = list(cue.params.get("rows") or [title, "Verified insight", "High retention beat"])
     pop = ease_out_cubic(min(1.0, u / 0.3))
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(round(h * 0.36)))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(round(h * 0.36)))
 
     if variant == "spiral_cutaway":
         # Full abstract cutaway scene: violet gradient + glowing orbs + cream cards joined by light beam
@@ -386,6 +474,8 @@ def _draw_frosted_glass_card(
 
     card_w = int(round(min(safe["max_text_width"], w * 0.62) * sc))
     card_h = int(round((card_w * 1.45 if variant == "wine_phone" else card_w * 0.58)))
+    if cue.layer == "foreground":
+        cy = _face_safe_card_y(w, h, cy, card_h, context, cue.start + t_local, has_ov)
     card = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(card)
     bg_alpha = int(205 * pop)
@@ -433,8 +523,8 @@ def _draw_blurred_pull_quote(
         canvas.alpha_composite(card)
         return
 
-    # Frosted/blurred snapshot backdrop + bold quote + accent bar
-    overlay = Image.new("RGBA", (w, h), (14, 12, 10, int(175 * pop)))
+    # Frosted/blurred editorial vignette backdrop + bold quote + accent bar
+    overlay = Image.new("RGBA", (w, h), (14, 12, 10, int(218 * pop)))
     box_w = int(safe["max_text_width"] * 0.92)
     pl = render_text_plate_rgba(
         f'"{quote}"',
@@ -445,9 +535,9 @@ def _draw_blurred_pull_quote(
     )
     box_h = max(int(h * 0.16), pl.height + 76)
     bx0 = safe["center_x"] - box_w // 2
-    by0 = int(h * 0.38) - box_h // 2 + int(h * 0.08)
+    by0 = int(h * 0.44) - box_h // 2
     draw = ImageDraw.Draw(overlay)
-    draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=24, fill=(24, 20, 16, int(222 * pop)), outline=hex_to_rgba(accent, 215), width=3)
+    draw.rounded_rectangle([bx0, by0, bx0 + box_w, by0 + box_h], radius=24, fill=(24, 20, 16, int(238 * pop)), outline=hex_to_rgba(accent, 225), width=3)
     draw.rounded_rectangle([bx0 + 24, by0 + 26, bx0 + 34, by0 + box_h - 26], radius=4, fill=hex_to_rgba(accent, 255))
     _paste_center(overlay, pl, safe["center_x"] + 12, by0 + box_h // 2, opacity=pop)
     canvas.alpha_composite(overlay)
@@ -462,7 +552,7 @@ def _draw_landing_page_card_dive(
     h: int,
     context: dict[str, Any],
 ) -> None:
-    """3D perspective card/page fly-over using OpenCV warpPerspective."""
+    """3D perspective card/page fly-over as a true frosted cutaway (never blocking sharp eyes underneath)."""
     variant = str(cue.params.get("variant") or "aurora_dive")
     accent = str(cue.params.get("accent_hex") or "#F5C451")
     title = str(cue.params.get("title") or cue.params.get("text") or "CASE STUDY")
@@ -472,27 +562,31 @@ def _draw_landing_page_card_dive(
         if str(r).strip()
     ][:3]
     prog = ease_out_cubic(u)
+    fade = 1.0 - max(0.0, (u - 0.78) / 0.22)
 
-    pw, ph = int(w * 0.64), int(h * 0.30)
-    page = Image.new("RGBA", (pw, ph), (16, 20, 28, 228))
+    # Full-frame frosted cutaway backdrop so the card reads as an intentional editorial cutaway
+    backdrop = Image.new("RGBA", (w, h), (12, 14, 20, int(212 * min(1.0, prog * 2.2) * fade)))
+    canvas.alpha_composite(backdrop)
+
+    pw, ph = int(w * 0.64), int(h * 0.28)
+    page = Image.new("RGBA", (pw, ph), (18, 22, 32, 245))
     draw = ImageDraw.Draw(page)
-    draw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=24, outline=hex_to_rgba(accent, 235), width=4)
-    draw.rectangle([0, 0, pw, 54], fill=hex_to_rgba(accent, 230))
+    draw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=24, outline=hex_to_rgba(accent, 240), width=4)
+    draw.rectangle([0, 0, pw, 54], fill=hex_to_rgba(accent, 240))
     row_slot = int((ph - 84) / max(1, len(rows)))
     for i, r_txt in enumerate(rows):
         yy = 74 + i * row_slot
         bh_row = max(46, row_slot - 16)
-        draw.rounded_rectangle([26, yy, pw - 26, yy + bh_row], radius=14, fill=(36, 42, 56, 235), outline=hex_to_rgba(accent, 90), width=2)
+        draw.rounded_rectangle([26, yy, pw - 26, yy + bh_row], radius=14, fill=(36, 42, 56, 242), outline=hex_to_rgba(accent, 110), width=2)
         r_pl = render_text_plate_rgba(r_txt, max(28, int(pw * 0.052)), "#F9FAFB", role="sans_bold", max_width=pw - 76)
         _paste_center(page, r_pl, pw // 2, yy + bh_row // 2)
     pl = render_text_plate_rgba(title, max(28, int(pw * 0.055)), "#111111", role="sans_bold", max_width=pw - 60)
     _paste_center(page, pl, pw // 2, 27)
 
-    # Position card in clean upper-mid canvas band so lower captions remain completely clear
     src_pts = np.float32([[0, 0], [pw, 0], [pw, ph], [0, ph]])
     tilt = int(round(pw * 0.14 * (1.0 - prog)))
-    cx, cy = w // 2, int(h * (0.31 - 0.04 * prog))
-    sc = 0.78 + 0.24 * prog
+    cx, cy = w // 2, int(h * (0.45 - 0.04 * prog))
+    sc = 0.78 + 0.22 * prog
     dw, dh = int(pw * sc), int(ph * sc)
     x0, y0 = cx - dw // 2, cy - dh // 2
     dst_pts = np.float32([
@@ -503,7 +597,6 @@ def _draw_landing_page_card_dive(
     ])
     mat = cv2.getPerspectiveTransform(src_pts, dst_pts)
     warped = cv2.warpPerspective(np.array(page), mat, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0, 0))
-    fade = 1.0 - max(0.0, (u - 0.78) / 0.22)
     if fade < 0.99:
         warped[:, :, 3] = (warped[:, :, 3].astype(np.float32) * fade).astype(np.uint8)
     canvas.alpha_composite(Image.fromarray(warped))
@@ -521,8 +614,16 @@ def _draw_behind_head_ambient_gfx(
     safe = canvas_safe_rect(w, h)
     subtype = str(cue.params.get("subtype") or "rings")
     accent = str(cue.params.get("accent_hex") or "#F5C451")
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.28))
-    r_base = int(round(min(w, h) * 0.28 * sc))
+    def_cx = safe["center_x"]
+    def_cy = int(h * 0.28)
+    fb = _active_face_box(context, cue.start + t_local, w, h)
+    if fb is not None:
+        fx1, fy1, fx2, fy2 = fb
+        face_h = max(80, fy2 - fy1)
+        def_cx = max(safe["left"] + 120, min(safe["right"] - 120, (fx1 + fx2) // 2))
+        def_cy = max(int(safe["critical_top"]) + 115, min(int(h * 0.45), int(round(fy1 + 0.14 * face_h))))
+    cx, cy, sc, _ = _resolve_cue_override(cue, context, def_cx, def_cy)
+    r_base = int(round(min(w, h) * 0.30 * sc))
     draw = ImageDraw.Draw(canvas)
     col = hex_to_rgba(accent, 235)
     col_soft = hex_to_rgba(accent, 145)
@@ -592,9 +693,10 @@ def _draw_typing_search_bar(
     safe = canvas_safe_rect(w, h)
     query = str(cue.params.get("text") or "how does this work?").strip()
     accent = str(cue.params.get("accent_hex") or "#E5E7EB")
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.32))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.32))
     bar_w = int(min(safe["max_text_width"], w * 0.74) * sc)
     bar_h = max(68, int(round(82 * sc)))
+    cy = _face_safe_card_y(w, h, cy, bar_h, context, cue.start + t_local, has_ov)
     x0, y0 = cx - bar_w // 2, cy - bar_h // 2
     draw = ImageDraw.Draw(canvas)
     draw.rounded_rectangle([x0, y0, x0 + bar_w, y0 + bar_h], radius=bar_h // 2, fill=(22, 22, 28, 225), outline=hex_to_rgba(accent, 220), width=3)
@@ -660,7 +762,8 @@ def _draw_gold_orb_card_fan(
     safe = canvas_safe_rect(w, h)
     accent = str(cue.params.get("accent_hex") or "#F5C451")
     cards = list(cue.params.get("cards") or ["HOOK", "STORY", "PROOF", "PAYOFF"])[:6]
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.38))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.38))
+    cy = _face_safe_card_y(w, h, cy, int(220 * sc), context, cue.start + t_local, has_ov)
     fan = ease_out_cubic(min(1.0, u / 0.45))
 
     draw = ImageDraw.Draw(canvas)
@@ -684,7 +787,7 @@ def _draw_cursor_button_click(
     canvas: Image.Image,
     cue: MographCue,
     u: float,
-    _t_local: float,
+    t_local: float,
     w: int,
     h: int,
     context: dict[str, Any],
@@ -692,8 +795,9 @@ def _draw_cursor_button_click(
     safe = canvas_safe_rect(w, h)
     label = str(cue.params.get("text") or "WATCH NOW").strip()
     accent = str(cue.params.get("accent_hex") or "#7C3AED")
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.42))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.42))
     bw, bh = int(340 * sc), int(84 * sc)
+    cy = _face_safe_card_y(w, h, cy, bh, context, cue.start + t_local, has_ov)
     click_u = clamp01((u - 0.35) / 0.25)
     press_sc = 0.92 if (0.35 <= u <= 0.55) else 1.0
 
@@ -721,7 +825,7 @@ def _draw_checklist_and_rolling_numbers(
     canvas: Image.Image,
     cue: MographCue,
     u: float,
-    _t_local: float,
+    t_local: float,
     w: int,
     h: int,
     context: dict[str, Any],
@@ -734,9 +838,10 @@ def _draw_checklist_and_rolling_numbers(
         or ["Step 1: Hook", "Step 2: Proof", "Step 3: Payoff"]
     )[:4]
     target_num = int(cue.params.get("target_number") or 0)
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.34))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.34))
     cw = int(min(safe["max_text_width"], w * 0.72) * sc)
     ch_box = int((74 * len(items) + (70 if target_num > 0 else 28)) * sc)
+    cy = _face_safe_card_y(w, h, cy, ch_box, context, cue.start + t_local, has_ov)
     x0, y0 = cx - cw // 2, cy - ch_box // 2
 
     draw = ImageDraw.Draw(canvas)
@@ -763,7 +868,7 @@ def _draw_chat_phone_avatar_card(
     canvas: Image.Image,
     cue: MographCue,
     u: float,
-    _t_local: float,
+    t_local: float,
     w: int,
     h: int,
     context: dict[str, Any],
@@ -773,9 +878,10 @@ def _draw_chat_phone_avatar_card(
     msg = str(cue.params.get("text") or "Wait—how did you do that?").strip()
     reply = str(cue.params.get("reply") or "Watch the breakdown").strip()
     pop = spring_pop(min(1.0, u / 0.3))
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.35))
+    cx, cy, sc, has_ov = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.35))
     bw = int(min(safe["max_text_width"], w * 0.74) * sc)
     bh = int(154 * sc)
+    cy = _face_safe_card_y(w, h, cy, bh, context, cue.start + t_local, has_ov)
     x0, y0 = cx - bw // 2, cy - bh // 2
 
     draw = ImageDraw.Draw(canvas)
@@ -807,7 +913,7 @@ def _draw_sticker_icon_chip(
     label = str(cue.params.get("text") or "KEY FACT").strip().upper()
     pop = overshoot_back(min(1.0, u / 0.25))
     def_y = max(safe["critical_top"] + 44, int(round(h * 0.16)))
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], def_y)
+    cx, cy, sc, _ = _resolve_cue_override(cue, context, safe["center_x"], def_y)
     cx = max(safe["critical_left"] + 140, min(safe["critical_right"] - 140, cx))
     cy = max(safe["critical_top"] + 36, min(safe["critical_bottom"] - 36, cy))
 
@@ -833,7 +939,7 @@ def _draw_hand_drawn_marks(
     safe = canvas_safe_rect(w, h)
     kind = str(cue.params.get("mark") or "circle")
     accent = str(cue.params.get("accent_hex") or "#E85D4A")
-    cx, cy, sc = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.45))
+    cx, cy, sc, _ = _resolve_cue_override(cue, context, safe["center_x"], int(h * 0.45))
     trim = ease_out_cubic(min(1.0, u / 0.55))
     draw = ImageDraw.Draw(canvas)
     col = hex_to_rgba(accent, 235)

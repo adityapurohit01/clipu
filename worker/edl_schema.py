@@ -128,7 +128,7 @@ class ClipEDL(BaseModel):
     schema_version: str = "2.0"
     clip_id: str
     job_id: str
-    genre: Literal["comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer"] = "podcast"
+    genre: Literal["comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music"] = "podcast"
     language: str = "en"
     duration_sec: float = Field(ge=0.0)
     climax_ts: Optional[float] = None

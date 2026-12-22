@@ -262,9 +262,10 @@ def group_words_into_lines(
         if (
             len(line) == 1
             and merged
-            and max_words_per_line >= 3
-            and len(merged[-1]) < max(3, max_words_per_line)
-            and (line[0].end - merged[-1][0].start) <= 2.3
+            and max_words_per_line >= 2
+            and len(merged[-1]) <= max(3, max_words_per_line)
+            and (line[0].start - merged[-1][-1].end) <= 1.0
+            and (line[0].end - merged[-1][0].start) <= 3.6
         ):
             merged[-1].append(line[0])
         else:
@@ -755,34 +756,34 @@ def _register_foreground_template_styles(
 
 _SIGNATURE_LOOK_CAPS: dict[str, dict[str, Any]] = {
     "aurora_gold_pill": {
-        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 86},
-        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
-        "colors": {"primary_hex": "#FFF8E7", "active_hex": "#F5C451", "accent_hex": "#D97706", "outline_hex": "#14110B", "pill_bg_hex": "#18120B", "pill_bg_opacity": 0.84},
-        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_radius_px": 18},
+        "latin": {"font_name": "Inter", "font_size": 64, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 76, "pill_pad_v": 10},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 68, "pill_pad_v": 10},
+        "colors": {"primary_hex": "#FFF8E7", "active_hex": "#F5C451", "accent_hex": "#D97706", "outline_hex": "#14110B", "pill_bg_hex": "#18120B", "pill_bg_opacity": 0.80},
+        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_pad_h": 24, "pill_pad_v": 10, "pill_radius_px": 18},
     },
     "layercut_serif_accent": {
-        "latin": {"font_name": "Inter", "font_size": 76, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 92},
-        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 84},
+        "latin": {"font_name": "Inter", "font_size": 72, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 88},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 76},
         "colors": {"primary_hex": "#FFFFFF", "active_hex": "#E5E7EB", "accent_hex": "#93C5FD", "outline_hex": "#0B0F17"},
         "style": {"outline": 3, "shadow": 2, "has_pill_layer": False, "animation": "serif_rise"},
     },
     "billboard_thin_outlined": {
-        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Anton", "emphasis_font_size": 88},
-        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
+        "latin": {"font_name": "Inter", "font_size": 72, "emphasis_font_name": "Anton", "emphasis_font_size": 84},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 76},
         "colors": {"primary_hex": "#FFFFFF", "active_hex": "#E8FF47", "accent_hex": "#E8FF47", "outline_hex": "#000000"},
         "style": {"outline": 6, "shadow": 2, "has_pill_layer": False, "animation": "pop_in", "animation_ms": 90},
     },
     "wine_peach_gold_karaoke": {
-        "latin": {"font_name": "Inter", "font_size": 76, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 92},
-        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 84},
+        "latin": {"font_name": "Inter", "font_size": 66, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 80, "pill_pad_v": 10},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 70, "pill_pad_v": 10},
         "colors": {"primary_hex": "#FFFFFF", "active_hex": "#FDBA74", "accent_hex": "#F5C451", "outline_hex": "#1F080D", "pill_bg_hex": "#4A0E1B", "pill_bg_opacity": 0.72},
-        "style": {"outline": 3, "shadow": 2, "has_pill_layer": True, "animation": "serif_rise", "pill_radius_px": 16},
+        "style": {"outline": 3, "shadow": 2, "has_pill_layer": True, "animation": "serif_rise", "pill_pad_h": 24, "pill_pad_v": 10, "pill_radius_px": 16},
     },
     "eclipse_dark_plate_wipe": {
-        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 88},
-        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
-        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#60A5FA", "accent_hex": "#2563EB", "outline_hex": "#050814", "pill_bg_hex": "#0B1020", "pill_bg_opacity": 0.88},
-        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_radius_px": 16},
+        "latin": {"font_name": "Inter", "font_size": 64, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 78, "pill_pad_v": 10},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 68, "pill_pad_v": 10},
+        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#60A5FA", "accent_hex": "#2563EB", "outline_hex": "#050814", "pill_bg_hex": "#0B1020", "pill_bg_opacity": 0.84},
+        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_pad_h": 24, "pill_pad_v": 10, "pill_radius_px": 16},
     },
     "retro_cream_outline": {
         "latin": {"font_name": "Oswald", "font_size": 82, "emphasis_font_name": "Gloock", "emphasis_font_size": 94},
@@ -1257,10 +1258,18 @@ def generate_ass_subtitles(
         )
 
     # Foreground Karaoke / Pill-Box / Motion-Typography Captions
+    pull_quote_spans = [
+        (float(mc.get("start", 0.0)), float(mc.get("end", 0.0)))
+        for mc in (overrides.get("mograph_cues") or [])
+        if isinstance(mc, dict) and str(mc.get("primitive") or "") == "blurred_pull_quote"
+    ]
     if manifest.captions.enabled and tl_cfg is not None and tl_cfg.foreground_cues:
         # Canonical interactive text_layout execution path (exact x_px, y_px, scale, rotation_deg, lines \N)
         global_word_idx = 0
         for cue in tl_cfg.foreground_cues:
+            c_mid = (float(cue.start_sec) + float(cue.end_sec)) * 0.5
+            if any(qs + 0.05 <= c_mid <= qe - 0.05 for qs, qe in pull_quote_spans):
+                continue
             cue_ov = dict(overrides)
             if cue.variant:
                 cue_ov["variant"] = cue.variant
@@ -1303,7 +1312,7 @@ def generate_ass_subtitles(
                 eff_size = min(eff_size, 68)
             pad_v = seg_font_layer.pill_pad_v if cue_is_dev else seg_tpl.style.pill_pad_v
             if cue_is_dev:
-                pad_v = max(18, pad_v)
+                pad_v = max(10, min(16, pad_v))
             pad_h = seg_tpl.style.pill_pad_h
 
             center_x = max(60, min(out_w - 60, int(cue.x_px)))
@@ -1331,10 +1340,11 @@ def generate_ass_subtitles(
                 if seg_tpl.style.animation == "pill_box":
                     palette = seg_tpl.colors.pill_palette_hex or ["#E54826", "#7C3AED", "#2563EB", "#168457"]
                     bg_abgr = hex_to_ass_abgr(palette[global_word_idx % len(palette)], 0.92)
+                pill_h_tight = total_h_px * (0.86 if cue_is_dev else 0.92)
                 x0 = max(40, int(round(center_x - max_w_px / 2.0 - pad_h)))
                 x1 = min(1040, int(round(center_x + max_w_px / 2.0 + pad_h)))
-                y0 = int(round(cap_y - total_h_px / 2.0 - pad_v))
-                y1 = int(round(cap_y + total_h_px / 2.0 + pad_v))
+                y0 = int(round(cap_y - pill_h_tight / 2.0 - pad_v))
+                y1 = int(round(cap_y + pill_h_tight / 2.0 + pad_v))
                 draw_cmd = _ass_rounded_rect_drawing(x0, y0, x1, y1, seg_tpl.style.pill_radius_px or 16)
                 _add_event(
                     0,

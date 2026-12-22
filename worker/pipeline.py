@@ -246,6 +246,7 @@ def _process_single_clip_sync(
     eff_music_bed = "none" if is_music_video else music_bed
     eff_jumpcuts = bool(enable_jumpcuts and not is_music_meta)
     eff_silence_ms = 0 if is_music_meta else silence_ms
+    effective_genre = "music" if is_music_video else str(getattr(cand, "genre", None) or cand.arc_type or "podcast")
 
     if eff_audio_polish:
         try:
@@ -330,7 +331,7 @@ def _process_single_clip_sync(
                     clip_duration=float(clip_meta.duration or cand.duration_sec),
                     on_screen_hook=cand.on_screen_hook or cand.hook_title,
                     climax_ts=working_climax,
-                    genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                    genre=effective_genre,
                     look_preset=resolved_look,
                     enable_hook_swap=bool(enable_hook_swap),
                     brief_constraints=brief_constraints,
@@ -441,7 +442,7 @@ def _process_single_clip_sync(
                 words=aligned,
                 clip_duration=float(clip_meta.duration or cand.duration_sec),
                 look=resolved_look,
-                genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                genre=effective_genre,
                 climax_ts=working_climax,
                 teaser_seam_sec=teaser_seam_sec,
                 music_bed_requested=eff_music_bed,
@@ -663,6 +664,8 @@ def _process_single_clip_sync(
     )
 
     ov_dict = dict(template_overrides or {})
+    if is_music_video:
+        ov_dict["is_music_video"] = True
     if resolved_look.matting_requirement == "full_behind":
         d_render_mode = "full_behind"
         depth_mode = "full_clip"
@@ -848,7 +851,7 @@ def _process_single_clip_sync(
                 caption_res=caption_art_res,
                 audio_plan=audio_plan_res,
                 hook_plan=hook_plan,
-                genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                genre=effective_genre,
                 climax_ts=working_climax,
                 ending_type=str(getattr(cand, "ending_type", None) or "takeaway"),
                 look_preset=resolved_look.preset_id,

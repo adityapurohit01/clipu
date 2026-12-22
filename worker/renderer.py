@@ -1546,6 +1546,7 @@ def _append_foreground_burst_overlays(
     ctx = {
         "text_layout": getattr(manifest, "text_layout", None),
         "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
+        "scene_layout_map": getattr(manifest, "scene_layout_map", None),
     }
     extra_inputs: list[str] = []
     cur = in_label
@@ -1604,6 +1605,7 @@ def _render_streaming_4layer_master(
     ctx = {
         "text_layout": manifest.text_layout,
         "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
+        "scene_layout_map": getattr(manifest, "scene_layout_map", None),
     }
 
     all_beats_for_dedup = list(getattr(manifest, "depth_hero_beats", None) or active_depth_beats or ())
@@ -1834,6 +1836,8 @@ def _render_streaming_4layer_master(
                             midground_rgba=mg_rgba,
                             frame_idx=f_idx,
                         )
+                        if any(bc.layer == "interstitial" and bc.start <= t_sec <= bc.end for bc in burst_cues):
+                            comp_bgr = cv2.GaussianBlur(comp_bgr, (0, 0), sigmaX=17.0, sigmaY=17.0)
                         assert proc.stdin is not None
                         try:
                             proc.stdin.write(np.ascontiguousarray(comp_bgr, dtype=np.uint8).tobytes())

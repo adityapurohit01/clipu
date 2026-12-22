@@ -120,7 +120,10 @@ def _enforce_edl_invariants(
         else max(0, min(3, int(look.mograph.max_behind_head_beats or 3)))
     )
     cleaned_cues: list[MographCue] = []
+    music_ui_ban = {"landing_page_card_dive", "typing_search_bar", "checklist_and_rolling_numbers", "cursor_button_click", "trend_line_cutaway"}
     for cue in sorted(edl.mograph_cues, key=lambda c: (c.start, c.end)):
+        if edl.genre == "music" and cue.primitive in music_ui_ban:
+            continue
         s = round(max(0.0, min(dur - 0.15, float(cue.start))), 3)
         e = round(min(dur, max(s + 0.25, float(cue.end))), 3)
         if e - s < 0.25:
@@ -256,6 +259,7 @@ def compile_edl_to_manifest(
     # Persist Look Preset + Studio/Mograph/Audio metadata inside template_overrides cleanly
     ov = dict(manifest.captions.template_overrides or {})
     ov["look_preset"] = look.preset_id
+    ov["is_music_video"] = bool(ov.get("is_music_video") or edl.genre == "music")
     ov["look_accent_color"] = edl.look_accent_color or look.captions.accent_hex
     ov["look_caption_family"] = look.captions.style_family
     ov["look_config"] = look.model_dump()
@@ -348,7 +352,7 @@ async def orchestrate_clip_edl(
     edl = ClipEDL(
         clip_id=clip_id,
         job_id=job_id,
-        genre=genre if genre in ("comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer") else "podcast",  # type: ignore[arg-type]
+        genre=genre if genre in ("comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music") else "podcast",  # type: ignore[arg-type]
         language=manifest.language,
         duration_sec=round(dur, 3),
         climax_ts=climax_ts,

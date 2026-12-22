@@ -121,12 +121,30 @@ def _pick_card_rows(words: Sequence[TranscriptWord], start: float, end: float, t
     return rows[:3]
 
 
+_UI_ONLY_PRIMS = frozenset({
+    "landing_page_card_dive",
+    "typing_search_bar",
+    "checklist_and_rolling_numbers",
+    "cursor_button_click",
+    "trend_line_cutaway",
+})
+
+
+def _effective_allowed_prims(look: LookPresetConfig, genre: str) -> list[str]:
+    prims = list(look.mograph.allowed_primitives or ["behind_head_word"])
+    if genre == "music":
+        music_prims = [p for p in prims if p not in _UI_ONLY_PRIMS]
+        return music_prims or ["behind_head_word", "behind_head_ambient_gfx", "blurred_pull_quote"]
+    return prims
+
+
 def _deterministic_rhythm_plan(
     *,
     words: Sequence[TranscriptWord],
     clip_duration: float,
     look: LookPresetConfig,
     climax_ts: float | None,
+    genre: str = "podcast",
 ) -> RhythmPlanResult:
     dur = max(1.0, float(clip_duration))
     accent = look.captions.accent_hex or "#F5C451"
@@ -216,9 +234,10 @@ def _deterministic_rhythm_plan(
     # Aurora / Layercut / Classic default rhythm grid (3-5s pattern interrupts)
     cadence = max(2.8, float(look.mograph.beat_cadence_sec or 4.0))
     t = 0.4
-    prims = list(look.mograph.allowed_primitives or ["behind_head_word"])
+    prims = _effective_allowed_prims(look, genre)
     idx = 0
-    while t + 1.0 < dur and len(cues) < 6:
+    max_cues = 4 if genre == "music" else 6
+    while t + 1.0 < dur and len(cues) < max_cues:
         prim = prims[idx % len(prims)]
         e = round(min(dur - 0.2, t + 2.5), 3)
         word_txt = _pick_impact_words(words, t, e, count=2)
@@ -389,18 +408,24 @@ async def run_rhythm_planner(
     cost_accumulator: list[float] | None = None,
 ) -> RhythmPlanResult:
     settings = settings or get_settings()
-    fb = _deterministic_rhythm_plan(words=words, clip_duration=clip_duration, look=look, climax_ts=climax_ts)
+    fb = _deterministic_rhythm_plan(words=words, clip_duration=clip_duration, look=look, climax_ts=climax_ts, genre=genre)
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
         return fb
 
     examples = get_few_shot_examples(genre, look.preset_id)
     ex_str = f"\nPositive creator edits: {json.dumps(examples, ensure_ascii=False)[:900]}" if examples else ""
     digest = " ".join(f"[{w.start:.1f}]{w.word}" for w in words[:220])[:3600]
-    allowed = look.mograph.allowed_primitives or ["behind_head_word"]
+    allowed = _effective_allowed_prims(look, genre)
+    music_rule = (
+        "- MUSIC VIDEO MODE: Keep cues poetic/cinematic only (behind-head words, subtle behind-head rings/glow, or lyric pull quotes). NEVER use SaaS UI/checklist/dashboard cards.\n"
+        if genre == "music"
+        else ""
+    )
     prompt = (
         f"Look: {look.preset_id} | Genre: {genre} | Duration: {clip_duration:.1f}s | Allowed primitives: {allowed}\n"
         f"Climax: {climax_ts or 0.0:.1f}s | Accent: {look.captions.accent_hex}{ex_str}\n"
         "Plan 4-7 pattern-interrupt motion-graphics cues (3-5s spacing). Rules:\n"
+        f"{music_rule}"
         "- Never repeat the same behind_head_word text; pick impactful nouns/numbers (never 'हां','तो','है','मैं').\n"
         "- For blurred_pull_quote, set params.text to a vivid 4-7 word quote.\n"
         "- For landing_page_card_dive/frosted_glass_card, set params.title (2-3 words) and params.rows (3 concise bullet strings).\n"
