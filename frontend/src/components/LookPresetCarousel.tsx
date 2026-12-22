@@ -50,6 +50,35 @@ export function LookPresetCarousel({
       </div>
 
       <div className="flex gap-2.5 overflow-x-auto pb-2 snap-x snap-mandatory">
+        {!looks.some((l) => l.preset_id === "auto") && (
+          <button
+            type="button"
+            onClick={() => onSelectLook("auto", "")}
+            className={`snap-start shrink-0 w-[196px] min-h-[88px] rounded-2xl border p-3 text-left transition-all ${
+              selectedLookId === "auto"
+                ? "border-[#E54826] bg-[#E54826]/10 shadow-clay-sm"
+                : "border-[#181715]/12 bg-[#FCFBF8] hover:border-[#181715]/30"
+            }`}
+          >
+            <div className="flex items-center justify-between gap-1.5">
+              <div className="flex items-center gap-2 min-w-0">
+                <img
+                  src="/mascots/hero.webp"
+                  alt="Auto Smart Director mascot"
+                  className="h-8 w-8 shrink-0 object-contain"
+                />
+                <span className="font-display text-xs font-bold text-[#181715]">Auto Director</span>
+              </div>
+              <span className="rounded-full bg-[#181715] px-2 py-0.5 font-mono text-[9px] font-bold text-[#FCFBF8]">
+                SMART
+              </span>
+            </div>
+            <p className="mt-1 line-clamp-2 text-[11px] text-[#5E5A53]">
+              Matches comedy, movie, song, cartoon &amp; podcast automatically
+            </p>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => onSelectLook("classic", "")}

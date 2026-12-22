@@ -848,8 +848,9 @@ def _build_shot_filter_graph(
         fg_out = f"{in_label}_fgo"
         lines.append(f"[{in_label}]split=2[{bg_in}][{fg_in}]")
         lines.append(
-            f"[{bg_in}]scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=bilinear,"
-            f"crop={out_w}:{out_h},boxblur=25:5,setsar=1[{bg_out}]"
+            f"[{bg_in}]crop=w={cw}:h={ch}:x={x1}:y={y1},"
+            f"scale={out_w}:{out_h}:force_original_aspect_ratio=increase:flags=bilinear,"
+            f"crop={out_w}:{out_h},gblur=sigma=32,setsar=1[{bg_out}]"
         )
         lines.append(
             f"[{fg_in}]crop=w={cw}:h={ch}:x={x1}:y={y1},"
@@ -1935,6 +1936,13 @@ def _try_depth_composited_render(
     """
     clip_dir = output_mp4_path.parent
     look_cfg, mograph_cues, needs_streaming = _extract_look_and_mograph(manifest)
+    if (
+        getattr(manifest, "depth_render_mode", "hero_only") == "front_only"
+        or getattr(manifest, "depth_mode", "selective_burst") == "none"
+        or look_cfg.matting_requirement == "none"
+    ):
+        manifest.depth_applied = False
+        return False, None
     beats = _resolve_effective_depth_beats(manifest, total_dur)
     if not beats and not needs_streaming:
         return False, None

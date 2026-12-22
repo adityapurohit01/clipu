@@ -93,17 +93,21 @@ class HighlightCandidate:
 
 def _infer_genre_from_arc(arc_type: str, source_category: str = "") -> str:
     cat = (source_category or "").lower()
+    if "cartoon" in cat or "animat" in cat or "anime" in cat:
+        return "cartoon_animation"
+    if "music" in cat or "song" in cat:
+        return "music_video"
+    if "film" in cat or "movie" in cat or "cinema" in cat or "drama" in cat:
+        return "movie_drama_scene"
     if "comed" in cat or arc_type == "joke":
-        return "comedy"
+        return "standup_comedy"
     if "gam" in cat:
         return "gaming"
     if "edu" in cat or "tech" in cat or "science" in cat:
-        return "educational"
-    if arc_type == "debate":
-        return "debate"
+        return "educational_explainer"
     if "vlog" in cat:
-        return "vlog"
-    return "podcast"
+        return "vlog_story"
+    return "podcast_talk"
 
 
 def _detect_protected_pauses_in_span(
@@ -1214,7 +1218,8 @@ async def curate_highlights(
         + brief_instruction
         + "Respond strictly as JSON:\n"
         '{"candidates": [{"source_start": float, "source_end": float, "is_complete_arc": bool, '
-        '"arc_type": "joke|story|insight|debate|scene", "genre": "comedy|podcast|educational|debate|gaming|vlog|explainer", '
+        '"arc_type": "joke|story|insight|debate|scene", '
+        '"genre": "podcast_talk|educational_explainer|standup_comedy|movie_drama_scene|cartoon_animation|music_video|gaming|vlog_story", '
         '"climax_ts": float, "ending_type": "punchline|takeaway|cliffhanger|reaction", '
         '"protected_pauses": [{"start": float, "end": float, "reason": str}], '
         '"setup_summary": str, "payoff_summary": str, '
@@ -1400,7 +1405,11 @@ async def curate_highlights(
             )
 
             raw_genre = str(item.get("genre") or "").strip().lower()
-            valid_genres = {"comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer"}
+            valid_genres = {
+                "comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music",
+                "podcast_talk", "educational_explainer", "standup_comedy", "movie_drama_scene",
+                "cartoon_animation", "music_video", "vlog_story",
+            }
             genre_val = raw_genre if raw_genre in valid_genres else _infer_genre_from_arc(arc_type, source_category)
             raw_end_type = str(item.get("ending_type") or "").strip().lower()
             ending_type_val = raw_end_type if raw_end_type in {"punchline", "takeaway", "cliffhanger", "reaction"} else (

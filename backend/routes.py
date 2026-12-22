@@ -616,7 +616,7 @@ async def _atomic_create_and_debit_job(
     depth_mode: str = "selective_burst",
     include_nle_kit: bool = False,
     bake_upfront: bool = False,
-    look_preset: str = "classic",
+    look_preset: str = "auto",
     look_accent_color: str | None = None,
     look_subformat: str | None = None,
     output_aspect: str | None = None,
@@ -849,7 +849,7 @@ async def create_unified_job(
     enable_broll: Optional[bool] = Form(default=None),
     custom_prompt: Optional[str] = Form(default=None),
     generate_episode_pack: bool = Form(default=False),
-    look_preset: str = Form(default="classic"),
+    look_preset: str = Form(default="auto"),
     look_accent_color: Optional[str] = Form(default=None),
     look_subformat: Optional[str] = Form(default=None),
     output_aspect: Optional[str] = Form(default=None),
@@ -882,7 +882,7 @@ async def create_unified_job(
     parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
     parsed_brief = json.loads(brief_constraints_json) if brief_constraints_json else None
     parsed_photos = json.loads(opening_photo_paths_json) if opening_photo_paths_json else None
-    eff_look = (look_preset or "classic").strip().lower()
+    eff_look = (look_preset or "auto").strip().lower()
     is_faceless = eff_look in ("explainer", "retro", "vox_collage")
     # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
     _resolve_template_selection_or_422(
@@ -1088,7 +1088,7 @@ async def create_upload_job(
     enable_broll: Optional[bool] = Form(default=None),
     custom_prompt: Optional[str] = Form(default=None),
     generate_episode_pack: bool = Form(default=False),
-    look_preset: str = Form(default="classic"),
+    look_preset: str = Form(default="auto"),
     look_accent_color: Optional[str] = Form(default=None),
     look_subformat: Optional[str] = Form(default=None),
     output_aspect: Optional[str] = Form(default=None),
@@ -1112,7 +1112,7 @@ async def create_upload_job(
     parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
     parsed_brief = json.loads(brief_constraints_json) if brief_constraints_json else None
     parsed_photos = json.loads(opening_photo_paths_json) if opening_photo_paths_json else None
-    eff_look = (look_preset or "classic").strip().lower()
+    eff_look = (look_preset or "auto").strip().lower()
     is_faceless = eff_look in ("explainer", "retro", "vox_collage")
     # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
     _resolve_template_selection_or_422(
@@ -1190,7 +1190,7 @@ async def create_url_job(
     settings = get_settings()
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     raw_url = (payload.youtube_url or payload.url or "").strip()
-    eff_look = (payload.look_preset or "classic").strip().lower()
+    eff_look = (payload.look_preset or "auto").strip().lower()
     is_faceless = eff_look in ("explainer", "retro", "vox_collage")
     has_script = bool((payload.script_topic and payload.script_topic.strip()) or (payload.script_text and payload.script_text.strip()))
     if payload.r2_object_key and payload.r2_object_key.strip():
@@ -2051,7 +2051,19 @@ async def list_looks_endpoint(
     """Return all 9 built-in art-directed Look Presets + user's cloned CustomLooks."""
     from worker.look_presets import LOOK_PRESETS, LookPresetConfig
 
-    items: list[LookPresetSummary] = []
+    items: list[LookPresetSummary] = [
+        LookPresetSummary(
+            preset_id="auto",
+            display_name="Auto (Smart Director)",
+            tagline="Automatically classifies comedy, movie, cartoon, song, or podcast & matches effects.",
+            default_aspect="9:16",
+            supported_aspects=["9:16", "1:1", "16:9"],
+            matting_requirement="hero_only",
+            accent_hex="#E54826",
+            is_faceless=False,
+            is_custom=False,
+        )
+    ]
     for pid, cfg in LOOK_PRESETS.items():
         if pid == "classic":
             continue

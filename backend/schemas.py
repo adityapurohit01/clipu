@@ -52,7 +52,7 @@ class CreateUrlJobRequest(BaseModel):
     enable_broll: Optional[bool] = None
     custom_prompt: Optional[str] = Field(default=None, max_length=300)
     generate_episode_pack: bool = False
-    look_preset: str = Field(default="classic", max_length=48)
+    look_preset: str = Field(default="auto", max_length=48)
     look_accent_color: Optional[str] = Field(default=None, max_length=24)
     look_subformat: Optional[str] = Field(default=None, max_length=32)
     output_aspect: Optional[Literal["9:16", "1:1", "16:9"]] = Field(default=None)

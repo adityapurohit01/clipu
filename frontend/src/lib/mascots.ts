@@ -67,6 +67,7 @@ const KNOWN_LOOK_MASCOTS = new Set([
 
 export function getLookMascotSrc(presetId?: string | null): string {
   const key = (presetId || "classic").trim().toLowerCase();
+  if (key === "auto") return HERO_MASCOT_SRC;
   if (KNOWN_LOOK_MASCOTS.has(key)) {
     return `/mascots/looks/${key}.webp`;
   }

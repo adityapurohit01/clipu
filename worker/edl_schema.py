@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+from worker.content_policy import ContentDomain, normalize_content_domain
 
 MographPrimitiveName = Literal[
     "behind_head_word",
@@ -125,10 +127,29 @@ class CriticScorecard(BaseModel):
 
 
 class ClipEDL(BaseModel):
-    schema_version: str = "2.0"
+    schema_version: str = "2.1"
     clip_id: str
     job_id: str
-    genre: Literal["comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music"] = "podcast"
+    genre: Literal[
+        "comedy",
+        "podcast",
+        "educational",
+        "debate",
+        "gaming",
+        "vlog",
+        "explainer",
+        "music",
+        "podcast_talk",
+        "educational_explainer",
+        "standup_comedy",
+        "movie_drama_scene",
+        "cartoon_animation",
+        "music_video",
+        "vlog_story",
+    ] = "podcast"
+    content_domain: Optional[ContentDomain] = None
+    content_domain_reason: str = ""
+    effective_capabilities: list[str] = Field(default_factory=list)
     language: str = "en"
     duration_sec: float = Field(ge=0.0)
     climax_ts: Optional[float] = None
@@ -154,3 +175,9 @@ class ClipEDL(BaseModel):
     critic_pass_a: Optional[CriticScorecard] = None
     critic_pass_b: Optional[CriticScorecard] = None
     revision_count: int = 0
+
+    @model_validator(mode="after")
+    def _ensure_content_domain(self) -> "ClipEDL":
+        if self.content_domain is None:
+            self.content_domain = normalize_content_domain(self.genre)
+        return self

@@ -30,6 +30,8 @@ from worker.audio_polish import decode_audio_pcm, detect_music_dominant, is_musi
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
 from worker.compute_adapter import get_compute_profile
+from worker.content_classifier import classify_clip_content_domain
+from worker.content_policy import adapt_look_to_policy, get_content_policy
 from worker.critic_agent import audit_edl_pass_a, audit_preview_pass_b
 from worker.director import plan_clip_templates
 from worker.edl_schema import BriefConstraints, ClipEDL, TimeRange
@@ -176,17 +178,6 @@ def _process_single_clip_sync(
     clip_dir = source_clip_path.parent
     t_clip_start = time.perf_counter()
 
-    resolved_look = resolve_look_preset(
-        look_preset,
-        custom_look_dict=custom_look_dict,
-        brand_kit_override=brand_kit_override,
-        accent_color_override=look_accent_color,
-    )
-    eff_aspect = output_aspect or resolved_look.default_aspect or "9:16"
-    aspect_dims = {"9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080)}
-    out_w, out_h = aspect_dims.get(eff_aspect, (1080, 1920))
-    target_aspect_ratio = float(out_w) / float(max(1, out_h))
-
     # Keep source_clip.mp4 100% immutable! Write intermediate audio/pace/teaser mutations to separate clip files.
     working_clip_path = source_clip_path
     pre_polish_path = clip_dir / "_pre_polish_clip.mp4"
@@ -241,12 +232,73 @@ def _process_single_clip_sync(
             source_title or source_category or "acoustic",
         )
 
-    eff_audio_polish = bool(enable_audio_polish)
-    eff_dereverb = bool(enable_dereverb and not is_music_meta)
-    eff_music_bed = "none" if is_music_video else music_bed
-    eff_jumpcuts = bool(enable_jumpcuts and not is_music_meta)
-    eff_silence_ms = 0 if is_music_meta else silence_ms
-    effective_genre = "music" if is_music_video else str(getattr(cand, "genre", None) or cand.arc_type or "podcast")
+    # Pre-jumpcut Multimodal Content Classification + Cinema Letterbox Detection
+    cand_genre = str(getattr(cand, "genre", None) or cand.arc_type or "podcast")
+    transcript_excerpt = " ".join(w.word for w in working_words[:60])
+    cls_costs: list[float] = []
+    try:
+        classification = asyncio.run(
+            classify_clip_content_domain(
+                video_path=working_clip_path,
+                candidate_genre=cand_genre,
+                source_category=source_category,
+                source_title=source_title,
+                source_tags=list(source_tags or []),
+                transcript_excerpt=transcript_excerpt,
+                is_music_dominant=is_music_video,
+                settings=settings,
+                vlm_transport=vlm_transport,
+                cost_accumulator=cls_costs,
+            )
+        )
+        if cls_costs:
+            with cost_lock:
+                costs.extend(cls_costs)
+    except Exception as cls_exc:
+        logger.warning("ContentClassifier fallback for %s (%s)", cand.clip_id, cls_exc)
+        from worker.content_classifier import ContentClassificationResult
+
+        classification = ContentClassificationResult(
+            content_domain="music_video" if is_music_video else get_content_policy(cand_genre).domain,
+            reason="fallback",
+        )
+
+    content_policy = get_content_policy(classification.content_domain)
+    raw_look = resolve_look_preset(
+        look_preset,
+        custom_look_dict=custom_look_dict,
+        brand_kit_override=brand_kit_override,
+        accent_color_override=look_accent_color,
+        fallback_domain=content_policy.domain,
+    )
+    resolved_look = adapt_look_to_policy(raw_look, content_policy)
+    eff_aspect = output_aspect or resolved_look.default_aspect or "9:16"
+    aspect_dims = {"9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080)}
+    out_w, out_h = aspect_dims.get(eff_aspect, (1080, 1920))
+    target_aspect_ratio = float(out_w) / float(max(1, out_h))
+    letterbox_bounds: tuple[int, int] | None = (
+        (classification.letterbox.top_px, classification.letterbox.bottom_px)
+        if classification.letterbox.has_letterbox and content_policy.strip_letterbox_bars
+        else None
+    )
+    logger.info(
+        "ContentDomain resolved for %s: %s (%s | %s) -> look=%s, letterbox=%s",
+        cand.clip_id,
+        content_policy.domain,
+        classification.visual_style,
+        classification.source,
+        resolved_look.preset_id,
+        letterbox_bounds,
+    )
+
+    eff_audio_polish = bool(enable_audio_polish and content_policy.allow_vocal_denoise and not is_music_video)
+    eff_dereverb = bool(enable_dereverb and content_policy.allow_dereverb and not is_music_meta and not is_music_video)
+    eff_music_bed = "none" if (is_music_video or not content_policy.allow_synthetic_music_bed) else music_bed
+    eff_jumpcuts = bool(enable_jumpcuts and content_policy.allow_jumpcuts and not is_music_video)
+    eff_silence_ms = 0 if not eff_jumpcuts else max(int(round(content_policy.min_jumpcut_silence_sec * 1000)), silence_ms)
+    eff_hook_swap = bool(enable_hook_swap and content_policy.allow_teaser_swap and not is_music_video)
+    eff_broll = bool(enable_broll and resolved_look.allows_cutaways and content_policy.allow_cutaways)
+    effective_genre = "music" if is_music_video else content_policy.domain
 
     if eff_audio_polish:
         try:
@@ -267,7 +319,12 @@ def _process_single_clip_sync(
 
     did_jumpcut = False
     pace_mode = resolved_look.audio_pace.mode
-    if pace_mode == "whole_phrase_speedup" and not is_music_video and abs(float(resolved_look.audio_pace.speed_factor) - 1.0) > 0.01:
+    if (
+        pace_mode == "whole_phrase_speedup"
+        and content_policy.allow_whole_phrase_speedup
+        and not is_music_video
+        and abs(float(resolved_look.audio_pace.speed_factor) - 1.0) > 0.01
+    ):
         try:
             spd = float(resolved_look.audio_pace.speed_factor)
             probe_pre = probe_media(working_clip_path)
@@ -290,14 +347,14 @@ def _process_single_clip_sync(
                 ]
         except Exception as exc:
             logger.warning("Whole-phrase speedup skipped for %s (%s)", cand.clip_id, exc)
-    elif eff_jumpcuts or eff_silence_ms > 0:
+    elif eff_jumpcuts and (enable_jumpcuts or eff_silence_ms > 0):
         try:
             _, working_words, keep_ivs = apply_jump_cuts(
                 working_clip_path,
                 pre_pace_path,
                 working_words,
                 enable_jumpcuts=True,
-                min_silence_cut_sec=max(0.25, eff_silence_ms / 1000.0) if eff_silence_ms > 0 else 0.45,
+                min_silence_cut_sec=max(content_policy.min_jumpcut_silence_sec, eff_silence_ms / 1000.0 if eff_silence_ms > 0 else 0.45),
                 protected_pauses=working_pauses,
             )
             if pre_pace_path.exists() and pre_pace_path.stat().st_size > 0:
@@ -333,8 +390,9 @@ def _process_single_clip_sync(
                     climax_ts=working_climax,
                     genre=effective_genre,
                     look_preset=resolved_look,
-                    enable_hook_swap=bool(enable_hook_swap),
+                    enable_hook_swap=eff_hook_swap,
                     brief_constraints=brief_constraints,
+                    content_policy=content_policy,
                     settings=settings,
                     llm_transport=llm_transport,
                     cost_accumulator=hook_costs,
@@ -447,13 +505,14 @@ def _process_single_clip_sync(
                 teaser_seam_sec=teaser_seam_sec,
                 music_bed_requested=eff_music_bed,
                 brief_constraints=brief_constraints,
+                content_policy=content_policy,
                 settings=settings,
                 llm_transport=llm_transport,
                 cost_accumulator=spec_costs,
             )
             if spec_costs:
                 clip_local_costs.extend(spec_costs)
-        if enable_broll and resolved_look.allows_cutaways:
+        if eff_broll:
             try:
                 from worker.broll import plan_and_fetch_broll
 
@@ -491,6 +550,7 @@ def _process_single_clip_sync(
                     cost_accumulator=clip_local_costs,
                     pre_sampled_keyframes=unified_cv.keyframes,
                     pre_sampled_heuristic_decisions=unified_cv.heuristic_decisions,
+                    content_domain=content_policy.domain,
                 )
             )
             (aligned, align_eng, rhythm_res, caption_res, audio_plan, broll_beats, branch_a_sec), (
@@ -523,6 +583,7 @@ def _process_single_clip_sync(
             settings=settings,
             vlm_transport=vlm_transport,
             cost_accumulator=clip_local_costs,
+            content_domain=content_policy.domain,
         )
         track_task = asyncio.to_thread(
             track_shot_speakers,
@@ -655,6 +716,7 @@ def _process_single_clip_sync(
         target_aspect=target_aspect_ratio,
         teaser_seam_sec=teaser_seam_sec,
         camera_physics=resolved_look.camera_physics,
+        letterbox_bounds=letterbox_bounds,
     )
 
     thread_progress(
@@ -666,7 +728,10 @@ def _process_single_clip_sync(
     ov_dict = dict(template_overrides or {})
     if is_music_video:
         ov_dict["is_music_video"] = True
-    if resolved_look.matting_requirement == "full_behind":
+    if not content_policy.allow_portrait_matting:
+        d_render_mode = "front_only"
+        depth_mode = "selective_burst"
+    elif resolved_look.matting_requirement == "full_behind":
         d_render_mode = "full_behind"
         depth_mode = "full_clip"
     else:
@@ -788,6 +853,7 @@ def _process_single_clip_sync(
                             genre=edl.genre,
                             climax_ts=edl.climax_ts,
                             brief_constraints=edl.brief_constraints,
+                            content_policy=content_policy,
                             settings=settings,
                             llm_transport=llm_transport,
                         ),
@@ -802,6 +868,7 @@ def _process_single_clip_sync(
                             clip_duration=edl.duration_sec,
                             look=resolved_look,
                             genre=edl.genre,
+                            content_policy=content_policy,
                             settings=settings,
                             llm_transport=llm_transport,
                         ),
@@ -820,6 +887,7 @@ def _process_single_clip_sync(
                             mograph_cues=edl.mograph_cues,
                             teaser_seam_sec=edl.teaser_seam_sec,
                             music_bed_requested=eff_music_bed,
+                            content_policy=content_policy,
                             settings=settings,
                             llm_transport=llm_transport,
                         ),
@@ -852,6 +920,8 @@ def _process_single_clip_sync(
                 audio_plan=audio_plan_res,
                 hook_plan=hook_plan,
                 genre=effective_genre,
+                content_domain=content_policy.domain,
+                content_domain_reason=classification.reason,
                 climax_ts=working_climax,
                 ending_type=str(getattr(cand, "ending_type", None) or "takeaway"),
                 look_preset=resolved_look.preset_id,
@@ -1628,7 +1698,7 @@ async def run_full_pipeline(
                     cost_lock=cost_lock,
                     costs=costs,
                     thread_progress=_threadsafe_progress,
-                    look_preset=resolved_look.preset_id,
+                    look_preset="auto" if str(look_preset or "").strip().lower() == "auto" else resolved_look.preset_id,
                     look_accent_color=look_accent_color,
                     look_subformat=look_subformat,
                     output_aspect=output_aspect,

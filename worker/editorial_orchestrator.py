@@ -6,6 +6,12 @@ import logging
 from typing import Any, Callable, Sequence
 
 from backend.config import Settings, get_settings
+from worker.content_policy import (
+    adapt_look_to_policy,
+    get_content_policy,
+    normalize_content_domain,
+    summarize_effective_capabilities,
+)
 from worker.edl_schema import (
     ApprovalRow,
     AudioPlan,
@@ -106,23 +112,32 @@ def _enforce_edl_invariants(
     out_h = int(manifest.output_video.height or 1920)
     _ = canvas_safe_rect(out_w, out_h)
 
-    non_portrait = _is_non_portrait_or_split(manifest, scene_layout_map)
+    policy = get_content_policy(edl.content_domain or edl.genre)
+    eff_look = adapt_look_to_policy(look, policy)
+    allowed_prim_set = set(policy.allowed_mograph_primitives)
+    non_portrait = _is_non_portrait_or_split(manifest, scene_layout_map) or (not policy.allow_portrait_matting)
 
-    # 1. Hook bar text clamp (<= 6 words, <= 42 chars)
-    edl.hook_plan.hook_bar_text = _clamp_hook_bar_text(edl.hook_plan.hook_bar_text)
+    # 1. Hook bar text clamp (<= 6 words, <= 42 chars; off when policy disables hook bar)
+    if policy.hook_bar_policy == "off":
+        edl.hook_plan.hook_bar_text = ""
+    else:
+        edl.hook_plan.hook_bar_text = _clamp_hook_bar_text(edl.hook_plan.hook_bar_text)
 
-    # 2. Deduplicate behind-head words & enforce SPLIT / non-portrait bans
+    # 2. Deduplicate behind-head words & enforce SPLIT / non-portrait / ContentPolicy bans
     seen_words: set[str] = set()
     behind_count = 0
-    max_behind = (
-        99
-        if look.matting_requirement == "full_behind"
-        else max(0, min(3, int(look.mograph.max_behind_head_beats or 3)))
-    )
+    if policy.max_behind_head_words <= 0:
+        max_behind = 0
+    elif eff_look.matting_requirement == "full_behind":
+        max_behind = max(1, min(99, int(policy.max_behind_head_words) if policy.domain in ("standup_comedy", "music_video") else 99))
+    else:
+        max_behind = max(0, min(int(policy.max_behind_head_words), int(eff_look.mograph.max_behind_head_beats or 3)))
     cleaned_cues: list[MographCue] = []
     music_ui_ban = {"landing_page_card_dive", "frosted_glass_card", "typing_search_bar", "checklist_and_rolling_numbers", "cursor_button_click", "trend_line_cutaway"}
     for cue in sorted(edl.mograph_cues, key=lambda c: (c.start, c.end)):
-        if edl.genre == "music" and cue.primitive in music_ui_ban:
+        if cue.primitive not in allowed_prim_set:
+            continue
+        if (edl.genre == "music" or policy.domain == "music_video") and cue.primitive in music_ui_ban:
             continue
         if cue.primitive in ("blurred_pull_quote", "landing_page_card_dive", "trend_line_cutaway") or (
             cue.primitive == "frosted_glass_card" and str(cue.params.get("variant") or "") in ("flow_comparison", "spiral_cutaway")
@@ -142,21 +157,27 @@ def _enforce_edl_invariants(
 
         if cue.layer == "behind_head":
             if non_portrait or _cue_overlaps_non_portrait_shot(s, e, manifest, scene_layout_map):
-                # Downgrade behind-head graphics on SPLIT/SCREENCAST/GAMING/low-headroom
+                # Downgrade behind-head graphics on SPLIT/SCREENCAST/GAMING/low-headroom/banned domains
                 continue
             if behind_count >= max_behind:
                 continue
             behind_count += 1
 
-        if cue.layer == "interstitial" and not look.allows_cutaways:
+        is_lyric_pull = (
+            policy.domain == "music_video"
+            and cue.primitive == "blurred_pull_quote"
+            and str(cue.params.get("variant") or "") != "aurora_title_card"
+        )
+        if cue.layer == "interstitial" and not is_lyric_pull and (not eff_look.allows_cutaways or not policy.allow_cutaways):
             continue
 
         cleaned_cues.append(cue.model_copy(update={"start": s, "end": e}))
     edl.mograph_cues = cleaned_cues
 
-    # 3. Enforce B-roll / cutaway rules against depth_hero, 0..3.5s, look.allows_cutaways, & <=2 per 60s
+    # 3. Enforce B-roll / cutaway rules against depth_hero, 0..3.5s, policy.allow_cutaways, & <=2 per 60s
     depth_spans = [(c.start, c.end) for c in cleaned_cues if c.layer == "behind_head"]
-    max_broll = max(1, int((dur / 60.0) * 2.0 + 0.999)) if look.allows_cutaways else 0
+    allow_cut = bool(eff_look.allows_cutaways and policy.allow_cutaways)
+    max_broll = max(1, int((dur / 60.0) * 2.0 + 0.999)) if allow_cut else 0
     broll_used = 0
     cleaned_beats: list[VisualBeat] = []
     for b in sorted(edl.visual_beats, key=lambda x: (x.start, x.end)):
@@ -164,14 +185,29 @@ def _enforce_edl_invariants(
         be = round(min(dur, max(bs + 0.25, float(b.end))), 3)
         if b.beat_type == "depth_hero" and non_portrait:
             b = b.model_copy(update={"beat_type": "zoom_punch_in", "layer": "foreground"})
+        if b.beat_type == "mograph" and not cleaned_cues:
+            b = b.model_copy(update={"beat_type": "zoom_punch_in", "layer": "foreground"})
         if b.beat_type == "broll":
-            if not look.allows_cutaways or bs < 3.5 or broll_used >= max_broll:
+            if not allow_cut or bs < 3.5 or broll_used >= max_broll:
                 continue
             if any(not (be <= ds - 0.1 or bs >= de + 0.1) for ds, de in depth_spans):
                 continue
             broll_used += 1
         cleaned_beats.append(b.model_copy(update={"start": bs, "end": be}))
     edl.visual_beats = cleaned_beats
+
+    # 4. Audio & SFX policy clamps
+    if not policy.allow_synthetic_music_bed:
+        edl.audio_plan.music_mood = "none"
+        edl.audio_plan.audio_vacuums = []
+    if not policy.allow_audio_vacuum:
+        edl.audio_plan.audio_vacuums = []
+    if policy.sfx_policy == "none":
+        edl.audio_plan.sfx_cues = []
+    elif policy.sfx_policy == "sparse_comedy":
+        edl.audio_plan.sfx_cues = list(edl.audio_plan.sfx_cues)[:1]
+
+    edl.effective_capabilities = summarize_effective_capabilities(policy, eff_look)
 
     # 4. Clamp power_words <= 20% of total words across caption bursts
     total_words = sum(max(1, len(cb.text.split())) for cb in edl.caption_bursts)
@@ -232,9 +268,14 @@ def compile_edl_to_manifest(
     scene_layout_map: SceneLayoutMap | None,
 ) -> tuple[ClipManifest, TextLayoutConfig]:
     """Compile validated ClipEDL into ClipManifest + TextLayoutConfig cleanly."""
-    non_portrait = _is_non_portrait_or_split(manifest, scene_layout_map)
+    policy = get_content_policy(edl.content_domain or edl.genre)
+    eff_look = adapt_look_to_policy(look, policy)
+    non_portrait = _is_non_portrait_or_split(manifest, scene_layout_map) or (not policy.allow_portrait_matting)
 
-    if edl.hook_plan.hook_bar_text:
+    if policy.hook_bar_policy == "off":
+        manifest.on_screen_hook = ""
+        manifest.show_hook_banner = False
+    elif edl.hook_plan.hook_bar_text:
         manifest.on_screen_hook = edl.hook_plan.hook_bar_text
 
     # Map behind_head_word cues into DepthHeroBeat for backward-compatible WebGL2 proxy & libass fallback
@@ -252,8 +293,12 @@ def compile_edl_to_manifest(
                         template_id=manifest.captions.template_id or "eclipse_depth",
                     )
                 )
-    if bh_beats:
+    if bh_beats and policy.allow_portrait_matting:
         manifest.depth_hero_beats = bh_beats
+    elif not policy.allow_portrait_matting:
+        manifest.depth_hero_beats = []
+        manifest.depth_applied = False
+        manifest.depth_fallback_reason = "non_human_animation" if policy.domain == "cartoon_animation" else "domain_policy_disabled"
     elif non_portrait:
         manifest.depth_hero_beats = []
         manifest.depth_applied = False
@@ -262,12 +307,13 @@ def compile_edl_to_manifest(
 
     # Persist Look Preset + Studio/Mograph/Audio metadata inside template_overrides cleanly
     ov = dict(manifest.captions.template_overrides or {})
-    ov["look_preset"] = look.preset_id
-    ov["is_music_video"] = bool(ov.get("is_music_video") or edl.genre == "music")
-    ov["look_accent_color"] = edl.look_accent_color or look.captions.accent_hex
-    ov["look_caption_family"] = look.captions.style_family
-    ov["look_config"] = look.model_dump()
-    ov["disable_virtual_room"] = bool(non_portrait)
+    ov["look_preset"] = eff_look.preset_id
+    ov["content_domain"] = policy.domain
+    ov["is_music_video"] = bool(ov.get("is_music_video") or edl.genre == "music" or policy.domain == "music_video")
+    ov["look_accent_color"] = edl.look_accent_color or eff_look.captions.accent_hex
+    ov["look_caption_family"] = eff_look.captions.style_family
+    ov["look_config"] = eff_look.model_dump()
+    ov["disable_virtual_room"] = bool(non_portrait or not policy.allow_virtual_studio)
     ov["mograph_cues"] = [c.model_dump() for c in edl.mograph_cues]
     ov["caption_bursts"] = [b.model_dump() for b in edl.caption_bursts]
     ov["audio_vacuums"] = [v.model_dump() for v in edl.audio_plan.audio_vacuums]
@@ -324,6 +370,8 @@ async def orchestrate_clip_edl(
     audio_plan: AudioPlan,
     hook_plan: HookPlan,
     genre: str = "podcast",
+    content_domain: str | None = None,
+    content_domain_reason: str = "",
     climax_ts: float | None = None,
     ending_type: str = "takeaway",
     look_preset: str = "classic",
@@ -341,22 +389,33 @@ async def orchestrate_clip_edl(
 ) -> tuple[ClipEDL, ClipManifest, TextLayoutConfig]:
     """Central Deterministic Showrunner Join Resolver + Optional Critic Pass A Single-Retry Loop."""
     settings = settings or get_settings()
-    look = resolve_look_preset(
+    resolved_domain = normalize_content_domain(content_domain or genre)
+    policy = get_content_policy(resolved_domain)
+    raw_look = resolve_look_preset(
         look_preset,
         custom_look_dict=custom_look_dict,
         brand_kit_override=brand_kit_override,
         accent_color_override=look_accent_color,
+        fallback_domain=resolved_domain,
     )
+    look = adapt_look_to_policy(raw_look, policy)
     dur = max(
         0.5,
         max((s.end for s in (manifest.shots or [])), default=0.0),
         max((w.end for w in (manifest.captions.words or [])), default=0.0),
     )
 
+    valid_genres = {
+        "comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music",
+        "podcast_talk", "educational_explainer", "standup_comedy", "movie_drama_scene",
+        "cartoon_animation", "music_video", "vlog_story",
+    }
     edl = ClipEDL(
         clip_id=clip_id,
         job_id=job_id,
-        genre=genre if genre in ("comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer", "music") else "podcast",  # type: ignore[arg-type]
+        genre=genre if genre in valid_genres else resolved_domain,  # type: ignore[arg-type]
+        content_domain=resolved_domain,
+        content_domain_reason=content_domain_reason or policy.look_adaptation_note[:160],
         language=manifest.language,
         duration_sec=round(dur, 3),
         climax_ts=climax_ts,

@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import httpx
 
 from backend.config import Settings, get_settings
+from worker.content_policy import get_content_policy
 from worker.edl_schema import ClipEDL, CriticAxisScores, CriticScorecard
 from worker.font_registry import canvas_safe_rect, contains_devanagari, escape_ffmpeg_filter_path
 from worker.highlights import _extract_json_payload
@@ -67,6 +68,7 @@ def _deterministic_pass_a_lint(
     penalties = {"hook": 0.0, "clarity": 0.0, "pacing": 0.0, "visual": 0.0, "brief_fit": 0.0}
 
     dur = max(0.5, float(edl.duration_sec))
+    policy = get_content_policy(edl.content_domain or edl.genre)
 
     # 1. Static gap check (<= 6.0s between pattern interrupts when clip > 7s)
     if dur >= 7.0:
@@ -85,14 +87,28 @@ def _deterministic_pass_a_lint(
             penalties["pacing"] += 2.0
             failing_agents.append("rhythm_planner")
 
-    # 2. Non-spoiler hook_bar_text check
+    # 2. Non-spoiler hook_bar_text check (skip empty check when domain disables HookBar)
     hb = (edl.hook_plan.hook_bar_text or "").strip()
     if len(hb.split()) > 6 or len(hb) > 42:
         issues.append("hook_bar_text exceeds 6 words / 42 chars")
         penalties["hook"] += 1.8
-    if not hb:
+    if not hb and policy.hook_bar_policy != "off":
         issues.append("hook_bar_text is empty")
         penalties["hook"] += 1.5
+
+    # 2b. Domain policy mograph & audio compliance
+    allowed_prims = set(policy.allowed_mograph_primitives)
+    for mc in edl.mograph_cues:
+        if mc.primitive not in allowed_prims:
+            issues.append(f"Disallowed primitive '{mc.primitive}' for domain '{policy.domain}'")
+            penalties["visual"] += 2.2
+            penalties["brief_fit"] += 1.5
+            failing_agents.append("rhythm_planner")
+            break
+    if not policy.allow_synthetic_music_bed and edl.audio_plan.music_mood != "none":
+        issues.append(f"Synthetic music_mood '{edl.audio_plan.music_mood}' forbidden for domain '{policy.domain}'")
+        penalties["brief_fit"] += 2.0
+        failing_agents.append("sound_director")
 
     # 3. Duplicate behind-head words & overlapping depth/broll
     bh_words: list[str] = []
@@ -167,6 +183,7 @@ async def audit_edl_pass_a(
     """Critic Pass A: Pre-render deterministic EDL audit + compact OpenRouter rubric (~1s)."""
     settings = settings or get_settings()
     eff_look = look or resolve_look_preset(edl.look_preset)
+    policy = get_content_policy(edl.content_domain or edl.genre)
     issues, det_failing, penalties = _deterministic_pass_a_lint(
         edl=edl,
         manifest=manifest,
@@ -190,18 +207,21 @@ async def audit_edl_pass_a(
             "Content-Type": "application/json",
         }
         digest = {
+            "content_domain": policy.domain,
             "genre": edl.genre,
             "look": edl.look_preset,
             "duration_sec": edl.duration_sec,
             "hook_mode": edl.hook_plan.hook_mode,
             "hook_bar_text": edl.hook_plan.hook_bar_text,
             "mograph_count": len(edl.mograph_cues),
+            "mograph_intentionally_empty": not bool(policy.allowed_mograph_primitives),
             "burst_count": len(edl.caption_bursts),
             "audio_vacuums": len(edl.audio_plan.audio_vacuums),
             "deterministic_issues": issues,
         }
         prompt = (
-            "Score this short-form video EDL cleanly (0-10 per axis: hook, clarity, pacing, visual, brief_fit).\n"
+            "Score this short-form video EDL cleanly (0-10 per axis: hook, clarity, pacing, visual, brief_fit). "
+            "IMPORTANT: When mograph_intentionally_empty=true (e.g. movie_drama_scene, cartoon_animation), having mograph_count=0 and hook_bar_text='' is the CORRECT art direction—do NOT penalize visual/pacing/hook for omitted UI cards.\n"
             'JSON: {"hook": float, "clarity": float, "pacing": float, "visual": float, "brief_fit": float, '
             '"notes": [str], "failing_agents": ["rhythm_planner"|"caption_art_director"|"sound_director"]}\n'
             f"EDL:\n{json.dumps(digest)}"
@@ -288,9 +308,15 @@ def extract_pass_b_preview_frames(
 
     rendered_mp4 = clip_dir / "rendered.mp4"
     clean_mp4 = clip_dir / "clean_reframed.mp4"
-    ass_file = clip_dir / "clip.ass"
+    ass_file = next(
+        (cand for cand in (clip_dir / "foreground_captions.ass", clip_dir / "clip.ass") if cand.exists()),
+        clip_dir / "clip.ass",
+    )
     if rendered_mp4.exists() and rendered_mp4.stat().st_size > 10_000 and (
-        manifest.depth_applied or not clean_mp4.exists() or edl.look_preset in ("explainer", "retro", "vox_collage")
+        manifest.depth_applied
+        or not clean_mp4.exists()
+        or edl.look_preset in ("explainer", "retro", "vox_collage")
+        or getattr(manifest, "depth_render_mode", "") == "front_only"
     ):
         src_video = rendered_mp4
         vf_base = f"scale={pw}:{ph}:flags=lanczos"
@@ -437,6 +463,7 @@ async def audit_preview_pass_b(
     _ = look or resolve_look_preset(edl.look_preset)
     frames = extract_pass_b_preview_frames(edl=edl, manifest=manifest, clip_dir=clip_dir, max_edge=796)
 
+    policy = get_content_policy(edl.content_domain or edl.genre)
     has_dev = contains_devanagari(
         " ".join(cb.text for cb in edl.caption_bursts) + " " + (edl.hook_plan.hook_bar_text or "")
     )
@@ -451,13 +478,23 @@ async def audit_preview_pass_b(
             "Authorization": f"Bearer {settings.openrouter_api_key or 'test-key'}",
             "Content-Type": "application/json",
         }
+        look_note = (
+            "Note: look='aurora' means warm amber/gold film accents, NOT northern-lights greens/purples."
+            if str(edl.look_preset).lower() == "aurora"
+            else ""
+        )
+        domain_note = (
+            f"ContentDomain='{policy.domain}': UI cards/graphics are intentionally OMITTED for clean cinema/comedy/cartoon/song framing."
+            if not policy.allowed_mograph_primitives
+            else f"ContentDomain='{policy.domain}'."
+        )
         content_parts: list[dict[str, Any]] = [
             {
                 "type": "text",
                 "text": (
                     f"Audit these {len(frames)} preview frames for look='{edl.look_preset}' aspect='{edl.output_aspect}'. "
-                    f"Devanagari present={has_dev}. Check face/text overlap, clipped HookBar or watermark, safe-rect bleed, "
-                    "alpha halos, and text legibility. Score each axis strictly on a 0.0 to 10.0 scale (e.g. 8.5, NEVER 0..1 floats). "
+                    f"{domain_note} {look_note} Devanagari present={has_dev}. Check face/text overlap, clipped HookBar or watermark, safe-rect bleed, "
+                    "black letterbox bars, alpha halos, and text legibility. Score each axis strictly on a 0.0 to 10.0 scale (e.g. 8.5, NEVER 0..1 floats). "
                     "Suggest optional bounded coordinate nudges (+/-60..120px) if needed.\n"
                     'JSON ONLY: {"hook": float, "clarity": float, "pacing": float, "visual": float, "brief_fit": float, '
                     '"issues": [str], "nudges": [{"target": "captions|hook_bar|depth_beat", "dx_px": int, "dy_px": int, "id": str|null}]}'

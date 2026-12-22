@@ -536,7 +536,7 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                         ),
                         edl_json=edl_obj.model_dump_json() if edl_obj is not None else None,
                         critic_scorecard_json=json.dumps(scorecard_payload) if scorecard_payload is not None else None,
-                        editorial_genre=edl_obj.genre if edl_obj is not None else "podcast",
+                        editorial_genre=(edl_obj.content_domain or edl_obj.genre) if edl_obj is not None else "podcast",
                         hook_mode=edl_obj.hook_plan.hook_mode if edl_obj is not None else "straight_cold_open",
                         look_preset=edl_obj.look_preset if edl_obj is not None else look_preset,
                         look_accent_color=edl_obj.look_accent_color if edl_obj is not None else look_accent_color,

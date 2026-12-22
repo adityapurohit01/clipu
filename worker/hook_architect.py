@@ -15,6 +15,7 @@ from typing import Any, Sequence
 import httpx
 
 from backend.config import Settings, get_settings
+from worker.content_policy import ContentPolicy, build_agent_capability_brief, get_content_policy
 from worker.edl_schema import BriefConstraints, HookPlan, TimeRange
 from worker.highlights import _extract_json_payload
 from worker.ingest import probe_media
@@ -75,9 +76,13 @@ def enforce_teaser_integrity_guard(
     enable_hook_swap: bool,
     brief_constraints: BriefConstraints | None,
     look: LookPresetConfig,
+    content_policy: ContentPolicy | None = None,
 ) -> HookPlan:
-    """Pure-Python Teaser Integrity Guard: strictly validates teaser_hook_swap rules."""
-    clamped_bar = _clamp_hook_bar_text(plan.hook_bar_text)
+    """Pure-Python Teaser Integrity Guard: strictly validates teaser_hook_swap & HookBar policy rules."""
+    bar_txt = _clamp_hook_bar_text(plan.hook_bar_text)
+    if content_policy is not None and content_policy.hook_bar_policy == "off":
+        bar_txt = ""
+    clamped_bar = bar_txt
     if plan.hook_mode != "teaser_hook_swap":
         return HookPlan(
             hook_mode=plan.hook_mode,
@@ -89,9 +94,11 @@ def enforce_teaser_integrity_guard(
         )
 
     forbid_reorder = bool(brief_constraints and brief_constraints.forbid_reordering)
+    policy_forbids_swap = bool(content_policy is not None and not content_policy.allow_teaser_swap)
     if (
         not enable_hook_swap
         or forbid_reorder
+        or policy_forbids_swap
         or not look.allows_cutaways
         or clip_duration < 18.0
         or plan.teaser_source_range is None
@@ -154,15 +161,20 @@ def _build_deterministic_hook_plan(
     enable_hook_swap: bool,
     brief_constraints: BriefConstraints | None,
     look: LookPresetConfig,
+    content_policy: ContentPolicy | None = None,
 ) -> HookPlan:
-    bar_txt = _clamp_hook_bar_text(on_screen_hook or "Watch what happens next")
+    bar_txt = "" if (content_policy and content_policy.hook_bar_policy == "off") else _clamp_hook_bar_text(
+        on_screen_hook or "Watch what happens next"
+    )
     first_w_start = float(words[0].start) if words else 0.0
     frame_zero = round(max(0.0, first_w_start - 0.12), 3) if first_w_start > 0.25 else 0.0
 
     forbid_reorder = bool(brief_constraints and brief_constraints.forbid_reordering)
+    policy_allows_swap = True if content_policy is None else bool(content_policy.allow_teaser_swap)
     can_swap = (
         enable_hook_swap
         and not forbid_reorder
+        and policy_allows_swap
         and look.allows_cutaways
         and clip_duration >= 18.0
         and len(words) >= 12
@@ -203,6 +215,7 @@ async def plan_hook(
     look_preset: str | LookPresetConfig = "classic",
     enable_hook_swap: bool = True,
     brief_constraints: BriefConstraints | None = None,
+    content_policy: ContentPolicy | None = None,
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
@@ -210,6 +223,7 @@ async def plan_hook(
     """Agent 2 (Hook Architect): plan opening hook & optional word-aligned 1.5-2.5s teaser swap."""
     settings = settings or get_settings()
     look = look_preset if isinstance(look_preset, LookPresetConfig) else resolve_look_preset(look_preset)
+    policy = content_policy or get_content_policy(genre)
     fallback = _build_deterministic_hook_plan(
         words=words,
         clip_duration=clip_duration,
@@ -218,6 +232,7 @@ async def plan_hook(
         enable_hook_swap=enable_hook_swap,
         brief_constraints=brief_constraints,
         look=look,
+        content_policy=policy,
     )
 
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
@@ -228,6 +243,7 @@ async def plan_hook(
             enable_hook_swap=enable_hook_swap,
             brief_constraints=brief_constraints,
             look=look,
+            content_policy=policy,
         )
 
     model = settings.openrouter_llm_model or settings.openrouter_highlight_model
@@ -240,14 +256,22 @@ async def plan_hook(
     can_suggest_swap = (
         enable_hook_swap
         and not (brief_constraints and brief_constraints.forbid_reordering)
+        and bool(policy.allow_teaser_swap)
         and look.allows_cutaways
         and clip_duration >= 18.0
     )
+    cap_brief = build_agent_capability_brief(policy, look, agent_role="hook")
+    bar_rule = (
+        'HookBar policy is OFF for this cinema/music clip: return hook_bar_text="".\n'
+        if policy.hook_bar_policy == "off"
+        else "Write a curiosity-gap hook_bar_text (<=6 words, <=42 chars, NEVER spoil the punchline).\n"
+    )
     prompt = (
-        f"Genre: {genre} | Look: {look.preset_id} | Duration: {clip_duration:.2f}s | Climax: {climax_ts or 0.0:.2f}s\n"
+        f"{cap_brief}\n"
+        f"Look: {look.preset_id} | Duration: {clip_duration:.2f}s | Climax: {climax_ts or 0.0:.2f}s\n"
         f"Suggested hook: {on_screen_hook!r}\n"
         f"Teaser swap allowed: {can_suggest_swap} (if true, teaser_source_range must be 1.5s-2.5s starting >= 8.0s).\n"
-        "Write a curiosity-gap hook_bar_text (<=6 words, <=42 chars, NEVER spoil the punchline).\n"
+        f"{bar_rule}"
         'Respond strictly as JSON: {"hook_mode": "straight_cold_open|teaser_hook_swap|question_lead", '
         '"teaser_source_range": {"start": float, "end": float, "reason": str} | null, '
         '"teaser_transition": "flash_whoosh|hard_cut", "hook_bar_text": str, '
@@ -290,6 +314,7 @@ async def plan_hook(
                 enable_hook_swap=enable_hook_swap,
                 brief_constraints=brief_constraints,
                 look=look,
+                content_policy=policy,
             )
     except Exception as exc:
         logger.warning("Hook Architect LLM failed (%s); using deterministic fallback", exc)
@@ -300,6 +325,7 @@ async def plan_hook(
             enable_hook_swap=enable_hook_swap,
             brief_constraints=brief_constraints,
             look=look,
+            content_policy=policy,
         )
 
 

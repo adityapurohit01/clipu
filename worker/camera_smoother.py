@@ -19,14 +19,21 @@ def _clamp_crop_box(
     crop_h: int,
     src_w: int,
     src_h: int,
+    y_min_bound: int = 0,
+    y_max_bound: int | None = None,
 ) -> list[int]:
+    lo_y = max(0, int(y_min_bound))
+    hi_y = min(src_h, int(y_max_bound)) if y_max_bound is not None else src_h
+    if hi_y - lo_y < 16:
+        lo_y, hi_y = 0, src_h
+    act_h = hi_y - lo_y
     cw = max(2, min(src_w, crop_w))
-    ch = max(2, min(src_h, crop_h))
+    ch = max(2, min(act_h, crop_h))
     # Ensure even dimensions for YUV420p compatibility
     cw -= cw % 2
     ch -= ch % 2
     x1 = int(round(max(0.0, min(float(src_w - cw), cx - cw / 2.0))))
-    y1 = int(round(max(0.0, min(float(src_h - ch), cy - ch / 2.0))))
+    y1 = int(round(max(float(lo_y), min(float(hi_y - ch), cy - ch / 2.0))))
     return [x1, y1, x1 + cw, y1 + ch]
 
 
@@ -125,14 +132,21 @@ def _solve_single_pane_trajectory(
     target_aspect: float,
     peak_seconds: Iterable[int],
     camera_physics: CameraPhysicsConfig | None = None,
+    letterbox_bounds: tuple[int, int] | None = None,
 ) -> PaneSpec:
     """Apply all 5 cinematic camera rules per shot to compute a stationary or panning PaneSpec."""
-    crop_w, crop_h = _target_crop_size_for_aspect(src_w, src_h, target_aspect)
+    lo_y, hi_y = (
+        (max(0, int(letterbox_bounds[0])), min(src_h, int(letterbox_bounds[1])))
+        if letterbox_bounds is not None and (letterbox_bounds[1] - letterbox_bounds[0]) >= 32
+        else (0, src_h)
+    )
+    active_h = max(2, hi_y - lo_y)
+    crop_w, crop_h = _target_crop_size_for_aspect(src_w, active_h, target_aspect)
     sf, ef = max(0, shot.start_frame), max(shot.start_frame + 1, shot.end_frame)
     phys = camera_physics or CameraPhysicsConfig()
 
     if not tracks:
-        box = _clamp_crop_box(src_w / 2.0, src_h / 2.0, crop_w, crop_h, src_w, src_h)
+        box = _clamp_crop_box(src_w / 2.0, (lo_y + hi_y) / 2.0, crop_w, crop_h, src_w, src_h, lo_y, hi_y)
         return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=[])
 
     # Rule 4 (Cut Snap): hard-reset active track selection at frame 0 of this shot,
@@ -250,7 +264,7 @@ def _solve_single_pane_trajectory(
             z_push = max(1.06, base_zoom) + 0.04 * (ki / max(1, n_kf))
             zw = int(round(crop_w / z_push))
             zh = int(round(crop_h / z_push))
-            kfs.append(PaneKeyframe(t=t_rel, crop_box=_clamp_crop_box(sx, med_cy, zw, zh, src_w, src_h), zoom=round(z_push, 3)))
+            kfs.append(PaneKeyframe(t=t_rel, crop_box=_clamp_crop_box(sx, med_cy, zw, zh, src_w, src_h, lo_y, hi_y), zoom=round(z_push, 3)))
         return PaneSpec(mode="DYNAMIC_PAN", crop_box=kfs[0].crop_box, keyframes=kfs)
 
     if x_span <= dead_zone_px and not has_peak and phys.mode != "head_lock":
@@ -258,7 +272,7 @@ def _solve_single_pane_trajectory(
         med_cy = float(sorted(raw_centers_y)[len(raw_centers_y) // 2])
         eff_w = int(round(crop_w / base_zoom))
         eff_h = int(round(crop_h / base_zoom))
-        box = _clamp_crop_box(med_cx, med_cy, eff_w, eff_h, src_w, src_h)
+        box = _clamp_crop_box(med_cx, med_cy, eff_w, eff_h, src_w, src_h, lo_y, hi_y)
         kfs = [PaneKeyframe(t=0.0, crop_box=box, zoom=base_zoom)] if base_zoom > 1.01 else []
         return PaneSpec(mode="STATIONARY", crop_box=box, keyframes=kfs)
 
@@ -279,7 +293,7 @@ def _solve_single_pane_trajectory(
     # Rule 5 (Sub-pixel panning + optional 1.05x smart punch-in on acoustic peak)
     base_eff_w = int(round(crop_w / base_zoom))
     base_eff_h = int(round(crop_h / base_zoom))
-    base_box = _clamp_crop_box(smooth_x[0], smooth_y[0], base_eff_w, base_eff_h, src_w, src_h)
+    base_box = _clamp_crop_box(smooth_x[0], smooth_y[0], base_eff_w, base_eff_h, src_w, src_h, lo_y, hi_y)
     keyframes: list[PaneKeyframe] = []
     kf_sec = 0.25 if x_span > (0.15 * src_w) else 0.5
     sample_interval = max(1, int(round(fps * kf_sec)))
@@ -290,12 +304,12 @@ def _solve_single_pane_trajectory(
         zoom = max(base_zoom, 1.05 if abs_sec in peak_set else 1.0)
         eff_w = int(round(crop_w / zoom))
         eff_h = int(round(crop_h / zoom))
-        kf_box = _clamp_crop_box(smooth_x[offset], smooth_y[offset], eff_w, eff_h, src_w, src_h)
+        kf_box = _clamp_crop_box(smooth_x[offset], smooth_y[offset], eff_w, eff_h, src_w, src_h, lo_y, hi_y)
         keyframes.append(PaneKeyframe(t=t_rel, crop_box=kf_box, zoom=zoom))
 
     if keyframes and keyframes[-1].t < round((len(smooth_x) - 1) / max(1.0, fps), 3):
         t_end = round((len(smooth_x) - 1) / max(1.0, fps), 3)
-        kf_end = _clamp_crop_box(smooth_x[-1], smooth_y[-1], base_eff_w, base_eff_h, src_w, src_h)
+        kf_end = _clamp_crop_box(smooth_x[-1], smooth_y[-1], base_eff_w, base_eff_h, src_w, src_h, lo_y, hi_y)
         keyframes.append(PaneKeyframe(t=t_end, crop_box=kf_end, zoom=base_zoom))
 
     return PaneSpec(mode="DYNAMIC_PAN", crop_box=base_box, keyframes=keyframes)
@@ -371,11 +385,17 @@ def solve_camera_shots(
     target_aspect: float = 9.0 / 16.0,
     teaser_seam_sec: float | None = None,
     camera_physics: CameraPhysicsConfig | None = None,
+    letterbox_bounds: tuple[int, int] | None = None,
 ) -> list[ShotSpec]:
     """Combine Stage 4 shots, Stage 5 VLM layouts, and Stage 6 tracks into ShotSpecs."""
     peak_list = list(peak_seconds)
     effective_shots = split_shots_at_teaser_seam(shots, teaser_seam_sec, fps)
     out_specs: list[ShotSpec] = []
+    lb_lo, lb_hi = (
+        (max(0, int(letterbox_bounds[0])), min(src_h, int(letterbox_bounds[1])))
+        if letterbox_bounds is not None and (letterbox_bounds[1] - letterbox_bounds[0]) >= 32
+        else (0, src_h)
+    )
 
     for shot in effective_shots:
         decision = layout_decisions.get(shot.shot_id)
@@ -455,13 +475,16 @@ def solve_camera_shots(
 
         if layout == "WIDE_BLUR":
             # Full-width (or cleanly bounded wide graphic) foreground over blurred background.
-            # Avoid thin horizontal letterbox strips returned by VLM on 16:9 panels.
-            full_box = [0, 0, src_w - (src_w % 2), src_h - (src_h % 2)]
+            # Strip any static horizontal cinema letterbox bars cleanly!
+            full_box = [0, lb_lo, src_w - (src_w % 2), lb_hi - ((lb_hi - lb_lo) % 2)]
             if decision and decision.box_2d:
                 cand_box = box_2d_to_pixels(decision.box_2d, src_w, src_h)
+                cand_box[1] = max(lb_lo, cand_box[1])
+                cand_box[3] = min(lb_hi, cand_box[3])
                 bw = cand_box[2] - cand_box[0]
                 bh = cand_box[3] - cand_box[1]
-                fg_box = cand_box if (bh >= src_h * 0.65 and bw >= src_w * 0.45) else full_box
+                act_h = max(2, lb_hi - lb_lo)
+                fg_box = cand_box if (bh >= act_h * 0.65 and bw >= src_w * 0.45) else full_box
             else:
                 fg_box = full_box
             out_specs.append(
@@ -486,6 +509,7 @@ def solve_camera_shots(
             target_aspect=target_aspect,
             peak_seconds=peak_list,
             camera_physics=camera_physics,
+            letterbox_bounds=letterbox_bounds,
         )
         out_specs.append(
             ShotSpec(

@@ -131,7 +131,7 @@ export default function DashboardPage() {
   const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
   const [selectedBrandKitId, setSelectedBrandKitId] = useState<string>("");
   const [looks, setLooks] = useState<LookPresetSummary[]>([]);
-  const [lookPreset, setLookPreset] = useState<string>("classic");
+  const [lookPreset, setLookPreset] = useState<string>("auto");
   const [lookAccentColor, setLookAccentColor] = useState<string>("");
   const [outputAspect, setOutputAspect] = useState<"9:16" | "1:1" | "16:9">("9:16");
   const [scriptTopic, setScriptTopic] = useState<string>("");

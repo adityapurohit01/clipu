@@ -12,6 +12,12 @@ from typing import Any, Callable, Sequence
 import httpx
 
 from backend.config import Settings, get_settings
+from worker.content_policy import (
+    ContentPolicy,
+    adapt_look_to_policy,
+    build_agent_capability_brief,
+    get_content_policy,
+)
 from worker.edl_schema import AudioPlan, BriefConstraints, CaptionBurst, MographCue, SfxCue, TimeRange, VisualBeat
 from worker.highlights import _extract_json_payload
 from worker.look_presets import LookPresetConfig, resolve_look_preset
@@ -131,12 +137,21 @@ _UI_ONLY_PRIMS = frozenset({
 })
 
 
-def _effective_allowed_prims(look: LookPresetConfig, genre: str) -> list[str]:
-    prims = list(look.mograph.allowed_primitives or ["behind_head_word"])
+def _effective_allowed_prims(
+    look: LookPresetConfig,
+    genre: str,
+    content_policy: ContentPolicy | None = None,
+) -> list[str]:
+    policy = content_policy or get_content_policy(genre)
+    policy_allowed = list(policy.allowed_mograph_primitives)
+    if not policy_allowed:
+        return []
+    policy_set = set(policy_allowed)
+    look_prims = list(look.mograph.allowed_primitives or policy_allowed)
+    filtered = [p for p in look_prims if p in policy_set]
     if genre == "music":
-        music_prims = [p for p in prims if p not in _UI_ONLY_PRIMS]
-        return music_prims or ["behind_head_word", "behind_head_ambient_gfx", "blurred_pull_quote"]
-    return prims
+        filtered = [p for p in filtered if p not in _UI_ONLY_PRIMS]
+    return filtered
 
 
 def _deterministic_rhythm_plan(
@@ -146,14 +161,37 @@ def _deterministic_rhythm_plan(
     look: LookPresetConfig,
     climax_ts: float | None,
     genre: str = "podcast",
+    content_policy: ContentPolicy | None = None,
 ) -> RhythmPlanResult:
+    policy = content_policy or get_content_policy(genre)
+    eff_look = adapt_look_to_policy(look, policy)
     dur = max(1.0, float(clip_duration))
-    accent = look.captions.accent_hex or "#F5C451"
-    pid = look.preset_id
+    accent = eff_look.captions.accent_hex or "#F5C451"
+    pid = eff_look.preset_id
     beats: list[VisualBeat] = []
     cues: list[MographCue] = []
+    prims = _effective_allowed_prims(eff_look, genre, policy)
 
-    if pid == "wine":
+    # Movies, cartoons, and domains with 0 allowed mograph primitives get clean reaction punch-ins ONLY
+    if not prims:
+        t = 2.8 if dur >= 6.0 else 0.8
+        step = 4.6
+        while t + 0.8 < dur and len(beats) < 8:
+            e = round(min(dur - 0.15, t + 1.6), 3)
+            beats.append(
+                VisualBeat(
+                    start=round(t, 3),
+                    end=e,
+                    beat_type="zoom_punch_in",
+                    label="reaction_punch_in",
+                    query_or_text=_pick_impact_words(words, t, e, count=2),
+                    layer="foreground",
+                )
+            )
+            t += step
+        return RhythmPlanResult(visual_beats=beats, mograph_cues=[])
+
+    if pid == "wine" and policy.domain in ("podcast_talk", "educational_explainer", "vlog_story"):
         # 4 repeating ~3-9s beats: frosted phone -> trend line -> gold orb fan -> closing big word
         t = 0.35
         span = max(1.8, min(3.0, dur / 4.2))
@@ -233,7 +271,7 @@ def _deterministic_rhythm_plan(
         return RhythmPlanResult(visual_beats=beats, mograph_cues=cues)
 
     # Aurora signature OrionEdits flow: behind_head_word -> rings -> floating pull quote -> flow_comparison -> 3D card -> orb title card
-    if pid == "aurora" and genre != "music":
+    if pid == "aurora" and policy.domain in ("podcast_talk", "educational_explainer", "vlog_story"):
         seq = [
             "behind_head_word",
             "behind_head_ambient_gfx",
@@ -275,12 +313,13 @@ def _deterministic_rhythm_plan(
             idx += 1
         return RhythmPlanResult(visual_beats=beats, mograph_cues=cues)
 
-    # Layercut / Classic default rhythm grid (3-5s pattern interrupts)
-    cadence = max(2.8, float(look.mograph.beat_cadence_sec or 4.0))
+    # Policy-filtered default rhythm grid (3-5s pattern interrupts; capped on standup/music)
+    cadence = max(2.8, float(eff_look.mograph.beat_cadence_sec or 4.0))
     t = 0.4
-    prims = _effective_allowed_prims(look, genre)
     idx = 0
-    max_cues = 4 if genre == "music" else 6
+    max_cues = 3 if policy.domain in ("music_video", "standup_comedy") else 6
+    if policy.max_behind_head_words > 0 and max_cues > policy.max_behind_head_words and all(p == "behind_head_word" for p in prims):
+        max_cues = policy.max_behind_head_words
     while t + 1.0 < dur and len(cues) < max_cues:
         prim = prims[idx % len(prims)]
         e = round(min(dur - 0.2, t + 2.5), 3)
@@ -371,28 +410,37 @@ def _deterministic_sound_plan(
     mograph_cues: Sequence[MographCue],
     teaser_seam_sec: float | None,
     music_bed_requested: str = "auto",
+    genre: str = "podcast",
+    content_policy: ContentPolicy | None = None,
 ) -> AudioPlan:
-    mood = (
-        music_bed_requested
-        if music_bed_requested in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension")
-        else (look.audio_pace.default_music_mood or "lofi_podcast")
-    )
-    if mood == "auto":
-        mood = look.audio_pace.default_music_mood or "lofi_podcast"
+    policy = content_policy or get_content_policy(genre)
+    if not policy.allow_synthetic_music_bed:
+        mood = "none"
+    else:
+        mood = (
+            music_bed_requested
+            if music_bed_requested in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension")
+            else (look.audio_pace.default_music_mood or "lofi_podcast")
+        )
+        if mood == "auto":
+            mood = look.audio_pace.default_music_mood or "lofi_podcast"
 
     vacuums: list[TimeRange] = []
-    if look.audio_pace.enable_audio_vacuum and climax_ts is not None and clip_duration >= 6.0:
+    if policy.allow_audio_vacuum and look.audio_pace.enable_audio_vacuum and climax_ts is not None and clip_duration >= 6.0 and mood != "none":
         vs = round(max(0.5, min(clip_duration - 1.5, float(climax_ts) - 0.3)), 3)
         ve = round(min(clip_duration - 0.1, vs + 1.5), 3)
         if ve - vs >= 1.2:
             vacuums.append(TimeRange(start=vs, end=ve, reason="climax_punchline_vacuum"))
 
     sfx: list[SfxCue] = []
-    if teaser_seam_sec is not None and 0.4 <= teaser_seam_sec < clip_duration - 0.3:
-        sfx.append(SfxCue(time_sec=round(teaser_seam_sec, 3), sfx_key="whoosh_soft", reason="teaser_seam"))
-    for cue in mograph_cues:
-        if cue.start >= 0.4 and cue.start < clip_duration - 0.3:
-            sfx.append(SfxCue(time_sec=round(cue.start, 3), sfx_key="whoosh_soft" if cue.layer == "behind_head" else "pop_crisp", reason=cue.primitive))
+    if policy.sfx_policy != "none":
+        if teaser_seam_sec is not None and 0.4 <= teaser_seam_sec < clip_duration - 0.3 and policy.allow_teaser_swap:
+            sfx.append(SfxCue(time_sec=round(teaser_seam_sec, 3), sfx_key="whoosh_soft", reason="teaser_seam"))
+        for cue in mograph_cues:
+            if cue.start >= 0.4 and cue.start < clip_duration - 0.3:
+                sfx.append(SfxCue(time_sec=round(cue.start, 3), sfx_key="whoosh_soft" if cue.layer == "behind_head" else "pop_crisp", reason=cue.primitive))
+        if policy.sfx_policy == "sparse_comedy":
+            sfx = sfx[:1]
     return AudioPlan(music_mood=mood, audio_vacuums=vacuums, sfx_cues=sfx)  # type: ignore[arg-type]
 
 
@@ -447,33 +495,38 @@ async def run_rhythm_planner(
     genre: str,
     climax_ts: float | None,
     brief_constraints: BriefConstraints | None = None,
+    content_policy: ContentPolicy | None = None,
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> RhythmPlanResult:
     settings = settings or get_settings()
-    fb = _deterministic_rhythm_plan(words=words, clip_duration=clip_duration, look=look, climax_ts=climax_ts, genre=genre)
+    policy = content_policy or get_content_policy(genre)
+    eff_look = adapt_look_to_policy(look, policy)
+    fb = _deterministic_rhythm_plan(
+        words=words,
+        clip_duration=clip_duration,
+        look=eff_look,
+        climax_ts=climax_ts,
+        genre=genre,
+        content_policy=policy,
+    )
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
         return fb
 
-    examples = get_few_shot_examples(genre, look.preset_id)
+    examples = get_few_shot_examples(genre, eff_look.preset_id)
     ex_str = f"\nPositive creator edits: {json.dumps(examples, ensure_ascii=False)[:900]}" if examples else ""
     digest = " ".join(f"[{w.start:.1f}]{w.word}" for w in words[:220])[:3600]
-    allowed = _effective_allowed_prims(look, genre)
-    music_rule = (
-        "- MUSIC VIDEO MODE: Keep cues poetic/cinematic only (behind-head words, subtle behind-head rings/glow, or lyric pull quotes). NEVER use SaaS UI/checklist/dashboard cards.\n"
-        if genre == "music"
-        else ""
-    )
+    allowed = _effective_allowed_prims(eff_look, genre, policy)
+    cap_brief = build_agent_capability_brief(policy, eff_look, agent_role="rhythm")
     prompt = (
-        f"Look: {look.preset_id} | Genre: {genre} | Duration: {clip_duration:.1f}s | Allowed primitives: {allowed}\n"
-        f"Climax: {climax_ts or 0.0:.1f}s | Accent: {look.captions.accent_hex}{ex_str}\n"
-        "Plan 4-7 pattern-interrupt motion-graphics cues (3-5s spacing). Rules:\n"
-        f"{music_rule}"
+        f"{cap_brief}\n"
+        f"Look: {eff_look.preset_id} | Duration: {clip_duration:.1f}s | Allowed primitives: {allowed}\n"
+        f"Climax: {climax_ts or 0.0:.1f}s | Accent: {eff_look.captions.accent_hex}{ex_str}\n"
+        "Plan 3-6 visual pattern interrupts (3-5s spacing) obeying the domain's allowed capabilities above:\n"
+        "- If Allowed primitives is empty (e.g., movie_drama_scene / cartoon_animation), output mograph_cues=[] and ONLY subtle zoom_punch_in beats on key reaction moments.\n"
         "- Never repeat the same behind_head_word text; pick impactful nouns/numbers (never 'हां','तो','है','मैं').\n"
-        "- For blurred_pull_quote, set params.text to a vivid 4-7 word quote.\n"
-        "- For landing_page_card_dive/frosted_glass_card, set params.title (2-3 words) and params.rows (3 concise bullet strings).\n"
-        "- For Aurora flow comparison, use primitive='frosted_glass_card' with layer='interstitial', params.variant='flow_comparison', params.label_a, params.text_a, params.label_b, params.text_b; use params.variant='aurora_title_card' on blurred_pull_quote for an orb title card.\n"
+        "- Only use landing_page_card_dive / frosted_glass_card / flow_comparison / aurora_title_card when explicitly listed in Effective Mograph Primitives.\n"
         'JSON: {"mograph_cues": [{"id": str, "primitive": str, "layer": "behind_head|foreground|interstitial", "start": float, "end": float, "params": {"text": str, "rows": [str]}}], '
         '"visual_beats": [{"start": float, "end": float, "beat_type": "depth_hero|broll|zoom_punch_in|mograph", "label": str, "query_or_text": str, "layer": "behind_head|foreground|interstitial"}]}\n'
         f"TRANSCRIPT:\n{digest}"
@@ -542,7 +595,7 @@ async def run_rhythm_planner(
                 )
             )
         if valid_cues or valid_beats:
-            return RhythmPlanResult(visual_beats=valid_beats or fb.visual_beats, mograph_cues=valid_cues or fb.mograph_cues)
+            return RhythmPlanResult(visual_beats=valid_beats or fb.visual_beats, mograph_cues=valid_cues if allowed_set else [])
     except Exception as exc:
         logger.warning("Agent 3 RhythmPlanner failed (%s); using deterministic fallback", exc)
     _ = brief_constraints
@@ -555,21 +608,27 @@ async def run_caption_art_director(
     clip_duration: float,
     look: LookPresetConfig,
     genre: str,
+    content_policy: ContentPolicy | None = None,
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> CaptionArtResult:
     settings = settings or get_settings()
+    policy = content_policy or get_content_policy(genre)
     fb = _deterministic_caption_art(words=words, clip_duration=clip_duration, look=look)
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
         return fb
 
+    cap_brief = build_agent_capability_brief(policy, look, agent_role="caption")
+
     async def _run_caption_chunk(chunk_words: Sequence[TranscriptWord], chunk_offset_idx: int) -> tuple[list[CaptionBurst], dict[str, str]]:
         digest = " ".join(f"[{w.start:.2f}]{w.word}" for w in chunk_words)[:3200]
         prompt = (
-            f"Look: {look.preset_id} ({look.captions.style_family}) | Genre: {genre} | Words per burst: {look.captions.words_per_burst}\n"
-            "Group all these words into 2-4 word bursts preserving Hindi/Hinglish text verbatim. Pick <=20% power_words and sparse emojis (<=1 per 8s).\n"
-            'JSON: {"caption_bursts": [{"start": float, "end": float, "text": str, "power_words": [str], "emoji": str|null, "role": "hook|body|climax"}], '
+            f"{cap_brief}\n"
+            f"Look: {look.preset_id} ({look.captions.style_family}) | Words per burst: {look.captions.words_per_burst}\n"
+            "Group all these words into 2-4 word bursts preserving Hindi/Hinglish text verbatim. Pick <=20% power_words"
+            + (" and ZERO emojis.\n" if policy.domain in ("movie_drama_scene", "music_video") else " and sparse emojis (<=1 per 8s).\n")
+            + 'JSON: {"caption_bursts": [{"start": float, "end": float, "text": str, "power_words": [str], "emoji": str|null, "role": "hook|body|climax"}], '
             '"template_arc": {"hook": str, "body": str, "climax": str}}\n'
             f"WORDS:\n{digest}"
         )
@@ -636,11 +695,13 @@ async def run_sound_director(
     mograph_cues: Sequence[MographCue] = (),
     teaser_seam_sec: float | None = None,
     music_bed_requested: str = "auto",
+    content_policy: ContentPolicy | None = None,
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> AudioPlan:
     settings = settings or get_settings()
+    policy = content_policy or get_content_policy(genre)
     fb = _deterministic_sound_plan(
         clip_duration=clip_duration,
         look=look,
@@ -648,14 +709,20 @@ async def run_sound_director(
         mograph_cues=mograph_cues,
         teaser_seam_sec=teaser_seam_sec,
         music_bed_requested=music_bed_requested,
+        genre=genre,
+        content_policy=policy,
     )
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
         return fb
+    if not policy.allow_synthetic_music_bed and policy.sfx_policy == "none":
+        return fb
 
     digest = " ".join(f"[{w.start:.1f}]{w.word}" for w in words[:120])[:1800]
+    cap_brief = build_agent_capability_brief(policy, look, agent_role="sound")
     prompt = (
-        f"Look: {look.preset_id} | Genre: {genre} | Duration: {clip_duration:.1f}s | Climax: {climax_ts or 0.0:.1f}s\n"
-        "Select music_mood (none|lofi_podcast|tech_minimal|cinematic_tension), 1-2 audio_vacuums (1.2-2.0s music mute right before/on punchline), and sparse sfx_cues (riser_hook|whoosh_soft|pop_crisp|subtle_hit).\n"
+        f"{cap_brief}\n"
+        f"Look: {look.preset_id} | Duration: {clip_duration:.1f}s | Climax: {climax_ts or 0.0:.1f}s\n"
+        "Select music_mood (none|lofi_podcast|tech_minimal|cinematic_tension), audio_vacuums, and sfx_cues (riser_hook|whoosh_soft|pop_crisp|subtle_hit) obeying domain policy.\n"
         'JSON: {"music_mood": str, "audio_vacuums": [{"start": float, "end": float, "reason": str}], "sfx_cues": [{"time_sec": float, "sfx_key": str, "reason": str}]}\n'
         f"WORDS:\n{digest}"
     )
@@ -671,26 +738,30 @@ async def run_sound_director(
         mood = str(raw.get("music_mood") or fb.music_mood)
         if mood not in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension"):
             mood = fb.music_mood
-        if music_bed_requested == "none":
+        if music_bed_requested == "none" or not policy.allow_synthetic_music_bed:
             mood = "none"
         vacuums: list[TimeRange] = []
-        for v in raw.get("audio_vacuums") or []:
-            if not isinstance(v, dict):
-                continue
-            vs = max(0.0, float(v.get("start", 0.0)))
-            ve = min(clip_duration, float(v.get("end", vs + 1.4)))
-            if 1.0 <= (ve - vs) <= 2.4:
-                vacuums.append(TimeRange(start=round(vs, 3), end=round(ve, 3), reason=str(v.get("reason") or "punchline_drop")))
+        if policy.allow_audio_vacuum and mood != "none":
+            for v in raw.get("audio_vacuums") or []:
+                if not isinstance(v, dict):
+                    continue
+                vs = max(0.0, float(v.get("start", 0.0)))
+                ve = min(clip_duration, float(v.get("end", vs + 1.4)))
+                if 1.0 <= (ve - vs) <= 2.4:
+                    vacuums.append(TimeRange(start=round(vs, 3), end=round(ve, 3), reason=str(v.get("reason") or "punchline_drop")))
         sfx: list[SfxCue] = []
-        for sc in raw.get("sfx_cues") or []:
-            if not isinstance(sc, dict):
-                continue
-            t = max(0.0, min(clip_duration - 0.1, float(sc.get("time_sec", 0.0))))
-            key = str(sc.get("sfx_key") or "pop_crisp")
-            if key not in ("riser_hook", "whoosh_soft", "pop_crisp", "subtle_hit"):
-                key = "pop_crisp"
-            sfx.append(SfxCue(time_sec=round(t, 3), sfx_key=key, reason=str(sc.get("reason") or "")))  # type: ignore[arg-type]
-        return AudioPlan(music_mood=mood, audio_vacuums=vacuums or fb.audio_vacuums, sfx_cues=sfx or fb.sfx_cues)  # type: ignore[arg-type]
+        if policy.sfx_policy != "none":
+            for sc in raw.get("sfx_cues") or []:
+                if not isinstance(sc, dict):
+                    continue
+                t = max(0.0, min(clip_duration - 0.1, float(sc.get("time_sec", 0.0))))
+                key = str(sc.get("sfx_key") or "pop_crisp")
+                if key not in ("riser_hook", "whoosh_soft", "pop_crisp", "subtle_hit"):
+                    key = "pop_crisp"
+                sfx.append(SfxCue(time_sec=round(t, 3), sfx_key=key, reason=str(sc.get("reason") or "")))  # type: ignore[arg-type]
+            if policy.sfx_policy == "sparse_comedy":
+                sfx = sfx[:1]
+        return AudioPlan(music_mood=mood, audio_vacuums=vacuums or fb.audio_vacuums, sfx_cues=sfx if policy.sfx_policy != "none" else [])  # type: ignore[arg-type]
     except Exception as exc:
         logger.warning("Agent 5 SoundDirector failed (%s); using deterministic fallback", exc)
     return fb
@@ -706,11 +777,13 @@ async def run_parallel_specialists(
     teaser_seam_sec: float | None = None,
     music_bed_requested: str = "auto",
     brief_constraints: BriefConstraints | None = None,
+    content_policy: ContentPolicy | None = None,
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> tuple[RhythmPlanResult, CaptionArtResult, AudioPlan]:
     """Execute Agents 3, 4, and 5 concurrently via asyncio.gather inside Branch A."""
+    policy = content_policy or get_content_policy(genre)
     rhythm_task = run_rhythm_planner(
         words=words,
         clip_duration=clip_duration,
@@ -718,6 +791,7 @@ async def run_parallel_specialists(
         genre=genre,
         climax_ts=climax_ts,
         brief_constraints=brief_constraints,
+        content_policy=policy,
         settings=settings,
         llm_transport=llm_transport,
         cost_accumulator=cost_accumulator,
@@ -727,6 +801,7 @@ async def run_parallel_specialists(
         clip_duration=clip_duration,
         look=look,
         genre=genre,
+        content_policy=policy,
         settings=settings,
         llm_transport=llm_transport,
         cost_accumulator=cost_accumulator,
@@ -739,6 +814,7 @@ async def run_parallel_specialists(
         climax_ts=climax_ts,
         teaser_seam_sec=teaser_seam_sec,
         music_bed_requested=music_bed_requested,
+        content_policy=policy,
         settings=settings,
         llm_transport=llm_transport,
         cost_accumulator=cost_accumulator,

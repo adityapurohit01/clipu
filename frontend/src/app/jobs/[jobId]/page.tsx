@@ -1494,6 +1494,11 @@ export default function JobStudioPage() {
       )}
 
       <div className="flex flex-wrap items-center gap-2">
+        {selectedClip.editorial_genre && (
+          <span className="inline-flex items-center gap-1 rounded-full border border-[#181715]/15 bg-[#EAE5DC] px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#181715]">
+            {selectedClip.editorial_genre.replace(/_/g, " ")}
+          </span>
+        )}
         {selectedClip.look_preset && selectedClip.look_preset !== "classic" && (
           <span className="inline-flex items-center gap-1.5 rounded-full bg-[#181715] pl-1.5 pr-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#FCFBF8]">
             <img

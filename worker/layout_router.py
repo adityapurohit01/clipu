@@ -225,6 +225,7 @@ async def route_shot_layouts(
     cost_accumulator: list[float] | None = None,
     pre_sampled_keyframes: list[tuple[str, float, bytes]] | None = None,
     pre_sampled_heuristic_decisions: dict[str, ShotLayoutDecision] | None = None,
+    content_domain: str | None = None,
 ) -> tuple[dict[str, ShotLayoutDecision], str]:
     """Classify each shot into TRACK | SPLIT | SCREENCAST | GAMING | WIDE_BLUR via Qwen VLM."""
     settings = settings or get_settings()
@@ -242,9 +243,15 @@ async def route_shot_layouts(
         return _face_count_heuristic_decisions(clip_path, shots), "face_count_heuristic"
 
     shot_summary = ", ".join(f"{s.shot_id} ({s.start:.1f}s-{s.end:.1f}s)" for s in shots)
+    domain_note = ""
+    if content_domain in ("movie_drama_scene", "cartoon_animation", "standup_comedy"):
+        domain_note = (
+            f"\nCONTENT DOMAIN ({content_domain}): Prefer tight TRACK crop on the speaking/reacting character for single-subject shots; "
+            "use SPLIT when 2 faces dialogue side-by-side cleanly, and ONLY pick WIDE_BLUR when wide slapstick/multi-actor action cannot fit inside a single 9:16 frame.\n"
+        )
     prompt_text = (
         "You are an elite viral short-form video layout director converting 16:9 video shots into engaging 9:16 vertical layouts.\n"
-        f"Shots in this clip: {shot_summary}.\n"
+        f"Shots in this clip: {shot_summary}.{domain_note}\n"
         "For EACH shot_id, choose exactly ONE layout from:\n"
         "- TRACK: DEFAULT FOR PEOPLE TALKING — single speaker, shot-reverse-shot dialogue, OR comedy/podcast panel tables (tight vertical portrait crop tracking the active speaker beats blurry letterbox every time!).\n"
         "- SPLIT: ONLY when two distinct people are having back-and-forth dialogue or reacting visibly SIMULTANEOUSLY in >=50% of frames and far apart horizontally (left vs right).\n"

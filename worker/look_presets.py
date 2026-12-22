@@ -601,12 +601,20 @@ def resolve_look_preset(
     custom_look_dict: Optional[dict[str, Any]] = None,
     brand_kit_override: Optional[dict[str, Any]] = None,
     accent_color_override: Optional[str] = None,
+    fallback_domain: Optional[str] = None,
 ) -> LookPresetConfig:
-    """Resolve a built-in or custom look preset cleanly, applying optional accent & Brand Kit overrides."""
+    """Resolve a built-in, 'auto', or custom look preset cleanly, applying optional accent & Brand Kit overrides."""
     if custom_look_dict and isinstance(custom_look_dict, dict):
         base_cfg = LookPresetConfig.model_validate(custom_look_dict)
     else:
         pid = (preset_id or "classic").strip().lower()
+        if pid == "auto":
+            if fallback_domain:
+                from worker.content_policy import get_content_policy
+
+                pid = get_content_policy(fallback_domain).recommended_look_preset
+            else:
+                pid = "aurora"
         base_cfg = deepcopy(LOOK_PRESETS.get(pid, LOOK_PRESETS["classic"]))
 
     data = base_cfg.model_dump()
