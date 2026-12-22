@@ -24,7 +24,11 @@ from worker.edl_schema import (
     SfxCue,
     VisualBeat,
 )
-from worker.editorial_agents import CaptionArtResult, RhythmPlanResult
+from worker.editorial_agents import (
+    CaptionArtResult,
+    RhythmPlanResult,
+    _resolve_constrained_template_arc,
+)
 from worker.font_registry import canvas_safe_rect
 from worker.hook_architect import _clamp_hook_bar_text
 from worker.look_presets import LookPresetConfig, resolve_look_preset
@@ -278,21 +282,45 @@ def compile_edl_to_manifest(
     elif edl.hook_plan.hook_bar_text:
         manifest.on_screen_hook = edl.hook_plan.hook_bar_text
 
+    # Lock explicit Single Style or Multi-Pick Auto template_id/template_arc cleanly when selected
+    eff_tmode = (manifest.captions.template_mode or "auto").strip().lower()
+    eff_tid = (manifest.captions.template_id or "auto").strip()
+    if eff_tmode == "single" and eff_tid and eff_tid != "auto":
+        edl.template_arc = {"hook": eff_tid, "body": eff_tid, "climax": eff_tid}
+    elif eff_tmode == "auto_preferred" and manifest.captions.preferred_template_ids:
+        edl.template_arc = _resolve_constrained_template_arc(
+            edl.template_arc,
+            look=eff_look,
+            template_mode=eff_tmode,
+            template_id=eff_tid,
+            preferred_template_ids=manifest.captions.preferred_template_ids,
+        )
+
     # Map behind_head_word cues into DepthHeroBeat for backward-compatible WebGL2 proxy & libass fallback
     bh_beats: list[DepthHeroBeat] = []
-    for cue in edl.mograph_cues:
-        if cue.primitive == "behind_head_word" and cue.layer == "behind_head" and not non_portrait:
-            txt = str(cue.params.get("text") or "").strip()
-            if txt:
-                bh_beats.append(
-                    DepthHeroBeat(
-                        text=txt,
-                        start_sec=cue.start,
-                        end_sec=cue.end,
-                        emphasis="hook" if cue.start < 4.0 else "punchline",
-                        template_id=manifest.captions.template_id or "eclipse_depth",
+    allow_single_classic_depth = True
+    if eff_tmode == "single" and eff_tid not in ("", "auto") and eff_look.preset_id == "classic":
+        from worker.templates.registry import resolve_template_for_clip
+
+        allow_single_classic_depth = bool(
+            resolve_template_for_clip(
+                eff_tid, manifest.captions.preset, manifest.captions.template_overrides
+            ).style.has_depth_hero
+        )
+    if allow_single_classic_depth:
+        for cue in edl.mograph_cues:
+            if cue.primitive == "behind_head_word" and cue.layer == "behind_head" and not non_portrait:
+                txt = str(cue.params.get("text") or "").strip()
+                if txt:
+                    bh_beats.append(
+                        DepthHeroBeat(
+                            text=txt,
+                            start_sec=cue.start,
+                            end_sec=cue.end,
+                            emphasis="hook" if cue.start < 4.0 else "punchline",
+                            template_id=eff_tid if (eff_tmode == "single" and eff_tid != "auto") else (manifest.captions.template_id or "eclipse_depth"),
+                        )
                     )
-                )
     if bh_beats and policy.allow_portrait_matting:
         manifest.depth_hero_beats = bh_beats
     elif not policy.allow_portrait_matting:
@@ -383,6 +411,9 @@ async def orchestrate_clip_edl(
     brief_constraints: BriefConstraints | None = None,
     brand_kit_override: dict[str, Any] | None = None,
     custom_look_dict: dict[str, Any] | None = None,
+    template_mode: str | None = None,
+    template_id: str | None = None,
+    preferred_template_ids: Sequence[str] = (),
     critic_pass_a_fn: Callable[..., Any] | None = None,
     rerun_specialists_fn: Callable[..., Any] | None = None,
     settings: Settings | None = None,
@@ -430,7 +461,13 @@ async def orchestrate_clip_edl(
         visual_beats=list(rhythm_res.visual_beats),
         mograph_cues=list(rhythm_res.mograph_cues),
         caption_bursts=list(caption_res.caption_bursts),
-        template_arc=dict(caption_res.template_arc or {"hook": "hormozi_punch", "body": "ali_clean", "climax": "shamani_serif"}),
+        template_arc=_resolve_constrained_template_arc(
+            caption_res.template_arc,
+            look=look,
+            template_mode=template_mode or manifest.captions.template_mode,
+            template_id=template_id or manifest.captions.template_id,
+            preferred_template_ids=preferred_template_ids or manifest.captions.preferred_template_ids,
+        ),
         audio_plan=audio_plan,
         brief_constraints=brief_constraints or BriefConstraints(),
     )

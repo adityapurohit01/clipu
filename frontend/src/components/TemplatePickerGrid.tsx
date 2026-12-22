@@ -490,8 +490,8 @@ export function TemplatePickerGrid({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-[#181715]">
               {templateMode === "auto_preferred"
-                ? `Pick 2–4 Preferred Styles (${preferredTemplateIds.length}/4 selected)`
-                : "Caption & Motion-Typography Template"}
+                ? `Pick 2–4 Preferred Styles (${preferredTemplateIds.length}/4 selected) — Full Director & Story Clipping Stay Active`
+                : "Caption Style Lock (Full Director, Context Clipping & Polish Stay Active)"}
             </span>
             <div className="flex flex-wrap gap-1.5">
               {FILTER_TABS.map((tab) => (

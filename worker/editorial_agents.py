@@ -359,11 +359,47 @@ def _deterministic_rhythm_plan(
     return RhythmPlanResult(visual_beats=beats, mograph_cues=cues)
 
 
+def _resolve_constrained_template_arc(
+    arc: dict[str, Any] | None,
+    *,
+    look: LookPresetConfig,
+    template_mode: str = "auto",
+    template_id: str = "auto",
+    preferred_template_ids: Sequence[str] = (),
+) -> dict[str, str]:
+    """Honor Single Style and Multi-Pick Auto template constraints while keeping full Director flow."""
+    mode = (template_mode or "auto").strip().lower()
+    tid = (template_id or "auto").strip()
+    pref = [str(t).strip() for t in (preferred_template_ids or ()) if str(t).strip() and str(t).strip() != "auto"]
+    fb = look.captions.template_id_fallback or "hormozi_punch"
+    if mode == "single" and tid and tid != "auto":
+        return {"hook": tid, "body": tid, "climax": tid}
+    if mode == "auto_preferred" and pref:
+        raw_arc = arc or {}
+        hook_t = str(raw_arc.get("hook") or "")
+        body_t = str(raw_arc.get("body") or "")
+        climax_t = str(raw_arc.get("climax") or "")
+        return {
+            "hook": hook_t if hook_t in pref else pref[0],
+            "body": body_t if body_t in pref else pref[min(1, len(pref) - 1)],
+            "climax": climax_t if climax_t in pref else pref[-1],
+        }
+    raw_arc = arc or {}
+    return {
+        "hook": str(raw_arc.get("hook") or fb),
+        "body": str(raw_arc.get("body") or fb),
+        "climax": str(raw_arc.get("climax") or "shamani_serif"),
+    }
+
+
 def _deterministic_caption_art(
     *,
     words: Sequence[TranscriptWord],
     clip_duration: float,
     look: LookPresetConfig,
+    template_mode: str = "auto",
+    template_id: str = "auto",
+    preferred_template_ids: Sequence[str] = (),
 ) -> CaptionArtResult:
     w_per_burst = max(2, min(4, int(look.captions.words_per_burst or 3)))
     bursts: list[CaptionBurst] = []
@@ -395,10 +431,15 @@ def _deterministic_caption_art(
             last_emoji_t = s
         bursts.append(CaptionBurst(id=f"cb_{len(bursts)+1:03d}", start=s, end=e, text=txt, power_words=p_words, emoji=em, role=role))  # type: ignore[arg-type]
 
-    tpl_fb = look.captions.template_id_fallback or "hormozi_punch"
     return CaptionArtResult(
         caption_bursts=bursts,
-        template_arc={"hook": tpl_fb, "body": tpl_fb, "climax": "shamani_serif"},
+        template_arc=_resolve_constrained_template_arc(
+            None,
+            look=look,
+            template_mode=template_mode,
+            template_id=template_id,
+            preferred_template_ids=preferred_template_ids,
+        ),
     )
 
 
@@ -609,23 +650,38 @@ async def run_caption_art_director(
     look: LookPresetConfig,
     genre: str,
     content_policy: ContentPolicy | None = None,
+    template_mode: str = "auto",
+    template_id: str = "auto",
+    preferred_template_ids: Sequence[str] = (),
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
 ) -> CaptionArtResult:
     settings = settings or get_settings()
     policy = content_policy or get_content_policy(genre)
-    fb = _deterministic_caption_art(words=words, clip_duration=clip_duration, look=look)
+    fb = _deterministic_caption_art(
+        words=words,
+        clip_duration=clip_duration,
+        look=look,
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=preferred_template_ids,
+    )
     if not words or (not (settings.openrouter_api_key or "").strip() and llm_transport is None):
         return fb
 
     cap_brief = build_agent_capability_brief(policy, look, agent_role="caption")
+    tpl_constraint_note = ""
+    if (template_mode or "").strip().lower() == "single" and template_id not in ("", "auto"):
+        tpl_constraint_note = f" | Locked template_id: {template_id} (keep template_arc strictly '{template_id}')"
+    elif (template_mode or "").strip().lower() == "auto_preferred" and preferred_template_ids:
+        tpl_constraint_note = f" | Allowed templates for template_arc: {list(preferred_template_ids)}"
 
     async def _run_caption_chunk(chunk_words: Sequence[TranscriptWord], chunk_offset_idx: int) -> tuple[list[CaptionBurst], dict[str, str]]:
         digest = " ".join(f"[{w.start:.2f}]{w.word}" for w in chunk_words)[:3200]
         prompt = (
             f"{cap_brief}\n"
-            f"Look: {look.preset_id} ({look.captions.style_family}) | Words per burst: {look.captions.words_per_burst}\n"
+            f"Look: {look.preset_id} ({look.captions.style_family}) | Words per burst: {look.captions.words_per_burst}{tpl_constraint_note}\n"
             "Group all these words into 2-4 word bursts preserving Hindi/Hinglish text verbatim. Pick <=20% power_words"
             + (" and ZERO emojis.\n" if policy.domain in ("movie_drama_scene", "music_video") else " and sparse emojis (<=1 per 8s).\n")
             + 'JSON: {"caption_bursts": [{"start": float, "end": float, "text": str, "power_words": [str], "emoji": str|null, "role": "hook|body|climax"}], '
@@ -679,7 +735,14 @@ async def run_caption_art_director(
             for i, cb in enumerate(sorted(bursts, key=lambda x: (x.start, x.end)))
         ]
         if bursts:
-            return CaptionArtResult(caption_bursts=bursts, template_arc=merged_arc)
+            constrained_arc = _resolve_constrained_template_arc(
+                merged_arc,
+                look=look,
+                template_mode=template_mode,
+                template_id=template_id,
+                preferred_template_ids=preferred_template_ids,
+            )
+            return CaptionArtResult(caption_bursts=bursts, template_arc=constrained_arc)
     except Exception as exc:
         logger.warning("Agent 4 CaptionArtDirector failed (%s); using deterministic fallback", exc)
     return fb
@@ -778,6 +841,9 @@ async def run_parallel_specialists(
     music_bed_requested: str = "auto",
     brief_constraints: BriefConstraints | None = None,
     content_policy: ContentPolicy | None = None,
+    template_mode: str = "auto",
+    template_id: str = "auto",
+    preferred_template_ids: Sequence[str] = (),
     settings: Settings | None = None,
     llm_transport: httpx.AsyncBaseTransport | None = None,
     cost_accumulator: list[float] | None = None,
@@ -802,6 +868,9 @@ async def run_parallel_specialists(
         look=look,
         genre=genre,
         content_policy=policy,
+        template_mode=template_mode,
+        template_id=template_id,
+        preferred_template_ids=preferred_template_ids,
         settings=settings,
         llm_transport=llm_transport,
         cost_accumulator=cost_accumulator,

@@ -166,6 +166,11 @@ def _deterministic_pass_a_lint(
         issues.append("No caption_bursts generated")
         penalties["clarity"] += 2.0
         failing_agents.append("caption_art_director")
+    elif manifest.captions.words:
+        first_w = (manifest.captions.words[0].word or "").strip()
+        if first_w and first_w[0].islower() and first_w.lower() not in ("i", "i'm", "i've", "i'll"):
+            issues.append(f"Clip opens on lowercase mid-clause word {first_w!r}")
+            penalties["clarity"] += 0.8
 
     return issues, sorted(set(failing_agents)), penalties
 

@@ -27,7 +27,7 @@ export function LookPresetCarousel({
         <div className="flex items-center gap-1.5">
           <Sparkles className="h-3.5 w-3.5 text-[#E54826]" />
           <span className="text-xs font-bold text-[#181715]">
-            Art-Directed Look Presets (9 Signatures + Cloned Styles)
+            Art-Directed Look Presets (Full Editorial Director + Complete-Moment Clipping on All Looks)
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5">

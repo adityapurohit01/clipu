@@ -37,8 +37,8 @@ WINDOW_STRIDE = 576.0  # 20% overlap
 BUFFER_SEC = 5.0  # ±5.0s safety buffer for visual scene-cut snapping
 
 PACING_BOUNDS: dict[str, tuple[float, float]] = {
-    "auto_complete": (10.0, SAFE_RENDER_CEILING_SEC),
-    "punchy": (10.0, 55.0),
+    "auto_complete": (20.0, SAFE_RENDER_CEILING_SEC),
+    "punchy": (15.0, 60.0),
     "deep_dive": (35.0, SAFE_RENDER_CEILING_SEC),
 }
 VALID_ARC_TYPES: set[str] = {"joke", "story", "insight", "debate", "scene"}
@@ -275,6 +275,61 @@ def parse_depth_hero_beats(
 
 
 _SENTENCE_END_CHARS = (".", "?", "!", "।")
+_ORPHAN_OPENING_PREFIXES: tuple[str, ...] = (
+    "why would",
+    "how would",
+    "that thing",
+    "that's why",
+    "thats why",
+    "because",
+    "us cheez",
+    "उस चीज़",
+    "उस चीज",
+    "iske",
+    "uske",
+    "isliye",
+    "इसलिए",
+    "kyunki",
+    "क्योंकि",
+    "wait a minute",
+    "one minute",
+    "ek minute",
+    "एक minute",
+    "एक सेकंड",
+    "actually",
+    "yes",
+    "yeah",
+    "nope",
+    "haan",
+    "हां",
+    "हाँ",
+    "nahi",
+    "नहीं",
+    "toh",
+    "तो",
+)
+
+
+def _looks_like_orphan_reply_start(words: Sequence[TranscriptWord], start_idx: int) -> bool:
+    """Detect conversational replies or anaphoric openers missing their initiating question/setup."""
+    if start_idx <= 0 or start_idx >= len(words):
+        return False
+    head_tokens = [
+        re.sub(r"^[^\w\u0900-\u097F]+|[^\w\u0900-\u097F]+$", "", (w.word or "").lower())
+        for w in words[start_idx : min(len(words), start_idx + 4)]
+    ]
+    head_tokens = [t for t in head_tokens if t]
+    if not head_tokens:
+        return False
+    head_phrase = " ".join(head_tokens)
+    for pref in _ORPHAN_OPENING_PREFIXES:
+        if head_phrase == pref or head_phrase.startswith(pref + " "):
+            return True
+    first_raw = (words[start_idx].word or "").strip()
+    # Lowercase continuation word right after another speaker's line/question
+    if first_raw and first_raw[0].islower() and head_tokens[0] not in ("i",):
+        return True
+    return False
 
 
 def _snap_to_word_boundaries(
@@ -282,8 +337,9 @@ def _snap_to_word_boundaries(
     target_start: float,
     target_end: float,
     total_duration: float,
+    max_clip_duration: float = SAFE_RENDER_CEILING_SEC,
 ) -> tuple[float, float]:
-    """Snap candidate start/end timestamps cleanly to sentence/word boundaries so clauses are never cut."""
+    """Snap candidate start/end timestamps to complete-context sentence boundaries without trailing bleed."""
     if not words:
         s = max(0.0, min(target_start, max(0.0, total_duration - 1.0)))
         e = min(total_duration, max(s + 1.0, target_end))
@@ -311,13 +367,11 @@ def _snap_to_word_boundaries(
 
     # 1) Fix mid-sentence or trailing-punctuation-word cold starts (e.g. "much. You are..." -> "You are...")
     if not _is_sentence_start(start_idx):
-        # First check slightly forward (up to +1.8s) in case LLM clipped the trailing 1-2 words of prior speaker
         fwd_cand = None
         for i in range(start_idx + 1, min(n, start_idx + 7)):
             if words[i].start - words[start_idx].start <= 1.8 and i < end_idx and _is_sentence_start(i):
                 fwd_cand = i
                 break
-        # Also check backward up to -3.0s to include the full opening clause if forward didn't match closely
         bwd_cand = None
         for i in range(start_idx - 1, max(-1, start_idx - 14), -1):
             if words[start_idx].start - words[i].start <= 3.0 and _is_sentence_start(i):
@@ -328,30 +382,51 @@ def _snap_to_word_boundaries(
         elif fwd_cand is not None:
             start_idx = fwd_cand
     elif start_idx + 1 <= end_idx:
-        # If snapped word itself is a stray single leftover terminal word like "much." or "okay.", advance past it
         w_tok = (words[start_idx].word or "").strip()
         if w_tok.endswith(_SENTENCE_END_CHARS) and start_idx + 1 < end_idx:
             gap_next = words[start_idx + 1].start - words[start_idx].end
             if gap_next >= 0.25 or len(w_tok.rstrip(".?!।")) <= 8:
                 start_idx += 1
 
-    # 2) Fix mid-sentence or bleeding-prefix endings (e.g. "...started. This is" or cut before punchline end)
-    if end_idx > start_idx and not _is_sentence_end(end_idx):
-        fwd_end = None
-        for i in range(end_idx + 1, min(n, end_idx + 16)):
-            if words[i].end - words[end_idx].end <= 4.0 and _is_sentence_end(i):
-                fwd_end = i
+    # 1b) If opening is an orphan reply/back-reference (missing initiating question/premise), walk back cleanly
+    if start_idx > 0 and _looks_like_orphan_reply_start(words, start_idx):
+        cur_end_t = words[max(start_idx, end_idx)].end
+        for back_sentences in range(2):
+            prev_end_limit = max(0.0, words[start_idx].start - 11.0)
+            chosen_prev = None
+            for i in range(start_idx - 1, -1, -1):
+                if words[i].start < prev_end_limit:
+                    break
+                if (words[end_idx].end - words[i].start) > max_clip_duration:
+                    break
+                if _is_sentence_start(i) and (words[start_idx].start - words[i].start) >= 1.2:
+                    chosen_prev = i
+                    break
+            if chosen_prev is None or (cur_end_t - words[chosen_prev].start) > max_clip_duration:
                 break
-        # Check if LLM bled 1-3 words into a brand-new sentence after an already-complete sentence
-        bwd_end = None
-        for i in range(end_idx - 1, max(start_idx, end_idx - 6), -1):
-            if words[end_idx].end - words[i].end <= 2.2 and (words[i].word or "").strip().endswith(_SENTENCE_END_CHARS):
-                bwd_end = i
+            start_idx = chosen_prev
+            if not _looks_like_orphan_reply_start(words, start_idx):
                 break
-        if bwd_end is not None and (words[end_idx].end - words[bwd_end].end) <= 1.4:
-            end_idx = bwd_end
-        elif fwd_end is not None:
-            end_idx = fwd_end
+
+    # 2) Fix mid-sentence or orphan trailing-word endings (e.g. "...YouTube. अभी" -> "...YouTube.")
+    if end_idx > start_idx:
+        end_tok = (words[end_idx].word or "").strip()
+        if not end_tok.endswith(_SENTENCE_END_CHARS):
+            bwd_end = None
+            for i in range(end_idx - 1, max(start_idx, end_idx - 6), -1):
+                if words[end_idx].end - words[i].end <= 2.2 and (words[i].word or "").strip().endswith(_SENTENCE_END_CHARS):
+                    bwd_end = i
+                    break
+            if bwd_end is not None and (words[end_idx].end - words[bwd_end].end) <= 1.6:
+                end_idx = bwd_end
+            elif not _is_sentence_end(end_idx):
+                fwd_end = None
+                for i in range(end_idx + 1, min(n, end_idx + 16)):
+                    if words[i].end - words[end_idx].end <= 4.0 and _is_sentence_end(i):
+                        fwd_end = i
+                        break
+                if fwd_end is not None:
+                    end_idx = fwd_end
 
     if end_idx < start_idx:
         end_idx = start_idx
@@ -1092,10 +1167,6 @@ async def curate_highlights(
             effective_max = min(effective_max, 59.0)
         if brief_constraints.max_duration_sec is not None:
             effective_max = min(effective_max, float(brief_constraints.max_duration_sec))
-    if look_preset and compute_mode == "local_amd" and not full_clip:
-        look_cfg = resolve_look_preset(look_preset)
-        if look_cfg.default_local_clip_cap_sec is not None:
-            effective_max = min(effective_max, float(look_cfg.default_local_clip_cap_sec))
     cleaned_desc_tags = clean_source_tags(scraped_description_hashtags or [])
     cleaned_vid_tags = clean_source_tags(scraped_video_tags or [])
     prompt_query = (custom_prompt or "").strip()[:300]
@@ -1144,7 +1215,7 @@ async def curate_highlights(
     min_sec, mode_max_sec = PACING_BOUNDS.get(pacing_mode, PACING_BOUNDS["auto_complete"])
     max_sec = min(mode_max_sec, effective_max)
     min_sec = min(min_sec, max_sec * 0.75)
-    if dur < min_sec:
+    if dur < min_sec * 1.35:
         min_sec = max(2.0, dur * 0.5)
     prompt_max = min(174.0, max_sec)
 
@@ -1198,8 +1269,8 @@ async def curate_highlights(
         "tight high-retention pacing is king: 22-65s clips with fast payoff beat slow 100s+ rambling unless a multi-beat story earns the length; "
         f"completeness ALWAYS overrides duration—NEVER cut mid-sentence or before the punchline/laugh lands, and ALWAYS stay <= {prompt_max:.0f}s and <= 179.5s).\n"
         "RULES:\n"
-        "1. Set is_complete_arc=true ONLY if the clip opens cleanly on a scroll-stopping sentence (NEVER mid-clause like 'much.' or 'basically,') and completes the full setup->escalation->punchline/reaction arc.\n"
-        "2. End AFTER the final punchline sentence completes AND allow room for immediate panel/crowd reaction.\n"
+        "1. Set is_complete_arc=true ONLY if the clip has full standalone context (ALWAYS include the initiating question, premise, or prompt right before the answer—NEVER start cold on a pronoun reply like 'why would I give tips for that?' / 'एक minute, उस चीज़...' without the fan/host question!) AND completes the full setup->escalation->punchline/reaction arc.\n"
+        "2. End AFTER the final punchline sentence completes AND allow room for immediate panel/crowd reaction without cutting mid-clause or trailing into an unrelated sentence.\n"
         "3. source_start MUST match the exact STARTs of the first sentence and source_end MUST match the exact ENDs of the final closing sentence (in total SECONDS, NOT MM.SS!).\n"
         "4. Score BOTH platforms 0-100: yt_shorts_score (instant 2s hook, replayability) and "
         "ig_reels_score (comedy/shock/relatability, DM shareability), plus best_platform.\n"
@@ -1277,9 +1348,20 @@ async def curate_highlights(
             if len(windows) > 1 and w_idx < len(windows) - 1 and abs(raw_end - w_end) < 1.5:
                 continue
 
-            s_word, e_word = _snap_to_word_boundaries(transcript.words, raw_start, raw_end, dur)
+            s_word, e_word = _snap_to_word_boundaries(
+                transcript.words,
+                raw_start,
+                raw_end,
+                dur,
+                max_clip_duration=effective_max,
+            )
             span = e_word - s_word
-            if span < max(8.0, min_sec * 0.7):
+            item_arc = str(item.get("arc_type", "")).lower()
+            has_arc_summaries = bool(
+                str(item.get("setup_summary") or "").strip() and str(item.get("payoff_summary") or "").strip()
+            )
+            min_span_floor = 12.0 if (item_arc == "joke" and has_arc_summaries) else max(10.0, min_sec * 0.7)
+            if span < min_span_floor:
                 continue
 
             # Build initial segment list and clamp cumulative segment duration <= effective_max (<=179.5s)

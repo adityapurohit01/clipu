@@ -506,6 +506,9 @@ def _process_single_clip_sync(
                 music_bed_requested=eff_music_bed,
                 brief_constraints=brief_constraints,
                 content_policy=content_policy,
+                template_mode=template_mode,
+                template_id=template_id,
+                preferred_template_ids=preferred_template_ids,
                 settings=settings,
                 llm_transport=llm_transport,
                 cost_accumulator=spec_costs,
@@ -869,6 +872,9 @@ def _process_single_clip_sync(
                             look=resolved_look,
                             genre=edl.genre,
                             content_policy=content_policy,
+                            template_mode=template_mode,
+                            template_id=template_id,
+                            preferred_template_ids=preferred_template_ids,
                             settings=settings,
                             llm_transport=llm_transport,
                         ),
@@ -933,6 +939,9 @@ def _process_single_clip_sync(
                 brief_constraints=brief_constraints,
                 brand_kit_override=brand_kit_override,
                 custom_look_dict=custom_look_dict,
+                template_mode=template_mode,
+                template_id=template_id,
+                preferred_template_ids=preferred_template_ids,
                 critic_pass_a_fn=critic_pass_a_fn,
                 rerun_specialists_fn=_rerun_specialists_for_critic,
                 settings=settings,
@@ -1310,18 +1319,11 @@ async def run_full_pipeline(
         )
 
     effective_max_dur = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
-    if parsed_brief is not None:
-        if parsed_brief.copyright_music_risk:
+    if brief_constraints is not None:
+        if brief_constraints.copyright_music_risk:
             effective_max_dur = min(effective_max_dur, 59.0)
-        if parsed_brief.max_duration_sec is not None:
-            effective_max_dur = min(effective_max_dur, max(10.0, float(parsed_brief.max_duration_sec)))
-
-    if (
-        settings.compute_mode == "local_amd"
-        and not full_clip
-        and resolved_look.default_local_clip_cap_sec is not None
-    ):
-        effective_max_dur = min(effective_max_dur, float(resolved_look.default_local_clip_cap_sec))
+        if brief_constraints.max_duration_sec is not None:
+            effective_max_dur = min(effective_max_dur, max(10.0, float(brief_constraints.max_duration_sec)))
 
     effective_depth_mode: DepthMode = (
         "full_clip"

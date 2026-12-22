@@ -377,9 +377,9 @@ def snap_boundaries_to_cuts(
     ]
     valid_end_candidates: list[float] = []
     for c in end_candidates:
-        # Reject cut if >=2 new spoken words start after the clip's closing word before the cut
+        # Reject cut if ANY new spoken word starts after the clip's closing word before the cut
         intervening = [w for w in words_in_buffer if w.start >= last_word_end + 0.25 and w.start < c - 0.05]
-        if len(intervening) >= 2:
+        if len(intervening) >= 1:
             continue
         valid_end_candidates.append(c)
 

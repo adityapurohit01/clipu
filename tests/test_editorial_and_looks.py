@@ -448,7 +448,7 @@ def test_full_behind_auto_promotion_and_local_cap_in_pipeline(tmp_path: Path, mo
             matting_backend=_FastMockMatting(),
         )
     )
-    assert captured_max_durs and captured_max_durs[0] <= 12.0
+    assert captured_max_durs and captured_max_durs[0] == 60.0
     assert len(outputs) == 1
     out = outputs[0]
     assert out.manifest.depth_render_mode == "full_behind"
