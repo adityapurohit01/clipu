@@ -1026,6 +1026,27 @@ def generate_ass_subtitles(
                 cy = max(160, min(1680, int(tl_b.y_px)))
             else:
                 cy = max(160, min(1680, default_y + hero_y_offset))
+            # Never paste front-promoted giant DepthHero text straight across actor faces
+            if not is_user_b and not include_depth_hero and manifest.scene_layout_map and manifest.scene_layout_map.segments:
+                b_mid = (float(beat.start_sec) + float(beat.end_sec)) * 0.5
+                seg_m = next(
+                    (sg for sg in manifest.scene_layout_map.segments if sg.start_sec <= b_mid <= sg.end_sec),
+                    None,
+                )
+                if seg_m and seg_m.zones:
+                    fboxes = [z.face_box for z in seg_m.zones if z.face_box and len(z.face_box) >= 4]
+                    if fboxes:
+                        hits_face = any(
+                            (fb[1] - 0.30 * max(60, fb[3] - fb[1]) - 60) <= cy <= (fb[3] + 55)
+                            for fb in fboxes
+                        )
+                        if hits_face:
+                            min_crown = min(fb[1] - 0.30 * max(60, fb[3] - fb[1]) for fb in fboxes)
+                            above_cy = int(round(min_crown - 85))
+                            if above_cy >= 205:
+                                cy = above_cy
+                            else:
+                                continue
             b_scale_pct = int(round(max(0.5, min(2.0, float(tl_b.scale if tl_b is not None else 1.0))) * 100))
             base_fs = int(round(subs.styles[d_style].fontsize)) if d_style in subs.styles else 220
             fit_fs, _, _ = _fit_font_size_to_safe_width(

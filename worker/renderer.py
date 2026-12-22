@@ -1522,7 +1522,7 @@ def _filter_streaming_behind_cues(
 
 
 def _sample_card_frames(video_path: Path | None, count: int = 3) -> list[np.ndarray]:
-    """Grab up to `count` lightweight 360px BGR frames for embedding inside 3D landing_page_card_dive UI cards."""
+    """Grab up to `count` distinct evenly spaced 360px BGR frames for 3D landing_page_card_dive UI cards."""
     if video_path is None or not video_path.exists():
         return []
     import av
@@ -1532,16 +1532,19 @@ def _sample_card_frames(video_path: Path | None, count: int = 3) -> list[np.ndar
         with av.open(str(video_path)) as c:
             vs = c.streams.video[0]
             dur = float((vs.duration * vs.time_base) if (vs.duration and vs.time_base) else 6.0)
-            for idx in range(count):
-                t = max(0.1, dur * (0.2 + idx * 0.28))
-                c.seek(int(t / vs.time_base) if vs.time_base else int(t * 1000))
-                for fr in c.decode(video=0):
+            targets = [max(0.15, dur * frac) for frac in (0.15, 0.52, 0.84)[:count]]
+            nxt_idx = 0
+            for fr in c.decode(video=0):
+                if nxt_idx >= len(targets):
+                    break
+                pts = float(fr.pts * fr.time_base) if (fr.pts is not None and fr.time_base) else 0.0
+                if pts >= targets[nxt_idx]:
                     bgr = fr.to_ndarray(format="bgr24")
                     h, w = bgr.shape[:2]
                     nw = 360
                     nh = max(2, int(round(h * (nw / max(1, w)))))
                     out.append(cv2.resize(bgr, (nw, nh), interpolation=cv2.INTER_AREA))
-                    break
+                    nxt_idx += 1
     except Exception:
         pass
     return out
@@ -3382,7 +3385,7 @@ def bake_clip_from_clean_plate(
         out_w=out_w,
         out_h=out_h,
         out_fps=out_fps,
-        clean_reframed_path=clean_reframed_path,
+        clean_reframed_path=clean_path,
     )
     use_complex_fg_bake = bool(emoji_items or fx_inputs or burst_bake_inputs or has_audio_fx or is_wm)
     if use_complex_fg_bake:

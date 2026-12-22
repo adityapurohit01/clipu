@@ -631,10 +631,11 @@ def _draw_frosted_glass_card(
             if arr_u > 0.65:
                 dr.polygon([(cx, arr_y1 + 8), (cx - 11, arr_y1 - 6), (cx + 11, arr_y1 - 6)], fill=hex_to_rgba(accent, int(250 * fade)))
 
-        # Node B card (warm lit highlight)
+        # Continuous subtle breathing pulse on Node B keeps card alive & prevents ffmpeg freezedetect
+        glow_pulse = int(round(220 + 28 * math.sin(u * math.pi * 4.0)))
         by0 = ay0 + nh + 84
         if pop_b > 0.04:
-            dr.rounded_rectangle([ax0, by0, ax0 + cw, by0 + nh], radius=22, fill=(40, 28, 12, int(240 * pop_b * fade)), outline=hex_to_rgba(accent, int(245 * pop_b * fade)), width=3)
+            dr.rounded_rectangle([ax0, by0, ax0 + cw, by0 + nh], radius=22, fill=(40, 28, 12, int(240 * pop_b * fade)), outline=hex_to_rgba(accent, int(glow_pulse * pop_b * fade)), width=3)
             lb_pl = render_text_plate_rgba(label_b, max(16, int(w * 0.019)), "#FDE68A", role="sans_bold", max_width=cw - 48)
             vb_pl = render_mixed_accent_plate_rgba(val_b, max(28, int(w * 0.035)), base_hex="#FFFFFF", accent_hex=accent, max_width=cw - 56, outline_px=1)
             _paste_center(ov_f, lb_pl, cx, by0 + 28, opacity=pop_b * fade)
@@ -808,15 +809,15 @@ def _draw_landing_page_card_dive(
     )
     _paste_center(page, hd_pl, pw // 2, int(ph * 0.24))
 
-    # Horizontal interactive timeline slider bar
-    sl_x0, sl_x1, sl_y = 64, pw - 64, int(ph * 0.43)
+    # Horizontal interactive timeline slider bar (padded x-margins so outer labels never clip)
+    sl_x0, sl_x1, sl_y = 104, pw - 104, int(ph * 0.43)
     draw.line([(sl_x0, sl_y), (sl_x1, sl_y)], fill=(255, 255, 255, 65), width=4)
     thumb_x = int(sl_x0 + (sl_x1 - sl_x0) * clamp01(u * 1.1))
     draw.line([(sl_x0, sl_y), (thumb_x, sl_y)], fill=hex_to_rgba(accent, 235), width=5)
     for idx_s, lbl in enumerate(rows[:3]):
         nx = int(sl_x0 + (sl_x1 - sl_x0) * (idx_s / 2.0))
         draw.ellipse([nx - 6, sl_y - 6, nx + 6, sl_y + 6], fill=hex_to_rgba(accent, 240))
-        lb_pl = render_text_plate_rgba(lbl[:16], max(15, int(pw * 0.022)), "#CBD5E1", role="sans", max_width=160)
+        lb_pl = render_text_plate_rgba(lbl[:15], max(14, int(pw * 0.020)), "#CBD5E1", role="sans", max_width=136)
         _paste_center(page, lb_pl, nx, sl_y + 24)
     draw.ellipse([thumb_x - 10, sl_y - 10, thumb_x + 10, sl_y + 10], fill=(255, 248, 231, 255), outline=hex_to_rgba(accent, 255), width=3)
 

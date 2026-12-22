@@ -124,6 +124,10 @@ def _enforce_edl_invariants(
     for cue in sorted(edl.mograph_cues, key=lambda c: (c.start, c.end)):
         if edl.genre == "music" and cue.primitive in music_ui_ban:
             continue
+        if cue.primitive in ("blurred_pull_quote", "landing_page_card_dive", "trend_line_cutaway") or (
+            cue.primitive == "frosted_glass_card" and str(cue.params.get("variant") or "") in ("flow_comparison", "spiral_cutaway")
+        ):
+            cue = cue.model_copy(update={"layer": "interstitial"})
         s = round(max(0.0, min(dur - 0.15, float(cue.start))), 3)
         e = round(min(dur, max(s + 0.25, float(cue.end))), 3)
         if e - s < 0.25:

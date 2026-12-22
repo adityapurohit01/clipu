@@ -280,7 +280,7 @@ def _choose_smart_fg_coords(
                     return center_x, alt
             return center_x, y_cand
 
-        def _hits_faces(y_val: int, pad: int = 52) -> bool:
+        def _hits_faces(y_val: int, pad: int = 78) -> bool:
             return any((fb[1] - pad) <= y_val <= (fb[3] + pad) for fb in faces)
 
         if not _hits_faces(y_cand) and not _hits_blocked(y_cand):
@@ -289,15 +289,16 @@ def _choose_smart_fg_coords(
         # Prefer clean lower safe-zone slots before placing directly below chin/beard
         lowest_face_y2 = max(fb[3] for fb in faces)
         lower_candidates = [
-            1215,
-            1185,
-            1235,
-            lowest_face_y2 + 85,
+            1225,
+            1240,
+            1195,
+            lowest_face_y2 + 95,
+            1150,
             1085,
         ]
         for cand in lower_candidates:
             c_clamped = max(288, min(1248, int(cand)))
-            if not _hits_faces(c_clamped, pad=50) and not _hits_blocked(c_clamped):
+            if not _hits_faces(c_clamped, pad=72) and not _hits_blocked(c_clamped):
                 return center_x, c_clamped
 
         # Side-shift around a single off-center face if possible inside lower zone

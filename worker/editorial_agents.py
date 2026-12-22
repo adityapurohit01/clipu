@@ -501,11 +501,22 @@ async def run_rhythm_planner(
                 continue
             params = dict(item.get("params") or {})
             params.setdefault("accent_hex", look.captions.accent_hex)
+            raw_layer = str(item.get("layer") or "behind_head")
+            if prim in ("blurred_pull_quote", "landing_page_card_dive", "trend_line_cutaway"):
+                eff_layer = "interstitial"
+            elif prim == "frosted_glass_card" and str(params.get("variant") or "") in ("flow_comparison", "spiral_cutaway"):
+                eff_layer = "interstitial"
+            elif prim in ("behind_head_word", "behind_head_ambient_gfx"):
+                eff_layer = "behind_head"
+            elif raw_layer in ("behind_head", "foreground", "interstitial"):
+                eff_layer = raw_layer
+            else:
+                eff_layer = "behind_head"
             valid_cues.append(
                 MographCue(
                     id=str(item.get("id") or f"mg_{idx+1:03d}"),
                     primitive=prim,  # type: ignore[arg-type]
-                    layer=item.get("layer") if item.get("layer") in ("behind_head", "foreground", "interstitial") else "behind_head",  # type: ignore[arg-type]
+                    layer=eff_layer,  # type: ignore[arg-type]
                     start=round(s, 3),
                     end=round(e, 3),
                     params=params,
