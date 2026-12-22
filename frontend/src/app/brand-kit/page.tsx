@@ -20,6 +20,7 @@ import {
   Upload,
 } from "lucide-react";
 import {
+  cloneCreatorStyle,
   createBrandKit,
   deleteBrandKit,
   deleteCustomFont,
@@ -27,11 +28,12 @@ import {
   getTemplates,
   listBrandKits,
   listCustomFonts,
+  listLooks,
   updateBrandKit,
   uploadCustomFont,
 } from "@/lib/api";
 import { useAuth } from "@/lib/supabase";
-import { BrandKit, CaptionTemplateSpec, CustomFontItem } from "@/types/manifest";
+import { BrandKit, CaptionTemplateSpec, CustomFontItem, LookPresetSummary } from "@/types/manifest";
 
 const BUILTIN_FONTS = [
   "Anton",
@@ -88,6 +90,11 @@ export default function BrandKitPage() {
   const [savingKit, setSavingKit] = useState(false);
   const [kitError, setKitError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneUrlsText, setCloneUrlsText] = useState("");
+  const [cloningStyle, setCloningStyle] = useState(false);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+  const [clonedLooks, setClonedLooks] = useState<LookPresetSummary[]>([]);
 
   useEffect(() => {
     if (!authLoading && !authenticated) {
@@ -99,14 +106,16 @@ export default function BrandKitPage() {
     if (!authenticated) return;
     setLoading(true);
     try {
-      const [kitRows, fontRows, tplRows] = await Promise.all([
+      const [kitRows, fontRows, tplRows, lookRows] = await Promise.all([
         listBrandKits().catch(() => []),
         listCustomFonts().catch(() => []),
         getTemplates().catch(() => []),
+        listLooks().catch(() => []),
       ]);
       setKits(kitRows);
       setFonts(fontRows);
       setTemplates(tplRows);
+      setClonedLooks(lookRows.filter((l) => l.is_custom));
     } finally {
       setLoading(false);
     }
@@ -900,6 +909,91 @@ export default function BrandKitPage() {
               )}
             </div>
           </div>
+        </section>
+
+        {/* Clone a Creator Style DNA Extractor */}
+        <section className="clay-card p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#181715]">
+                Clone a Creator Style
+              </h2>
+              <p className="text-xs text-[#5E5A53]">
+                Extract editing DNA (cut pacing, typography, color &amp; motion density) from 1–5 public reference videos. Reference clips are analyzed in memory and never stored.
+              </p>
+            </div>
+            <span className="rounded-full bg-[#168457]/12 px-3 py-1 font-mono text-[10px] font-semibold text-[#168457]">
+              Style DNA Extractor
+            </span>
+          </div>
+
+          {cloneError && (
+            <div className="flex items-center gap-2 rounded-xl border border-[#E54826]/30 bg-[#E54826]/10 px-3.5 py-2.5 text-xs font-medium text-[#E54826]">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{cloneError}</span>
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <input
+              type="text"
+              value={cloneName}
+              onChange={(e) => setCloneName(e.target.value)}
+              maxLength={80}
+              placeholder="Style name (e.g. Iman Kinetic Editorial)…"
+              className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-base sm:text-xs text-[#181715]"
+            />
+            <button
+              type="button"
+              disabled={cloningStyle || !cloneName.trim() || !cloneUrlsText.trim()}
+              onClick={() => {
+                const refs = cloneUrlsText
+                  .split(/[\n,]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .slice(0, 5);
+                if (!refs.length) return;
+                setCloningStyle(true);
+                setCloneError(null);
+                void cloneCreatorStyle(cloneName.trim(), refs)
+                  .then(() => {
+                    setCloneName("");
+                    setCloneUrlsText("");
+                    setToast("Cloned creator Style DNA saved to dashboard Look Carousel.");
+                    return loadData();
+                  })
+                  .catch((err) => {
+                    setCloneError(err instanceof Error ? err.message : "Failed to clone creator style");
+                  })
+                  .finally(() => setCloningStyle(false));
+              }}
+              className="clay-button clay-button-rec min-h-[44px] px-4 py-2 text-xs justify-center"
+            >
+              {cloningStyle ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+              <span>{cloningStyle ? "Extracting Style DNA…" : "Extract & Save Style"}</span>
+            </button>
+          </div>
+          <textarea
+            rows={2}
+            value={cloneUrlsText}
+            onChange={(e) => setCloneUrlsText(e.target.value)}
+            placeholder="Paste 1–5 public MP4 URLs (one per line)…"
+            className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-base sm:text-xs text-[#181715]"
+          />
+
+          {clonedLooks.length > 0 && (
+            <div className="flex flex-wrap gap-2">
+              {clonedLooks.map((cl) => (
+                <span
+                  key={cl.preset_id}
+                  className="inline-flex items-center gap-2 rounded-full border border-[#181715]/12 bg-[#FCFBF8] px-3 py-1 text-xs font-semibold text-[#181715]"
+                >
+                  <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: cl.accent_hex }} />
+                  {cl.display_name}
+                </span>
+              ))}
+            </div>
+          )}
         </section>
       </div>
     </div>

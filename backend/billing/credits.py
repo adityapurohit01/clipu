@@ -79,9 +79,20 @@ def compute_job_pricing(
     has_depth_in_plan: bool = False,
     depth_mode: str = "selective_burst",
     include_nle_kit: bool = False,
+    look_preset: str = "classic",
+    script_only: bool = False,
 ) -> JobPricingQuote:
     """Authoritative server-side multiplier & tier eligibility calculation."""
     from worker.templates import get_template
+
+    eff_look = (look_preset or "classic").strip().lower()
+    if script_only and eff_look in ("explainer", "retro", "vox_collage"):
+        fixed = 4 if eff_look == "vox_collage" else 2
+        return JobPricingQuote(
+            multiplier=1.0,
+            estimated_credits=fixed,
+            tier_eligible=True,
+        )
 
     tier = (plan_tier or "free").strip().lower()
     eff_mode = (template_mode or "single").strip().lower()

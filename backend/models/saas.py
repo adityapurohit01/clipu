@@ -116,3 +116,36 @@ class StockMediaCacheRecord(Base):
     response_json: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True, nullable=False)
+
+
+class EditorialFeedbackLogRecord(Base):
+    """Stores creator approval-table & layout edits per clip for genre-matched few-shot prompts."""
+
+    __tablename__ = "editorial_feedback_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    clip_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    genre: Mapped[str] = mapped_column(String(32), default="podcast", index=True, nullable=False)
+    hook_mode: Mapped[str] = mapped_column(String(32), default="straight_cold_open", nullable=False)
+    look_preset: Mapped[str] = mapped_column(String(48), default="classic", index=True, nullable=False)
+    initial_edl_json: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    user_delta_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CustomLookRecord(Base):
+    """User-owned cloned creator LookPresetConfig JSON extracted via Clone-a-Creator."""
+
+    __tablename__ = "custom_looks"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    source_summary: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    preset_config_json: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

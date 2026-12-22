@@ -23,41 +23,45 @@ def compute_watermark_rect(
     width: int = 1080,
     height: int = 1920,
 ) -> dict[str, Any]:
-    """Compute safe watermark PNG coordinates, shifting to bottom-left if top hook_bar occupies y < 280."""
-    sx = max(0.25, float(width) / 1080.0)
-    sy = max(0.25, float(height) / 1920.0)
+    """Compute safe watermark PNG coordinates dynamically via canvas_safe_rect, avoiding hook_bar."""
+    from worker.font_registry import canvas_safe_rect
 
-    default_x = int(round(48 * sx))
-    default_y = int(round(130 * sy))
+    safe = canvas_safe_rect(width, height)
+    wm_def = safe["watermark_default"]
+    default_x = int(wm_def["x"])
+    default_y = int(wm_def["y"])
+    alt_y = int(wm_def["alt_y"])
+    wm_w = int(wm_def["w"])
+    wm_h = int(wm_def["h"])
 
     hb_enabled = False
-    hb_y = 330.0
+    hb_y = float(safe["hook_y_default"])
     hb_scale = 1.0
     if hook_bar is not None:
         if isinstance(hook_bar, dict):
             hb_enabled = bool(hook_bar.get("enabled", False))
-            hb_y = float(hook_bar.get("y_px", 330) or 330)
+            hb_y = float(hook_bar.get("y_px", hb_y) or hb_y)
             hb_scale = float(hook_bar.get("scale", 1.0) or 1.0)
         else:
             hb_enabled = bool(getattr(hook_bar, "enabled", False))
-            hb_y = float(getattr(hook_bar, "y_px", 330) or 330)
+            hb_y = float(getattr(hook_bar, "y_px", hb_y) or hb_y)
             hb_scale = float(getattr(hook_bar, "scale", 1.0) or 1.0)
 
-    # Top badge occupies y=[130 .. 184]; require >=24px breathing room above hook_bar top edge
+    # Require >=24px breathing room above hook_bar top edge
     hook_top_est = hb_y - (65.0 * max(0.5, min(2.0, hb_scale)))
-    if hb_enabled and (hb_y < 280.0 or hook_top_est < (130.0 + _H + 24.0)):
+    if hb_enabled and (hb_y < default_y + wm_h + 96.0 or hook_top_est < (default_y + wm_h + 24.0)):
         return {
             "x": default_x,
-            "y": int(round(1460 * sy)),
-            "w": _W,
-            "h": _H,
+            "y": alt_y,
+            "w": wm_w,
+            "h": wm_h,
             "anchor": "bottom_left",
         }
     return {
         "x": default_x,
         "y": default_y,
-        "w": _W,
-        "h": _H,
+        "w": wm_w,
+        "h": wm_h,
         "anchor": "top_left",
     }
 

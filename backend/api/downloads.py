@@ -125,6 +125,37 @@ def clip_to_summary(
     dur_sec = float(clip.duration_sec or 0.0)
     if dur_sec <= 0.0 and loaded_manifest and loaded_manifest.shots:
         dur_sec = round(max(s.end for s in loaded_manifest.shots), 2)
+    elif dur_sec <= 0.0 and loaded_manifest and loaded_manifest.captions.words:
+        dur_sec = round(max(w.end for w in loaded_manifest.captions.words), 2)
+
+    critic_sc: dict[str, Any] | None = None
+    raw_sc = getattr(clip, "critic_scorecard_json", None)
+    if raw_sc:
+        try:
+            critic_sc = json.loads(raw_sc)
+        except Exception:
+            critic_sc = None
+
+    approval_tbl: list[dict[str, Any]] = []
+    raw_ap = getattr(clip, "approval_table_json", None)
+    if raw_ap:
+        try:
+            approval_tbl = list(json.loads(raw_ap))
+        except Exception:
+            approval_tbl = []
+
+    rendered_16x9_p = getattr(clip, "rendered_16x9_path", None)
+    rendered_16x9_url: str | None = None
+    if rendered_16x9_p and Path(rendered_16x9_p).exists() and not assets_expired:
+        rendered_16x9_url = f"/api/jobs/{clip.job_id}/clips/{clip.clip_id}/video?aspect=16:9&v={clip.render_version}"
+
+    eff_look_preset = getattr(clip, "look_preset", None) or (
+        (loaded_manifest.captions.template_overrides or {}).get("look_preset") if loaded_manifest else None
+    ) or "classic"
+    eff_accent = getattr(clip, "look_accent_color", None) or (
+        (loaded_manifest.captions.template_overrides or {}).get("look_accent_color") if loaded_manifest else None
+    )
+    eff_hook_mode = getattr(clip, "hook_mode", "straight_cold_open") or "straight_cold_open"
 
     clip_dir = Path(clip.rendered_path).parent
     has_thumb = (clip_dir / "thumbnail_text.jpg").exists() or bool(clip.thumb_text_object_key) or bool(
@@ -313,6 +344,14 @@ def clip_to_summary(
         ai_thumb_count=ai_count,
         ai_thumb_limit=ai_limit,
         confidence_available=conf_avail,
+        editorial_genre=getattr(clip, "editorial_genre", "podcast") or "podcast",
+        hook_mode=eff_hook_mode,
+        has_teaser_intro=(eff_hook_mode == "teaser_hook_swap"),
+        critic_scorecard=critic_sc,
+        look_preset=str(eff_look_preset),
+        look_accent_color=eff_accent,
+        approval_table=approval_tbl,
+        rendered_16x9_url=rendered_16x9_url,
         thumbnail=loaded_manifest.thumbnail if loaded_manifest else None,
         manifest=manifest_obj,
     )

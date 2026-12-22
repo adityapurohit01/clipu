@@ -278,7 +278,48 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             music_bed = str(getattr(job, "music_bed", "none") or "none")
             enable_broll = bool(getattr(job, "enable_broll", False))
             custom_prompt = getattr(job, "custom_prompt", None)
+            look_preset = str(getattr(job, "look_preset", "classic") or "classic")
+            look_accent_color = getattr(job, "look_accent_color", None)
+            look_subformat = getattr(job, "look_subformat", None)
+            output_aspect = str(getattr(job, "output_aspect", "9:16") or "9:16")
+            full_clip = bool(getattr(job, "full_clip", False))
+            enable_hook_swap = bool(getattr(job, "enable_hook_swap", True))
+            raw_bc = getattr(job, "brief_constraints_json", None)
+            brief_constraints = json.loads(raw_bc) if raw_bc else None
+            script_topic = getattr(job, "script_topic", None)
+            script_text = getattr(job, "script_text", None)
+            raw_photos = getattr(job, "opening_photo_paths_json", None)
+            opening_photo_paths = json.loads(raw_photos) if raw_photos else None
             generate_ep_pack = bool((template_overrides or {}).get("generate_episode_pack", False))
+
+            custom_look_dict: dict[str, Any] | None = None
+            if look_preset.startswith("custom_"):
+                from backend.models.saas import CustomLookRecord
+
+                cl_row = (
+                    await session.execute(
+                        select(CustomLookRecord).where(
+                            CustomLookRecord.user_id == user_id,
+                            CustomLookRecord.name.is_not(None),
+                        )
+                    )
+                ).scalars().all()
+                for item in cl_row:
+                    try:
+                        cfg_d = json.loads(item.preset_config_json)
+                        if cfg_d.get("preset_id") == look_preset or item.id == look_preset:
+                            custom_look_dict = cfg_d
+                            break
+                    except Exception:
+                        continue
+
+            brand_kit_override: dict[str, Any] | None = None
+            if brand_kit_id:
+                from backend.models.saas import BrandKitRecord
+
+                bk_row = await session.get(BrandKitRecord, brand_kit_id)
+                if bk_row and bk_row.user_id == user_id:
+                    brand_kit_override = dict(bk_row.overrides_json or {})
 
         async def _progress_cb(stage: str, progress: int, message: str, cost_usd: float = 0.0) -> None:
             # Never emit status="completed" before ClipRecord rows & deliverables are committed below
@@ -323,6 +364,18 @@ class LocalSequentialJobRunner(JobQueueAdapter):
             settings=settings,
             progress_cb=_progress_cb,
             user_id=user_id,
+            look_preset=look_preset,
+            look_accent_color=look_accent_color,
+            look_subformat=look_subformat,
+            output_aspect=output_aspect,
+            full_clip=full_clip,
+            opening_photo_paths=opening_photo_paths,
+            brief_constraints=brief_constraints,
+            enable_hook_swap=enable_hook_swap,
+            custom_look_dict=custom_look_dict,
+            brand_kit_override=brand_kit_override,
+            script_topic=script_topic,
+            script_text=script_text,
         )
 
         if not outputs:
@@ -397,7 +450,20 @@ class LocalSequentialJobRunner(JobQueueAdapter):
 
             for out in outputs:
                 dur_sec = round(max((s.end for s in out.manifest.shots), default=0.0), 2)
+                if dur_sec <= 0.0 and out.edl is not None:
+                    dur_sec = round(float(out.edl.duration_sec or 0.0), 2)
+                if dur_sec <= 0.0 and out.manifest.captions.words:
+                    dur_sec = round(max(w.end for w in out.manifest.captions.words), 2)
                 keys = uploaded_keys_by_clip.get(out.clip_id, {})
+                is_faceless_out = look_preset in ("explainer", "retro", "vox_collage")
+                is_baked = bool(bake_upfront or is_faceless_out or out.rendered_path.exists())
+                edl_obj = out.edl
+                scorecard_payload = None
+                if edl_obj is not None:
+                    scorecard_payload = {
+                        "pass_a": edl_obj.critic_pass_a.model_dump() if edl_obj.critic_pass_a else None,
+                        "pass_b": edl_obj.critic_pass_b.model_dump() if edl_obj.critic_pass_b else None,
+                    }
                 session.add(
                     ClipRecord(
                         job_id=job_id,
@@ -468,10 +534,27 @@ class LocalSequentialJobRunner(JobQueueAdapter):
                             if out.manifest.captions.template_overrides
                             else raw_overrides
                         ),
+                        edl_json=edl_obj.model_dump_json() if edl_obj is not None else None,
+                        critic_scorecard_json=json.dumps(scorecard_payload) if scorecard_payload is not None else None,
+                        editorial_genre=edl_obj.genre if edl_obj is not None else "podcast",
+                        hook_mode=edl_obj.hook_plan.hook_mode if edl_obj is not None else "straight_cold_open",
+                        look_preset=edl_obj.look_preset if edl_obj is not None else look_preset,
+                        look_accent_color=edl_obj.look_accent_color if edl_obj is not None else look_accent_color,
+                        mograph_plan_json=(
+                            json.dumps([c.model_dump() for c in edl_obj.mograph_cues]) if edl_obj is not None else None
+                        ),
+                        approval_table_json=(
+                            json.dumps([r.model_dump() for r in edl_obj.approval_table]) if edl_obj is not None else None
+                        ),
+                        rendered_16x9_path=(
+                            str(out.rendered_16x9_path)
+                            if out.rendered_16x9_path and out.rendered_16x9_path.exists()
+                            else None
+                        ),
                         render_version=1,
-                        render_state=("baked_current" if (bake_upfront or out.rendered_path.exists()) else "preview_ready"),
+                        render_state=("baked_current" if is_baked else "preview_ready"),
                         layout_revision=1,
-                        baked_revision=(1 if (bake_upfront or out.rendered_path.exists()) else 0),
+                        baked_revision=(1 if is_baked else 0),
                         nle_built_revision=(1 if keys.get("nle_clean_object_key") else 0),
                     )
                 )

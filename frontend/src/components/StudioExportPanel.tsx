@@ -281,6 +281,17 @@ export function StudioExportPanel({
             <span>{bakeButtonLabel}</span>
           </button>
 
+          {clip.rendered_16x9_url && !isExpired && (
+            <a
+              href={mediaUrl(clip.rendered_16x9_url)}
+              download={`${clip.clip_id}_16x9.mp4`}
+              className="clay-button clay-button-paper min-h-[44px] flex-1 sm:flex-none px-4 py-2.5 text-xs"
+            >
+              <Download className="h-4 w-4 text-[#1F5FA8]" />
+              <span>16:9 YouTube MP4</span>
+            </a>
+          )}
+
           <button
             type="button"
             disabled={isExpired || downloadingKey !== null}

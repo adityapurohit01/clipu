@@ -245,10 +245,10 @@ class TextLayoutForegroundCue(BaseModel):
     end_sec: float = Field(gt=0.0)
     lines: list[str] = Field(default_factory=list)
     words: list[TextLayoutWord] = Field(default_factory=list)
-    x_px: int = Field(default=540, ge=60, le=1020)
-    y_px: int = Field(default=1145, ge=180, le=1680)
-    ai_x_px: int = Field(default=540, ge=60, le=1020)
-    ai_y_px: int = Field(default=1145, ge=180, le=1680)
+    x_px: int = Field(default=540, ge=40, le=1920)
+    y_px: int = Field(default=1145, ge=80, le=1920)
+    ai_x_px: int = Field(default=540, ge=40, le=1920)
+    ai_y_px: int = Field(default=1145, ge=80, le=1920)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
     anchor: Literal["center"] = "center"
@@ -264,10 +264,10 @@ class TextLayoutDepthBeat(BaseModel):
     end_sec: float = Field(gt=0.0)
     emphasis: Literal["hook", "punchline", "number"] = "hook"
     lines: list[str] = Field(default_factory=list)
-    x_px: int = Field(default=540, ge=60, le=1020)
-    y_px: int = Field(default=510, ge=160, le=1680)
-    ai_x_px: int = Field(default=540, ge=60, le=1020)
-    ai_y_px: int = Field(default=510, ge=160, le=1680)
+    x_px: int = Field(default=540, ge=40, le=1920)
+    y_px: int = Field(default=510, ge=80, le=1920)
+    ai_x_px: int = Field(default=540, ge=40, le=1920)
+    ai_y_px: int = Field(default=510, ge=80, le=1920)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)
     anchor: Literal["center"] = "center"
@@ -283,8 +283,8 @@ class HookBarLayout(BaseModel):
     enabled: bool = False
     kicker: str = ""
     title: str = ""
-    x_px: int = Field(default=540, ge=80, le=1000)
-    y_px: int = Field(default=330, ge=160, le=1680)
+    x_px: int = Field(default=540, ge=40, le=1920)
+    y_px: int = Field(default=330, ge=80, le=1920)
     effective_start_sec: float = Field(default=0.0, ge=0.0)
     scale: float = Field(default=1.0, ge=0.5, le=2.0)
     rotation_deg: float = Field(default=0.0, ge=-45.0, le=45.0)

@@ -30,7 +30,7 @@ class ComputeProfile:
     encoder: EncoderSelection
 
 
-def _probe_ffmpeg_encoder(encoder_name: str) -> bool:
+def _probe_ffmpeg_encoder(encoder_name: str, extra_args: list[str] | None = None) -> bool:
     """Verify at runtime whether FFmpeg can actually initialize a hardware encoder."""
     try:
         proc = subprocess.run(
@@ -43,8 +43,7 @@ def _probe_ffmpeg_encoder(encoder_name: str) -> bool:
                 "lavfi",
                 "-i",
                 "color=c=black:s=128x128:r=10:d=0.2",
-                "-c:v",
-                encoder_name,
+                *(extra_args or ["-c:v", encoder_name]),
                 "-f",
                 "null",
                 "-",
@@ -142,11 +141,24 @@ def get_compute_profile(mode_override: str | None = None) -> ComputeProfile:
                 encoder=encoder,
             )
 
-    # local_amd mode: strictly 1 clip at a time on iGPU/CPU, 12 FPS face sampling, h264_amf -> libx264 fallback
-    if _probe_ffmpeg_encoder("h264_amf"):
+    # local_amd mode: strictly 1 clip at a time on iGPU/CPU, 12 FPS face sampling, capped h264_amf -> libx264 fallback
+    amf_qvbr_args = [
+        "-c:v", "h264_amf", "-quality", "balanced", "-profile:v", "high",
+        "-rc", "qvbr", "-qvbr_quality_level", "23",
+        "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-pix_fmt", "yuv420p",
+    ]
+    amf_vbr_args = [
+        "-c:v", "h264_amf", "-quality", "balanced", "-profile:v", "high",
+        "-rc", "vbr_peak", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M", "-pix_fmt", "yuv420p",
+    ]
+    if _probe_ffmpeg_encoder("h264_amf", amf_qvbr_args):
+        encoder = EncoderSelection(codec="h264_amf", args=amf_qvbr_args)
+    elif _probe_ffmpeg_encoder("h264_amf", amf_vbr_args):
+        encoder = EncoderSelection(codec="h264_amf", args=amf_vbr_args)
+    elif _probe_ffmpeg_encoder("h264_amf"):
         encoder = EncoderSelection(
             codec="h264_amf",
-            args=["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "20", "-qp_p", "20", "-pix_fmt", "yuv420p"],
+            args=["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cbr", "-b:v", "8M", "-pix_fmt", "yuv420p"],
         )
     else:
         logger.info("h264_amf unavailable or failed runtime probe; falling back to libx264")

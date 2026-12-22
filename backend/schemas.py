@@ -52,6 +52,16 @@ class CreateUrlJobRequest(BaseModel):
     enable_broll: Optional[bool] = None
     custom_prompt: Optional[str] = Field(default=None, max_length=300)
     generate_episode_pack: bool = False
+    look_preset: str = Field(default="classic", max_length=48)
+    look_accent_color: Optional[str] = Field(default=None, max_length=24)
+    look_subformat: Optional[str] = Field(default=None, max_length=32)
+    output_aspect: Optional[Literal["9:16", "1:1", "16:9"]] = Field(default=None)
+    full_clip: bool = False
+    enable_hook_swap: bool = True
+    brief_constraints: dict[str, Any] | None = None
+    opening_photo_paths: list[str] = Field(default_factory=list)
+    script_topic: Optional[str] = Field(default=None, max_length=400)
+    script_text: Optional[str] = Field(default=None, max_length=8000)
 
 
 class ClipSummary(BaseModel):
@@ -118,6 +128,14 @@ class ClipSummary(BaseModel):
     ai_thumb_count: int = 0
     ai_thumb_limit: int = 3
     confidence_available: bool = False
+    editorial_genre: str = "podcast"
+    hook_mode: str = "straight_cold_open"
+    has_teaser_intro: bool = False
+    critic_scorecard: dict[str, Any] | None = None
+    look_preset: str = "classic"
+    look_accent_color: str | None = None
+    approval_table: list[dict[str, Any]] = Field(default_factory=list)
+    rendered_16x9_url: str | None = None
     thumbnail: ThumbnailConfig | None = None
     manifest: ClipManifest | None = None
 
@@ -158,6 +176,12 @@ class JobResponse(BaseModel):
     music_bed: str = "none"
     enable_broll: bool = False
     custom_prompt: str | None = None
+    look_preset: str = "classic"
+    look_accent_color: str | None = None
+    look_subformat: str | None = None
+    output_aspect: str = "9:16"
+    enable_hook_swap: bool = True
+    script_topic: str | None = None
     episode_pack: dict[str, Any] | None = None
     openrouter_cost_usd: float = 0.0
     credits_reserved: int = 0
@@ -418,3 +442,60 @@ class CustomFontResponse(BaseModel):
     file_size_bytes: int
     file_url: str
     created_at: datetime
+
+
+class LookPresetSummary(BaseModel):
+    preset_id: str
+    display_name: str
+    tagline: str
+    default_aspect: str = "9:16"
+    supported_aspects: list[str] = Field(default_factory=lambda: ["9:16"])
+    matting_requirement: str = "hero_only"
+    accent_hex: str = "#F5C451"
+    is_faceless: bool = False
+    is_custom: bool = False
+    custom_id: str | None = None
+
+
+class LooksListResponse(BaseModel):
+    looks: list[LookPresetSummary] = Field(default_factory=list)
+
+
+class CloneStyleRequest(BaseModel):
+    style_name: str = Field(min_length=1, max_length=100)
+    reference_urls: list[str] = Field(min_length=1, max_length=5)
+
+
+class CustomLookResponse(BaseModel):
+    id: str
+    user_id: str
+    name: str
+    preset_id: str
+    source_summary: dict[str, Any] = Field(default_factory=dict)
+    preset_config: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class ApprovalRowPatch(BaseModel):
+    id: str
+    text: Optional[str] = None
+    start: Optional[float] = Field(default=None, ge=0.0)
+    end: Optional[float] = Field(default=None, gt=0.0)
+    enabled: Optional[bool] = None
+
+
+class PatchApprovalTableRequest(BaseModel):
+    rows: list[ApprovalRowPatch] = Field(default_factory=list)
+    pull_quote: Optional[str] = Field(default=None, max_length=160)
+    accent_color: Optional[str] = Field(default=None, max_length=24)
+    music_enabled: Optional[bool] = None
+    speedup_enabled: Optional[bool] = None
+
+
+class PatchApprovalTableResponse(BaseModel):
+    job_id: str
+    clip_id: str
+    render_state: str
+    needs_incremental_matte: bool = False
+    approval_table: list[dict[str, Any]] = Field(default_factory=list)
+    text_layout: TextLayoutConfig | None = None

@@ -33,11 +33,14 @@ import {
   getTrendingTop5Status,
   listBrandKits,
   listJobs,
+  listLooks,
+  createScriptJob,
   previewDepthSingleFrame,
   uploadFileViaPresignedR2,
   uploadVideoJob,
 } from "@/lib/api";
 import { useAuth } from "@/lib/supabase";
+import { LookPresetCarousel } from "@/components/LookPresetCarousel";
 import { TemplatePickerGrid } from "@/components/TemplatePickerGrid";
 import { formatProcessDuration } from "@/lib/time";
 import {
@@ -50,6 +53,7 @@ import {
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
+  LookPresetSummary,
   MusicBedType,
   PacingMode,
   STTMode,
@@ -126,6 +130,12 @@ export default function DashboardPage() {
   const depthMode: DepthMode = depthRenderMode === "full_behind" ? "full_clip" : "selective_burst";
   const [brandKits, setBrandKits] = useState<BrandKit[]>([]);
   const [selectedBrandKitId, setSelectedBrandKitId] = useState<string>("");
+  const [looks, setLooks] = useState<LookPresetSummary[]>([]);
+  const [lookPreset, setLookPreset] = useState<string>("classic");
+  const [lookAccentColor, setLookAccentColor] = useState<string>("");
+  const [outputAspect, setOutputAspect] = useState<"9:16" | "1:1" | "16:9">("9:16");
+  const [scriptTopic, setScriptTopic] = useState<string>("");
+  const [scriptText, setScriptText] = useState<string>("");
   const [includeNleKit, setIncludeNleKit] = useState(false);
   const [previewingDepthFrame, setPreviewingDepthFrame] = useState(false);
   const [depthFramePreviewImg, setDepthFramePreviewImg] = useState<string | null>(null);
@@ -221,6 +231,7 @@ export default function DashboardPage() {
       void fetchJobs();
       void syncTrendingStatus();
       listBrandKits().then(setBrandKits).catch(() => {});
+      listLooks().then(setLooks).catch(() => {});
     }
   }, [authenticated, fetchJobs, syncTrendingStatus]);
 
@@ -440,14 +451,22 @@ export default function DashboardPage() {
       enable_broll: enableBroll,
       custom_prompt: customPrompt.trim() || undefined,
       generate_episode_pack: generateEpisodePack,
+      look_preset: lookPreset,
+      look_accent_color: lookAccentColor.trim() || undefined,
+      output_aspect: outputAspect,
+      script_topic: scriptTopic.trim() || undefined,
+      script_text: scriptText.trim() || undefined,
     };
 
+    const isFacelessLook = ["explainer", "retro", "vox_collage"].includes(lookPreset);
     setSubmitting(true);
     setUploadProgress(null);
 
     try {
       let created: JobRecord;
-      if (mode === "url") {
+      if (isFacelessLook && (scriptTopic.trim() || scriptText.trim()) && !selectedFile && !urlInput.trim()) {
+        created = await createScriptJob(opts);
+      } else if (mode === "url") {
         if (!urlInput.trim()) {
           setSubmitError("Paste a public YouTube URL first.");
           setSubmitting(false);
@@ -739,6 +758,57 @@ export default function DashboardPage() {
                 </span>
               )}
             </div>
+          </div>
+        )}
+
+        {/* Look Preset Carousel */}
+        <LookPresetCarousel
+          looks={looks}
+          selectedLookId={lookPreset}
+          onSelectLook={(lid, defAcc) => {
+            setLookPreset(lid);
+            if (defAcc) setLookAccentColor(defAcc);
+            if (lid === "explainer") setOutputAspect("1:1");
+            else setOutputAspect("9:16");
+          }}
+          selectedAccentColor={lookAccentColor}
+          onSelectAccentColor={setLookAccentColor}
+        />
+
+        {/* Faceless Topic / Script Drawer (shown automatically for explainer / retro / vox_collage) */}
+        {["explainer", "retro", "vox_collage"].includes(lookPreset) && (
+          <div className="clay-well p-4 space-y-2.5 border border-[#E54826]/25">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[#181715]">
+                Script / Topic Input ({lookPreset === "vox_collage" ? "Dual 9:16 + 16:9 · 4 cr" : "Faceless / Script · 2 cr"})
+              </span>
+              <select
+                value={outputAspect}
+                onChange={(e) => setOutputAspect(e.target.value as "9:16" | "1:1" | "16:9")}
+                aria-label="Output Aspect"
+                className="min-h-[44px] sm:min-h-0 rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-2.5 py-1 text-base sm:text-xs text-[#181715]"
+              >
+                <option value="1:1">1:1 Square</option>
+                <option value="9:16">9:16 Vertical</option>
+                {lookPreset === "vox_collage" && <option value="16:9">16:9 + 9:16 Dual</option>}
+              </select>
+            </div>
+            <input
+              type="text"
+              maxLength={400}
+              value={scriptTopic}
+              onChange={(e) => setScriptTopic(e.target.value)}
+              placeholder="Topic or headline (e.g. How Cities Transformed Overnight)…"
+              className="w-full min-h-[44px] rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826]"
+            />
+            <textarea
+              rows={3}
+              maxLength={8000}
+              value={scriptText}
+              onChange={(e) => setScriptText(e.target.value)}
+              placeholder="Optional narrator script lines (auto-segmented into animated beats)…"
+              className="w-full rounded-xl border border-[#181715]/15 bg-[#FCFBF8] px-3.5 py-2 text-base sm:text-xs text-[#181715] outline-none focus:border-[#E54826]"
+            />
           </div>
         )}
 

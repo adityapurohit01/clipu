@@ -26,11 +26,15 @@ from backend.config import (
     get_settings,
 )
 from worker.aligner import align_clip_words
-from worker.audio_polish import polish_clip_audio
+from worker.audio_polish import measure_gain_db_bs1770, polish_clip_audio
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
 from worker.compute_adapter import get_compute_profile
+from worker.critic_agent import audit_edl_pass_a, audit_preview_pass_b
 from worker.director import plan_clip_templates
+from worker.edl_schema import BriefConstraints, ClipEDL, TimeRange
+from worker.editorial_agents import run_parallel_specialists
+from worker.editorial_orchestrator import orchestrate_clip_edl
 from worker.hardware import HardwareProfile, detect_hardware_profile, log_hardware_profile_once
 from worker.highlights import (
     HighlightCandidate,
@@ -38,6 +42,7 @@ from worker.highlights import (
     generate_episode_pack,
     slice_winning_clips,
 )
+from worker.hook_architect import assemble_teaser_timeline, plan_hook
 from worker.ingest import (
     LONG_VOD_THRESHOLD_SEC,
     MediaMetadata,
@@ -51,8 +56,14 @@ from worker.ingest import (
 )
 
 _ORIG_INGEST_MEDIA = ingest_media
-from worker.jumpcut import apply_jump_cuts, remap_time_through_keep_intervals
+from worker.jumpcut import (
+    apply_jump_cuts,
+    apply_whole_phrase_speedup,
+    remap_protected_pauses,
+    remap_time_through_keep_intervals,
+)
 from worker.layout_router import assess_clip_headroom_portrait, route_shot_layouts
+from worker.look_presets import resolve_look_preset
 from worker.manifest import (
     AudioConfig,
     CaptionPreset,
@@ -86,6 +97,9 @@ class ProcessedClipOutput:
     source_clip_path: Path
     rendered_path: Path
     uploaded_keys: dict[str, str] = field(default_factory=dict)
+    edl: ClipEDL | None = None
+    edl_path: Path | None = None
+    rendered_16x9_path: Path | None = None
 
 
 async def _emit(
@@ -144,14 +158,55 @@ def _process_single_clip_sync(
     cost_lock: threading.Lock,
     costs: list[float],
     thread_progress: Callable[[str, int, str], None],
+    look_preset: str = "classic",
+    look_accent_color: str | None = None,
+    look_subformat: str | None = None,
+    output_aspect: str | None = None,
+    opening_photo_paths: list[str] | None = None,
+    brief_constraints: BriefConstraints | None = None,
+    enable_hook_swap: bool = True,
+    custom_look_dict: dict[str, Any] | None = None,
+    brand_kit_override: dict[str, Any] | None = None,
+    critic_pass_a_fn: Callable[..., Any] | None = None,
+    critic_pass_b_fn: Callable[..., Any] | None = None,
 ) -> ProcessedClipOutput:
-    """Execute pre-CV audio polish & jump-cuts, then overlapped Branch A/B DAG and Stage 7 for one clip."""
+    """Execute pre-CV audio polish & jump-cuts/speedup & teaser assembly, then overlapped Branch A/B DAG and Stage 7 for one clip."""
     clip_dir = source_clip_path.parent
     t_clip_start = time.perf_counter()
 
-    # STRICT BARRIER: Audio Polish & Silero VAD Jump-Cuts MUST finish before DAG branches.
+    resolved_look = resolve_look_preset(
+        look_preset,
+        custom_look_dict=custom_look_dict,
+        brand_kit_override=brand_kit_override,
+        accent_color_override=look_accent_color,
+    )
+    eff_aspect = output_aspect or resolved_look.default_aspect or "9:16"
+    aspect_dims = {"9:16": (1080, 1920), "1:1": (1080, 1080), "16:9": (1920, 1080)}
+    out_w, out_h = aspect_dims.get(eff_aspect, (1080, 1920))
+    target_aspect_ratio = float(out_w) / float(max(1, out_h))
+
+    # Keep source_clip.mp4 100% immutable! Write intermediate audio/pace/teaser mutations to separate clip files.
+    working_clip_path = source_clip_path
+    pre_polish_path = clip_dir / "_pre_polish_clip.mp4"
+    pre_pace_path = clip_dir / "_pre_pace_clip.mp4"
+    assembled_clip_path = clip_dir / "assembled_clip.mp4"
+
+    # STRICT BARRIER: Audio Polish -> VAD Protected Pauses / CFR atempo -> Hook Architect + Teaser -> pyloudnorm
     working_words = list(cand.clip_words)
     working_beats = list(cand.depth_hero_beats)
+    working_pauses = [
+        TimeRange(start=float(p.start), end=float(p.end), reason=str(getattr(p, "reason", "") or ""))
+        for p in (getattr(cand, "protected_pauses", None) or [])
+    ]
+    climax_raw = getattr(cand, "climax_ts", None)
+    working_climax: float | None = None
+    if climax_raw is not None:
+        climax_val = float(climax_raw)
+        if cand.source_start > 0.5 and climax_val >= cand.source_start - 0.1 and climax_val <= cand.source_end + 0.5:
+            working_climax = round(max(0.0, climax_val - cand.source_start), 3)
+        elif 0.0 <= climax_val <= max(0.5, cand.duration_sec + 1.0):
+            working_climax = round(climax_val, 3)
+
     local_peaks = [
         float(p - cand.source_start)
         for p in transcript.peak_seconds
@@ -161,30 +216,61 @@ def _process_single_clip_sync(
     if enable_audio_polish:
         try:
             polish_clip_audio(
-                source_clip_path,
-                source_clip_path,
+                working_clip_path,
+                pre_polish_path,
                 enable_audio_polish=enable_audio_polish,
                 enable_dereverb=enable_dereverb,
                 hw=hw,
             )
+            if pre_polish_path.exists() and pre_polish_path.stat().st_size > 0:
+                working_clip_path = pre_polish_path
         except Exception as exc:
             logger.warning("Studio audio polish skipped for %s (%s)", cand.clip_id, exc)
 
     did_jumpcut = False
-    if enable_jumpcuts or silence_ms > 0:
+    pace_mode = resolved_look.audio_pace.mode
+    if pace_mode == "whole_phrase_speedup" and abs(float(resolved_look.audio_pace.speed_factor) - 1.0) > 0.01:
+        try:
+            spd = float(resolved_look.audio_pace.speed_factor)
+            probe_pre = probe_media(working_clip_path)
+            _, working_words, working_pauses, working_climax = apply_whole_phrase_speedup(
+                working_clip_path,
+                pre_pace_path,
+                working_words,
+                speed_factor=spd,
+                protected_pauses=working_pauses,
+                climax_ts=working_climax,
+                target_fps=float(probe_pre.fps or 30.0),
+            )
+            if pre_pace_path.exists() and pre_pace_path.stat().st_size > 0:
+                working_clip_path = pre_pace_path
+                local_peaks = [round(p / spd, 3) for p in local_peaks]
+                working_beats = [
+                    b.model_copy(update={"start_sec": round(b.start_sec / spd, 3), "end_sec": round(b.end_sec / spd, 3)})
+                    for b in working_beats
+                    if (b.end_sec / spd) - (b.start_sec / spd) >= 0.35
+                ]
+        except Exception as exc:
+            logger.warning("Whole-phrase speedup skipped for %s (%s)", cand.clip_id, exc)
+    elif enable_jumpcuts or silence_ms > 0:
         try:
             _, working_words, keep_ivs = apply_jump_cuts(
-                source_clip_path,
-                source_clip_path,
+                working_clip_path,
+                pre_pace_path,
                 working_words,
                 enable_jumpcuts=True,
                 min_silence_cut_sec=max(0.25, silence_ms / 1000.0) if silence_ms > 0 else 0.45,
+                protected_pauses=working_pauses,
             )
+            if pre_pace_path.exists() and pre_pace_path.stat().st_size > 0:
+                working_clip_path = pre_pace_path
             did_jumpcut = True
-            if len(keep_ivs) > 1 or (
-                len(keep_ivs) == 1 and keep_ivs[0][0] > 0.02
-            ):
+            if len(keep_ivs) > 1 or (len(keep_ivs) == 1 and keep_ivs[0][0] > 0.02):
                 local_peaks = [remap_time_through_keep_intervals(p, keep_ivs) for p in local_peaks]
+                remapped_p = remap_protected_pauses([(pp.start, pp.end) for pp in working_pauses], keep_ivs)
+                working_pauses = [TimeRange(start=s, end=e, reason="remapped") for s, e in remapped_p]
+                if working_climax is not None:
+                    working_climax = round(remap_time_through_keep_intervals(working_climax, keep_ivs), 3)
                 remapped_beats = []
                 for b in working_beats:
                     ns = remap_time_through_keep_intervals(b.start_sec, keep_ivs)
@@ -195,7 +281,59 @@ def _process_single_clip_sync(
         except Exception as exc:
             logger.warning("Silero VAD jump-cuts skipped for %s (%s)", cand.clip_id, exc)
 
-    clip_meta = probe_media(source_clip_path)
+    clip_meta = probe_media(working_clip_path)
+    hook_plan = None
+    teaser_seam_sec: float | None = None
+    if settings.enable_editorial_agents:
+        hook_costs: list[float] = []
+        try:
+            hook_plan = asyncio.run(
+                plan_hook(
+                    words=working_words,
+                    clip_duration=float(clip_meta.duration or cand.duration_sec),
+                    on_screen_hook=cand.on_screen_hook or cand.hook_title,
+                    climax_ts=working_climax,
+                    genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                    look_preset=resolved_look,
+                    enable_hook_swap=bool(enable_hook_swap),
+                    brief_constraints=brief_constraints,
+                    settings=settings,
+                    llm_transport=llm_transport,
+                    cost_accumulator=hook_costs,
+                )
+            )
+            if hook_costs:
+                with cost_lock:
+                    costs.extend(hook_costs)
+            teaser_res = assemble_teaser_timeline(
+                source_clip_path=working_clip_path,
+                output_assembled_path=assembled_clip_path,
+                hook_plan=hook_plan,
+                words=working_words,
+                protected_pauses=working_pauses,
+                climax_ts=working_climax,
+                target_fps=max(24, int(round(clip_meta.fps or 30))),
+            )
+            working_clip_path = teaser_res.assembled_clip_path
+            working_words = teaser_res.words
+            working_pauses = teaser_res.protected_pauses
+            working_climax = teaser_res.climax_ts
+            teaser_seam_sec = teaser_res.teaser_seam_sec
+            if teaser_seam_sec is not None:
+                local_peaks = [
+                    round(p + teaser_seam_sec, 3) if p < (teaser_res.duration_sec - teaser_seam_sec) else round(p, 3)
+                    for p in local_peaks
+                ]
+            clip_meta = probe_media(working_clip_path)
+        except Exception as exc:
+            logger.warning("Agent 2 Hook Architect / Teaser Assembly skipped for %s (%s)", cand.clip_id, exc)
+
+    measured_gain_db = 0.0
+    try:
+        measured_gain_db = measure_gain_db_bs1770(working_clip_path, target_lufs=-14.0)
+    except Exception as exc:
+        logger.debug("Post-assembly pyloudnorm check skipped (%s)", exc)
+
     t_after_barrier = time.perf_counter()
 
     base_pct = 50 + int((idx / max(1, total_clips)) * 45)
@@ -215,7 +353,7 @@ def _process_single_clip_sync(
     unified_cv = None
     if use_unified_cv:
         unified_cv = run_unified_cv_pass(
-            source_clip_path,
+            working_clip_path,
             fps_sample_tracker=float(get_compute_profile(settings.compute_mode).face_detect_fps),
             num_vlm_keyframes=10,
             use_transnet_gpu=(hw.cuda_available and settings.compute_mode == "modal_cuda"),
@@ -227,16 +365,16 @@ def _process_single_clip_sync(
     else:
         # Stage 4: Fallback per-stage SBD when monkeypatched by tests
         shots, sbd_engine = detect_shots(
-            clip_path=source_clip_path,
+            clip_path=working_clip_path,
             fps=clip_meta.fps,
             duration=clip_meta.duration,
             models_dir=settings.models_dir,
         )
 
-    # Overlapped Per-Clip DAG: Branch A (Alignment + Hinglish) || Branch B (Qwen VLM + Face/ASD Tracking)
+    # Overlapped Per-Clip DAG: Branch A (Alignment + Hinglish + Agents 3-5 + B-roll) || Branch B (Qwen VLM + Face/ASD Tracking)
     def _run_branch_a_audio_words():
         aligned, align_eng = align_clip_words(
-            clip_path=source_clip_path,
+            clip_path=working_clip_path,
             clip_words=working_words,
             language=transcript.language,
             use_wav2vec2=(hw.stt_device == "cuda"),
@@ -253,12 +391,62 @@ def _process_single_clip_sync(
             )
         return aligned, align_eng
 
+    async def _run_branch_a_full():
+        t_a0 = time.perf_counter()
+        aligned, align_eng = await asyncio.to_thread(_run_branch_a_audio_words)
+        rhythm_res = None
+        caption_res = None
+        audio_plan = None
+        broll_beats: list[Any] = []
+        if settings.enable_editorial_agents:
+            spec_costs: list[float] = []
+            rhythm_res, caption_res, audio_plan = await run_parallel_specialists(
+                words=aligned,
+                clip_duration=float(clip_meta.duration or cand.duration_sec),
+                look=resolved_look,
+                genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                climax_ts=working_climax,
+                teaser_seam_sec=teaser_seam_sec,
+                music_bed_requested=music_bed,
+                brief_constraints=brief_constraints,
+                settings=settings,
+                llm_transport=llm_transport,
+                cost_accumulator=spec_costs,
+            )
+            if spec_costs:
+                clip_local_costs.extend(spec_costs)
+        if enable_broll and resolved_look.allows_cutaways:
+            try:
+                from worker.broll import plan_and_fetch_broll
+
+                broll_costs: list[float] = []
+                broll_beats = await plan_and_fetch_broll(
+                    transcript_segments=aligned,
+                    depth_beats=working_beats,
+                    clip_duration_sec=float(clip_meta.duration or cand.duration_sec),
+                    clip_dir=clip_dir,
+                    enable_broll=True,
+                    user_id=user_id,
+                    job_id=job_id,
+                    clip_id=cand.clip_id,
+                    settings=settings,
+                    llm_transport=llm_transport,
+                    vlm_transport=vlm_transport,
+                    cost_accumulator=broll_costs,
+                )
+                if broll_costs:
+                    clip_local_costs.extend(broll_costs)
+            except Exception as broll_exc:
+                logger.warning("B-roll discovery skipped for %s (%s)", cand.clip_id, broll_exc)
+        return aligned, align_eng, rhythm_res, caption_res, audio_plan, broll_beats, time.perf_counter() - t_a0
+
     async def _run_overlapped_branches():
-        branch_a_task = asyncio.to_thread(_run_branch_a_audio_words)
+        branch_a_task = asyncio.create_task(_run_branch_a_full())
+        t_b0 = time.perf_counter()
         if unified_cv is not None:
             vlm_task = asyncio.create_task(
                 route_shot_layouts(
-                    clip_path=source_clip_path,
+                    clip_path=working_clip_path,
                     shots=shots,
                     settings=settings,
                     vlm_transport=vlm_transport,
@@ -267,22 +455,32 @@ def _process_single_clip_sync(
                     pre_sampled_heuristic_decisions=unified_cv.heuristic_decisions,
                 )
             )
-            (aligned, align_eng), (layout_decs, vlm_eng) = await asyncio.gather(
+            (aligned, align_eng, rhythm_res, caption_res, audio_plan, broll_beats, branch_a_sec), (
+                layout_decs,
+                vlm_eng,
+            ) = await asyncio.gather(
                 branch_a_task,
                 vlm_task,
             )
+            branch_b_sec = time.perf_counter() - t_b0
             return (
                 aligned,
                 align_eng,
+                rhythm_res,
+                caption_res,
+                audio_plan,
+                broll_beats,
                 layout_decs,
                 vlm_eng,
                 unified_cv.tracks_by_shot,
                 unified_cv.face_engine,
                 unified_cv.asd_engine,
+                branch_a_sec,
+                branch_b_sec,
             )
 
         vlm_task = route_shot_layouts(
-            clip_path=source_clip_path,
+            clip_path=working_clip_path,
             shots=shots,
             settings=settings,
             vlm_transport=vlm_transport,
@@ -290,27 +488,52 @@ def _process_single_clip_sync(
         )
         track_task = asyncio.to_thread(
             track_shot_speakers,
-            clip_path=source_clip_path,
+            clip_path=working_clip_path,
             shots=shots,
             fps=clip_meta.fps,
             models_dir=settings.models_dir,
             hw=hw,
         )
-        (aligned, align_eng), (layout_decs, vlm_eng), (tracks_shot, fd_eng, asd_eng) = await asyncio.gather(
+        (
+            (aligned, align_eng, rhythm_res, caption_res, audio_plan, broll_beats, branch_a_sec),
+            (layout_decs, vlm_eng),
+            (tracks_shot, fd_eng, asd_eng),
+        ) = await asyncio.gather(
             branch_a_task,
             vlm_task,
             track_task,
         )
-        return aligned, align_eng, layout_decs, vlm_eng, tracks_shot, fd_eng, asd_eng
+        branch_b_sec = time.perf_counter() - t_b0
+        return (
+            aligned,
+            align_eng,
+            rhythm_res,
+            caption_res,
+            audio_plan,
+            broll_beats,
+            layout_decs,
+            vlm_eng,
+            tracks_shot,
+            fd_eng,
+            asd_eng,
+            branch_a_sec,
+            branch_b_sec,
+        )
 
     (
         aligned_words,
         align_engine,
+        rhythm_plan_res,
+        caption_art_res,
+        audio_plan_res,
+        branch_a_broll,
         layout_decisions,
         vlm_engine,
         tracks_by_shot,
         fd_engine,
         asd_engine,
+        branch_a_sec,
+        branch_b_sec,
     ) = asyncio.run(_run_overlapped_branches())
 
     # Guard against trailing non-face outro promo slates (e.g., tour posters / end cards after final spoken word)
@@ -327,7 +550,7 @@ def _process_single_clip_sync(
             and last_shot.start >= max(3.0, last_word_end - 0.15)
         ):
             trim_end = round(last_shot.start, 3)
-            trimmed_tmp = source_clip_path.with_name(f"._trim_{source_clip_path.name}")
+            trimmed_tmp = clip_dir / f"._trim_{cand.clip_id}.mp4"
             trim_proc = subprocess.run(
                 [
                     "ffmpeg",
@@ -336,7 +559,7 @@ def _process_single_clip_sync(
                     "-loglevel",
                     "error",
                     "-i",
-                    str(source_clip_path),
+                    str(working_clip_path),
                     "-t",
                     f"{trim_end:.3f}",
                     "-c",
@@ -348,7 +571,9 @@ def _process_single_clip_sync(
                 timeout=60,
             )
             if trim_proc.returncode == 0 and trimmed_tmp.exists() and trimmed_tmp.stat().st_size > 0:
-                trimmed_tmp.replace(source_clip_path)
+                out_trimmed = clip_dir / "_trimmed_working.mp4"
+                trimmed_tmp.replace(out_trimmed)
+                working_clip_path = out_trimmed
                 shots = shots[:-1]
                 layout_decisions.pop(last_shot.shot_id, None)
                 tracks_by_shot.pop(last_shot.shot_id, None)
@@ -358,7 +583,7 @@ def _process_single_clip_sync(
                         w.end = trim_end
                 working_beats = [b for b in working_beats if b.start_sec < trim_end - 0.2]
                 local_peaks = [p for p in local_peaks if p < trim_end]
-                clip_meta = probe_media(source_clip_path)
+                clip_meta = probe_media(working_clip_path)
                 logger.info(
                     "Trimmed trailing non-face outro slate shot %s at %.2fs for %s",
                     last_shot.shot_id,
@@ -389,6 +614,9 @@ def _process_single_clip_sync(
         src_h=clip_meta.height,
         fps=clip_meta.fps,
         peak_seconds=int_peaks,
+        target_aspect=target_aspect_ratio,
+        teaser_seam_sec=teaser_seam_sec,
+        camera_physics=resolved_look.camera_physics,
     )
 
     thread_progress(
@@ -398,9 +626,13 @@ def _process_single_clip_sync(
     )
 
     ov_dict = dict(template_overrides or {})
-    d_render_mode = str(ov_dict.get("depth_render_mode") or "hero_only")
-    if d_render_mode not in ("hero_only", "full_behind", "front_only"):
-        d_render_mode = "hero_only"
+    if resolved_look.matting_requirement == "full_behind":
+        d_render_mode = "full_behind"
+        depth_mode = "full_clip"
+    else:
+        d_render_mode = str(ov_dict.get("depth_render_mode") or "hero_only")
+        if d_render_mode not in ("hero_only", "full_behind", "front_only"):
+            d_render_mode = "hero_only"
 
     manifest = ClipManifest(
         schema_version="1.0",
@@ -444,7 +676,7 @@ def _process_single_clip_sync(
             height=clip_meta.height,
             fps=clip_meta.fps,
         ),
-        output_video=VideoDimensions(width=1080, height=1920, fps=30.0),
+        output_video=VideoDimensions(width=out_w, height=out_h, fps=30.0),
         segments=cand.segments,
         shots=shot_specs,
         captions=CaptionsConfig(
@@ -452,7 +684,7 @@ def _process_single_clip_sync(
             template_id=template_id,
             template_mode=template_mode,  # type: ignore[arg-type]
             preferred_template_ids=list(preferred_template_ids),
-            template_overrides=dict(template_overrides or {}),
+            template_overrides=ov_dict,
             script=caption_script,
             enabled=True,
             confidence_available=bool(getattr(transcript, "confidence_available", False)),
@@ -474,77 +706,10 @@ def _process_single_clip_sync(
         ),
     )
 
-    if template_mode in ("auto", "auto_preferred"):
-        from worker.manifest import DepthHeroBeat
-        from worker.templates import get_allowed_template_pool
-
-        allowed_pool = get_allowed_template_pool(
-            template_mode=template_mode,
-            template_id=template_id,
-            preferred_template_ids=preferred_template_ids,
-            plan_tier=plan_tier,
-        )
-        primary_layout = (
-            layout_decisions[shots[0].shot_id].layout
-            if shots and shots[0].shot_id in layout_decisions
-            else "TRACK"
-        )
-        shot_cuts = [round(s.start, 3) for s in shots[1:]]
-        dir_costs: list[float] = []
-        plan = asyncio.run(
-            plan_clip_templates(
-                transcript_words=aligned_words,
-                clip_metadata={
-                    "language": transcript.language,
-                    "caption_script": caption_script,
-                    "arc_type": cand.arc_type,
-                    "source_category": source_category,
-                    "setup_summary": cand.setup_summary,
-                    "payoff_summary": cand.payoff_summary,
-                    "on_screen_hook": cand.on_screen_hook or cand.hook_title,
-                    "virality_reason": cand.virality_reason,
-                    "duration_sec": float(clip_meta.duration or cand.duration_sec),
-                },
-                shot_cuts=shot_cuts,
-                has_headroom_portrait=has_headroom_portrait,
-                layout_type=primary_layout,
-                allowed_template_ids=allowed_pool,
-                mode=template_mode,
-                settings=settings,
-                llm_transport=llm_transport,
-                cost_accumulator=dir_costs,
-                depth_mode=depth_mode,
-            )
-        )
-        if dir_costs:
-            with cost_lock:
-                costs.extend(dir_costs)
-        manifest.captions.template_plan = plan
-        manifest.captions.template_id = plan.body_template_id
-        if plan.depth_beats:
-            manifest.depth_hero_beats = [
-                DepthHeroBeat(
-                    text=b.text,
-                    start_sec=b.start_sec,
-                    end_sec=b.end_sec,
-                    emphasis=b.emphasis,
-                    template_id=b.template_id,
-                    variant=b.variant,
-                )
-                for b in plan.depth_beats
-            ]
-        else:
-            manifest.depth_hero_beats = []
-            if template_mode == "auto" and (plan_tier or "free").strip().lower() == "free":
-                manifest.depth_fallback_reason = "free_tier_pool"
-            elif not has_headroom_portrait or primary_layout == "SPLIT":
-                manifest.depth_fallback_reason = "non_portrait_layout"
-
     e100_lo = max(0, int(round(cand.source_start * 10)))
     e100_hi = min(len(transcript.energy_100ms), int(round(cand.source_end * 10)) + 1)
     clip_energy_100ms = transcript.energy_100ms[e100_lo:e100_hi] if transcript.energy_100ms else []
 
-    # Stage 6d: Spatial Person Mapping (1-person & 2-frame split) + AI Smart Text Placement
     manifest.scene_layout_map = build_scene_layout_map(
         shots=shot_specs,
         tracks_by_shot=tracks_by_shot,
@@ -553,12 +718,191 @@ def _process_single_clip_sync(
         out_w=manifest.output_video.width,
         out_h=manifest.output_video.height,
     )
-    manifest.text_layout = compute_smart_text_layout(
-        manifest=manifest,
-        scene_layout_map=manifest.scene_layout_map,
-    )
+
+    clip_edl: ClipEDL | None = None
+    edl_path: Path | None = None
+    if (
+        settings.enable_editorial_agents
+        and hook_plan is not None
+        and rhythm_plan_res is not None
+        and caption_art_res is not None
+        and audio_plan_res is not None
+    ):
+        async def _rerun_specialists_for_critic(edl: ClipEDL, failing_agents: list[str]) -> ClipEDL:
+            from worker.editorial_agents import (
+                run_caption_art_director,
+                run_rhythm_planner,
+                run_sound_director,
+            )
+
+            tasks: list[tuple[str, Any]] = []
+            fa_set = set(failing_agents or [])
+            if not fa_set or "rhythm_planner" in fa_set:
+                tasks.append(
+                    (
+                        "rhythm",
+                        run_rhythm_planner(
+                            words=aligned_words,
+                            clip_duration=edl.duration_sec,
+                            look=resolved_look,
+                            genre=edl.genre,
+                            climax_ts=edl.climax_ts,
+                            brief_constraints=edl.brief_constraints,
+                            settings=settings,
+                            llm_transport=llm_transport,
+                        ),
+                    )
+                )
+            if not fa_set or "caption_art_director" in fa_set:
+                tasks.append(
+                    (
+                        "caption",
+                        run_caption_art_director(
+                            words=aligned_words,
+                            clip_duration=edl.duration_sec,
+                            look=resolved_look,
+                            genre=edl.genre,
+                            settings=settings,
+                            llm_transport=llm_transport,
+                        ),
+                    )
+                )
+            if not fa_set or "sound_director" in fa_set:
+                tasks.append(
+                    (
+                        "sound",
+                        run_sound_director(
+                            words=aligned_words,
+                            clip_duration=edl.duration_sec,
+                            look=resolved_look,
+                            genre=edl.genre,
+                            climax_ts=edl.climax_ts,
+                            mograph_cues=edl.mograph_cues,
+                            teaser_seam_sec=edl.teaser_seam_sec,
+                            music_bed_requested=music_bed,
+                            settings=settings,
+                            llm_transport=llm_transport,
+                        ),
+                    )
+                )
+            if tasks:
+                results_rerun = await asyncio.gather(*(t[1] for t in tasks), return_exceptions=True)
+                for (tag, _), res in zip(tasks, results_rerun):
+                    if isinstance(res, Exception):
+                        continue
+                    if tag == "rhythm":
+                        edl.visual_beats = list(res.visual_beats)
+                        edl.mograph_cues = list(res.mograph_cues)
+                    elif tag == "caption":
+                        edl.caption_bursts = list(res.caption_bursts)
+                        if res.template_arc:
+                            edl.template_arc = dict(res.template_arc)
+                    elif tag == "sound":
+                        edl.audio_plan = res
+            return edl
+
+        clip_edl, manifest, tl_compiled = asyncio.run(
+            orchestrate_clip_edl(
+                job_id=job_id,
+                clip_id=cand.clip_id,
+                manifest=manifest,
+                scene_layout_map=manifest.scene_layout_map,
+                rhythm_res=rhythm_plan_res,
+                caption_res=caption_art_res,
+                audio_plan=audio_plan_res,
+                hook_plan=hook_plan,
+                genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
+                climax_ts=working_climax,
+                ending_type=str(getattr(cand, "ending_type", None) or "takeaway"),
+                look_preset=resolved_look.preset_id,
+                look_accent_color=look_accent_color,
+                look_subformat=look_subformat,
+                output_aspect=eff_aspect,
+                opening_photo_paths=list(opening_photo_paths or []),
+                teaser_seam_sec=teaser_seam_sec,
+                brief_constraints=brief_constraints,
+                brand_kit_override=brand_kit_override,
+                custom_look_dict=custom_look_dict,
+                critic_pass_a_fn=critic_pass_a_fn,
+                rerun_specialists_fn=_rerun_specialists_for_critic,
+                settings=settings,
+            )
+        )
+        manifest.text_layout = tl_compiled
+    else:
+        if template_mode in ("auto", "auto_preferred"):
+            from worker.manifest import DepthHeroBeat
+            from worker.templates import get_allowed_template_pool
+
+            allowed_pool = get_allowed_template_pool(
+                template_mode=template_mode,
+                template_id=template_id,
+                preferred_template_ids=preferred_template_ids,
+                plan_tier=plan_tier,
+            )
+            primary_layout = (
+                layout_decisions[shots[0].shot_id].layout
+                if shots and shots[0].shot_id in layout_decisions
+                else "TRACK"
+            )
+            shot_cuts = [round(s.start, 3) for s in shots[1:]]
+            dir_costs: list[float] = []
+            plan = asyncio.run(
+                plan_clip_templates(
+                    transcript_words=aligned_words,
+                    clip_metadata={
+                        "language": transcript.language,
+                        "caption_script": caption_script,
+                        "arc_type": cand.arc_type,
+                        "source_category": source_category,
+                        "setup_summary": cand.setup_summary,
+                        "payoff_summary": cand.payoff_summary,
+                        "on_screen_hook": cand.on_screen_hook or cand.hook_title,
+                        "virality_reason": cand.virality_reason,
+                        "duration_sec": float(clip_meta.duration or cand.duration_sec),
+                    },
+                    shot_cuts=shot_cuts,
+                    has_headroom_portrait=has_headroom_portrait,
+                    layout_type=primary_layout,
+                    allowed_template_ids=allowed_pool,
+                    mode=template_mode,
+                    settings=settings,
+                    llm_transport=llm_transport,
+                    cost_accumulator=dir_costs,
+                    depth_mode=depth_mode,
+                )
+            )
+            if dir_costs:
+                with cost_lock:
+                    costs.extend(dir_costs)
+            manifest.captions.template_plan = plan
+            manifest.captions.template_id = plan.body_template_id
+            if plan.depth_beats:
+                manifest.depth_hero_beats = [
+                    DepthHeroBeat(
+                        text=b.text,
+                        start_sec=b.start_sec,
+                        end_sec=b.end_sec,
+                        emphasis=b.emphasis,
+                        template_id=b.template_id,
+                        variant=b.variant,
+                    )
+                    for b in plan.depth_beats
+                ]
+            else:
+                manifest.depth_hero_beats = []
+                if template_mode == "auto" and (plan_tier or "free").strip().lower() == "free":
+                    manifest.depth_fallback_reason = "free_tier_pool"
+                elif not has_headroom_portrait or primary_layout == "SPLIT":
+                    manifest.depth_fallback_reason = "non_portrait_layout"
+
+        manifest.text_layout = compute_smart_text_layout(
+            manifest=manifest,
+            scene_layout_map=manifest.scene_layout_map,
+        )
+
     actual_clip_dur = max(0.2, float(clip_meta.duration or cand.duration_sec or 0.0))
-    if manifest.text_layout.emoji_overlays:
+    if manifest.text_layout and manifest.text_layout.emoji_overlays:
         manifest.text_layout.emoji_overlays = [
             em.model_copy(update={"end_sec": min(float(em.end_sec), round(actual_clip_dur, 3))})
             for em in manifest.text_layout.emoji_overlays
@@ -567,42 +911,31 @@ def _process_single_clip_sync(
         ]
     from worker.manifest import PolishFxConfig
 
-    manifest.text_layout.fx = PolishFxConfig(
-        enable_dynamic_zooms=bool(enable_dynamic_zooms),
-        enable_sfx=bool(enable_sfx),
-        music_bed=(music_bed if music_bed in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension") else "none"),  # type: ignore[arg-type]
-        enable_broll=bool(enable_broll),
-    )
-    if enable_broll:
-        try:
-            from worker.broll import plan_and_fetch_broll
+    existing_broll = list(getattr(manifest.text_layout, "broll_beats", None) or [])
+    if manifest.text_layout is not None:
+        manifest.text_layout.fx = PolishFxConfig(
+            enable_dynamic_zooms=bool(enable_dynamic_zooms),
+            enable_sfx=bool(enable_sfx),
+            music_bed=(
+                music_bed
+                if music_bed in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension")
+                else (manifest.text_layout.fx.music_bed if manifest.text_layout.fx else "none")
+            ),  # type: ignore[arg-type]
+            enable_broll=bool(enable_broll and resolved_look.allows_cutaways),
+        )
+        if branch_a_broll:
+            manifest.text_layout.broll_beats = branch_a_broll
+        else:
+            manifest.text_layout.broll_beats = existing_broll
 
-            broll_costs: list[float] = []
-            broll_beats = asyncio.run(
-                plan_and_fetch_broll(
-                    transcript_segments=aligned_words,
-                    depth_beats=manifest.depth_hero_beats,
-                    clip_duration_sec=float(clip_meta.duration or cand.duration_sec),
-                    clip_dir=clip_dir,
-                    enable_broll=True,
-                    user_id=user_id,
-                    job_id=job_id,
-                    clip_id=cand.clip_id,
-                    settings=settings,
-                    llm_transport=llm_transport,
-                    vlm_transport=vlm_transport,
-                    cost_accumulator=broll_costs,
-                )
-            )
-            if broll_costs:
-                with cost_lock:
-                    costs.extend(broll_costs)
-            manifest.text_layout.broll_beats = broll_beats
-        except Exception as broll_exc:
-            logger.warning("B-roll discovery skipped for %s (%s)", cand.clip_id, broll_exc)
-            manifest.text_layout.broll_beats = []
+    ov_post = dict(manifest.captions.template_overrides or {})
+    ov_post["measured_gain_db"] = measured_gain_db
+    manifest.captions.template_overrides = ov_post
 
     manifest_path = manifest.save(clip_dir / "manifest.json")
+    if clip_edl is not None:
+        edl_path = clip_dir / "edl.json"
+        edl_path.write_text(clip_edl.model_dump_json(indent=2), encoding="utf-8")
     t_after_layout = time.perf_counter()
     uploaded_keys: dict[str, str] = {}
     rendered_mp4_target = clip_dir / "rendered.mp4"
@@ -612,7 +945,7 @@ def _process_single_clip_sync(
             extra_render_kwargs["bake_upfront"] = False
         render_clip_from_manifest(
             manifest=manifest,
-            source_clip_path=source_clip_path,
+            source_clip_path=working_clip_path,
             output_mp4_path=rendered_mp4_target,
             settings=settings,
             generate_thumbnails=True,
@@ -622,6 +955,37 @@ def _process_single_clip_sync(
             ffmpeg_threads=hw.ffmpeg_threads_per_worker,
             **extra_render_kwargs,
         )
+        if settings.enable_editorial_agents and critic_pass_b_fn is not None and clip_edl is not None:
+            try:
+                clip_edl, manifest = asyncio.run(
+                    critic_pass_b_fn(
+                        edl=clip_edl,
+                        manifest=manifest,
+                        clip_dir=clip_dir,
+                        look=resolved_look,
+                        settings=settings,
+                        vlm_transport=vlm_transport,
+                    )
+                )
+                if (
+                    bake_upfront
+                    and clip_edl.critic_pass_b is not None
+                    and getattr(clip_edl.critic_pass_b, "applied_nudges", None)
+                    and (clip_dir / "clean_reframed.mp4").exists()
+                ):
+                    from worker.renderer import bake_clip_from_clean_plate
+
+                    bake_clip_from_clean_plate(
+                        manifest=manifest,
+                        clip_dir=clip_dir,
+                        settings=settings,
+                        matting_backend=matting_backend,
+                    )
+                if edl_path is not None:
+                    edl_path.write_text(clip_edl.model_dump_json(indent=2), encoding="utf-8")
+            except Exception as cb_exc:
+                logger.warning("Critic Pass B skipped for %s (%s)", cand.clip_id, cb_exc)
+
         manifest.save(manifest_path)
 
         from backend.storage.manager import get_storage_backend
@@ -709,6 +1073,9 @@ def _process_single_clip_sync(
             "reframed_filter.txt",
             "depth_hero.ass",
             "foreground_captions.ass",
+            "_pre_polish_clip.mp4",
+            "_pre_pace_clip.mp4",
+            "_trimmed_working.mp4",
         ):
             try:
                 (clip_dir / tmp_name).unlink(missing_ok=True)
@@ -726,14 +1093,17 @@ def _process_single_clip_sync(
 
     t_clip_end = time.perf_counter()
     logger.info(
-        "Clip %s DAG timings: barrier=%.2fs overlapped_dag=%.2fs director_layout=%.2fs stage7=%.2fs total=%.2fs bake_upfront=%s",
+        "Clip %s DAG timings: barrier=%.2fs overlapped_dag=%.2fs (branch_a=%.2fs branch_b=%.2fs) director_layout=%.2fs stage7=%.2fs total=%.2fs bake_upfront=%s look=%s",
         cand.clip_id,
         t_after_barrier - t_clip_start,
         t_after_dag - t_after_barrier,
+        branch_a_sec,
+        branch_b_sec,
         t_after_layout - t_after_dag,
         t_clip_end - t_after_layout,
         t_clip_end - t_clip_start,
         bake_upfront,
+        resolved_look.preset_id,
     )
 
     return ProcessedClipOutput(
@@ -743,6 +1113,8 @@ def _process_single_clip_sync(
         source_clip_path=source_clip_path,
         rendered_path=rendered_mp4_target,
         uploaded_keys=uploaded_keys,
+        edl=clip_edl,
+        edl_path=edl_path,
     )
 
 
@@ -786,12 +1158,58 @@ async def run_full_pipeline(
     vlm_transport: httpx.AsyncBaseTransport | None = None,
     matting_backend: Any | None = None,
     user_id: str = "",
+    look_preset: str = "classic",
+    look_accent_color: str | None = None,
+    look_subformat: str | None = None,
+    output_aspect: str | None = None,
+    full_clip: bool = False,
+    opening_photo_paths: list[str] | None = None,
+    brief_constraints: BriefConstraints | dict[str, Any] | None = None,
+    enable_hook_swap: bool = True,
+    custom_look_dict: dict[str, Any] | None = None,
+    brand_kit_override: dict[str, Any] | None = None,
+    critic_pass_a_fn: Callable[..., Any] | None = None,
+    critic_pass_b_fn: Callable[..., Any] | None = None,
+    script_topic: str | None = None,
+    script_text: str | None = None,
 ) -> tuple[MediaMetadata, TranscriptResult, list[ProcessedClipOutput], float]:
     """Execute Stages 1-3 sequentially and fan out Stages 4-7 across bounded clip workers."""
     settings = settings or get_settings()
     settings.ensure_dirs()
     hw = log_hardware_profile_once(settings)
+    resolved_look = resolve_look_preset(
+        look_preset,
+        custom_look_dict=custom_look_dict,
+        brand_kit_override=brand_kit_override,
+        accent_color_override=look_accent_color,
+    )
+    parsed_brief: BriefConstraints | None = None
+    if brief_constraints is not None:
+        parsed_brief = (
+            brief_constraints
+            if isinstance(brief_constraints, BriefConstraints)
+            else BriefConstraints.model_validate(brief_constraints)
+        )
+
     effective_max_dur = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
+    if parsed_brief is not None:
+        if parsed_brief.copyright_music_risk:
+            effective_max_dur = min(effective_max_dur, 59.0)
+        if parsed_brief.max_duration_sec is not None:
+            effective_max_dur = min(effective_max_dur, max(10.0, float(parsed_brief.max_duration_sec)))
+
+    if (
+        settings.compute_mode == "local_amd"
+        and not full_clip
+        and resolved_look.default_local_clip_cap_sec is not None
+    ):
+        effective_max_dur = min(effective_max_dur, float(resolved_look.default_local_clip_cap_sec))
+
+    effective_depth_mode: DepthMode = (
+        "full_clip"
+        if resolved_look.matting_requirement == "full_behind"
+        else (depth_mode or settings.depth_mode)
+    )
     eff_bake_upfront = True if bake_upfront is None else bool(bake_upfront)
     job_dir = settings.jobs_dir / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
@@ -802,6 +1220,116 @@ async def run_full_pipeline(
     def _total_cost() -> float:
         with cost_lock:
             return round(sum(costs), 6)
+
+    eff_critic_pass_a = critic_pass_a_fn if critic_pass_a_fn is not None else (audit_edl_pass_a if settings.enable_editorial_agents else None)
+    eff_critic_pass_b = critic_pass_b_fn if critic_pass_b_fn is not None else (audit_preview_pass_b if settings.enable_editorial_agents else None)
+
+    # Checkpoint 5: Direct Faceless / Script-Only / Voiceover-Only Dispatch (skips YouTube video ingest, CV, & matting!)
+    is_faceless_look = resolved_look.preset_id in ("explainer", "retro", "vox_collage")
+    is_script_or_vo_input = (
+        source_type in ("script", "voiceover", "topic")
+        or not (source_value or "").strip()
+        or bool((script_topic or "").strip() or (script_text or "").strip())
+    )
+    if is_faceless_look and is_script_or_vo_input:
+        from worker.faceless_modes import build_explainer_video, build_retro_video, build_vox_collage_film
+
+        await _emit(progress_cb, "rendering", 35, f"Generating {resolved_look.display_name} faceless film", 0.0)
+        clip_id = "clip_01"
+        clip_dir = job_dir / "clips" / clip_id
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        vo_path = Path(source_value) if (source_type == "voiceover" and source_value and Path(source_value).exists()) else None
+        topic_eff = (script_topic or custom_prompt or "How Ideas Spread Fast").strip()
+        accent_eff = look_accent_color or resolved_look.captions.accent_hex
+
+        if resolved_look.preset_id == "explainer":
+            eff_asp: Any = output_aspect if output_aspect in ("1:1", "9:16") else "1:1"
+            f_res = await build_explainer_video(
+                job_id=job_id,
+                clip_id=clip_id,
+                out_dir=clip_dir,
+                script_topic=topic_eff,
+                script_text=script_text,
+                voiceover_path=vo_path,
+                aspect=eff_asp,
+                accent_hex=accent_eff,
+                watermark=watermark,
+                settings=settings,
+            )
+        elif resolved_look.preset_id == "retro":
+            eff_asp = output_aspect if output_aspect in ("1:1", "9:16") else "1:1"
+            f_res = await build_retro_video(
+                job_id=job_id,
+                clip_id=clip_id,
+                out_dir=clip_dir,
+                script_topic=topic_eff,
+                script_text=script_text,
+                voiceover_path=vo_path,
+                aspect=eff_asp,
+                accent_hex=accent_eff,
+                watermark=watermark,
+                settings=settings,
+            )
+        else:
+            f_res = await build_vox_collage_film(
+                job_id=job_id,
+                clip_id=clip_id,
+                out_dir=clip_dir,
+                script_topic=topic_eff,
+                script_text=script_text,
+                voiceover_path=vo_path,
+                accent_hex=accent_eff,
+                watermark=watermark,
+                settings=settings,
+                llm_transport=llm_transport,
+            )
+
+        if f_res.asset_cost_usd > 0:
+            with cost_lock:
+                costs.append(f_res.asset_cost_usd)
+
+        if settings.enable_editorial_agents and eff_critic_pass_b is not None:
+            try:
+                f_res.edl, f_res.manifest = await eff_critic_pass_b(
+                    edl=f_res.edl,
+                    manifest=f_res.manifest,
+                    clip_dir=clip_dir,
+                    look=resolved_look,
+                    settings=settings,
+                    vlm_transport=vlm_transport,
+                )
+            except Exception as cb_exc:
+                logger.warning("Faceless Critic Pass B skipped (%s)", cb_exc)
+
+        man_p = f_res.manifest.save(clip_dir / "manifest.json")
+        edl_p = clip_dir / "edl.json"
+        edl_p.write_text(f_res.edl.model_dump_json(indent=2), encoding="utf-8")
+
+        from backend.storage.manager import get_storage_backend
+
+        storage = get_storage_backend(settings)
+        up_keys: dict[str, str] = {}
+        if storage.backend_name == "r2":
+            up_keys.update(
+                storage.upload_clip_assets(user_id or "default", job_id, clip_id, f_res.rendered_path, None, None)
+            )
+        out_w = int(f_res.manifest.output_video.width)
+        out_h = int(f_res.manifest.output_video.height)
+        f_meta = MediaMetadata(duration=f_res.duration_sec, width=out_w, height=out_h, fps=30.0, has_audio=True, source_title=topic_eff)
+        f_tr = TranscriptResult(words=[], segments=[], energy_timeline=[], peak_seconds=[], duration=f_res.duration_sec, language="en")
+        f_out = ProcessedClipOutput(
+            clip_id=clip_id,
+            manifest=f_res.manifest,
+            manifest_path=man_p,
+            source_clip_path=f_res.rendered_path,
+            rendered_path=f_res.rendered_path,
+            uploaded_keys=up_keys,
+            edl=f_res.edl,
+            edl_path=edl_p,
+            rendered_16x9_path=f_res.rendered_16x9_path,
+        )
+        await _emit(progress_cb, "completed", 100, f"Generated {resolved_look.display_name} film", _total_cost())
+        return f_meta, f_tr, [f_out], _total_cost()
 
     # Stage 1..3a: Audio-First Ingest + Parallel Video Download for URLs (unless long >90m VOD or mocked)
     use_audio_first = (
@@ -887,6 +1415,7 @@ async def run_full_pipeline(
                 scraped_video_tags=src_meta_dict.get("scraped_video_tags") or [],
                 source_slice_offset_sec=0.0,
                 custom_prompt=custom_prompt,
+                brief_constraints=parsed_brief,
             )
             video_path = await asyncio.to_thread(resolve_parallel_video_download, video_proc, job_dir / "source")
             meta = await asyncio.to_thread(probe_media, video_path, heatmap_peaks, src_meta_dict)
@@ -956,6 +1485,7 @@ async def run_full_pipeline(
             scraped_video_tags=meta.scraped_video_tags,
             source_slice_offset_sec=meta.source_slice_offset_sec,
             custom_prompt=custom_prompt,
+            brief_constraints=parsed_brief,
         )
 
     t_after_stages1_3 = time.perf_counter()
@@ -1026,7 +1556,7 @@ async def run_full_pipeline(
                     source_category=meta.source_category or "",
                     template_overrides=template_overrides,
                     brand_kit_id=brand_kit_id,
-                    depth_mode=depth_mode or settings.depth_mode,
+                    depth_mode=effective_depth_mode,
                     include_nle_kit=include_nle_kit,
                     caption_script=caption_script,
                     show_hook_banner=show_hook_banner,
@@ -1048,6 +1578,17 @@ async def run_full_pipeline(
                     cost_lock=cost_lock,
                     costs=costs,
                     thread_progress=_threadsafe_progress,
+                    look_preset=resolved_look.preset_id,
+                    look_accent_color=look_accent_color,
+                    look_subformat=look_subformat,
+                    output_aspect=output_aspect,
+                    opening_photo_paths=opening_photo_paths,
+                    brief_constraints=parsed_brief,
+                    enable_hook_swap=enable_hook_swap,
+                    custom_look_dict=custom_look_dict,
+                    brand_kit_override=brand_kit_override,
+                    critic_pass_a_fn=eff_critic_pass_a,
+                    critic_pass_b_fn=eff_critic_pass_b,
                 ): idx
                 for idx, (cand, source_clip_path) in enumerate(sliced)
             }

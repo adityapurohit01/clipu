@@ -34,6 +34,7 @@ import {
   createBrandKit,
   deleteBrandKit,
   deleteCustomFont,
+  disableTeaserIntro,
   downloadExportKitZip,
   downloadSignedAsset,
   emojiPngUrl,
@@ -47,6 +48,7 @@ import {
   listCustomFonts,
   listNotoEmojis,
   mediaUrl,
+  patchApprovalTable,
   rerenderClipWithTemplate,
   updateClipManifestAndRerender,
   upgradeClipNleKit,
@@ -64,6 +66,7 @@ import { TranscriptConfidenceEditor } from "@/components/TranscriptConfidenceEdi
 import { useClipStudioState } from "@/hooks/useClipStudioState";
 import { useAuth } from "@/lib/supabase";
 import {
+  ApprovalRow,
   BrandKit,
   CaptionTemplateSpec,
   ClipManifest,
@@ -179,6 +182,11 @@ export default function JobStudioPage() {
     null
   );
   const [bakingHd, setBakingHd] = useState(false);
+  const [criticDrawerOpen, setCriticDrawerOpen] = useState(false);
+  const [disablingTeaser, setDisablingTeaser] = useState(false);
+  const [approvalRows, setApprovalRows] = useState<ApprovalRow[]>([]);
+  const [savingApproval, setSavingApproval] = useState(false);
+  const [approvalNeedsMatte, setApprovalNeedsMatte] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [isMuted, setIsMuted] = useState(false);
@@ -1151,13 +1159,23 @@ export default function JobStudioPage() {
     templates.find((t) => t.template_id === activeDepthTplId) ||
     templates.find((t) => t.template_id === selectedTemplateId) ||
     null;
-  const isDepthTemplate = Boolean(
-    selectedClip?.depth_applied ||
-      (activePlan?.depth_beats && activePlan.depth_beats.length > 0) ||
-      activeTemplateSpec?.style?.has_depth_hero ||
-      selectedTemplateId === "eclipse_depth" ||
-      selectedTemplateId === "monument_kumar_depth"
+  const isFacelessClip = ["explainer", "retro", "vox_collage"].includes(
+    selectedClip?.look_preset || ""
   );
+  const hasQueuedMograph = Boolean(
+    !isFacelessClip &&
+      Array.isArray(selectedClip?.manifest?.captions?.template_overrides?.mograph_cues) &&
+      (selectedClip?.manifest?.captions?.template_overrides?.mograph_cues as unknown[]).length > 0
+  );
+  const isDepthTemplate =
+    !isFacelessClip &&
+    Boolean(
+      selectedClip?.depth_applied ||
+        (activePlan?.depth_beats && activePlan.depth_beats.length > 0) ||
+        activeTemplateSpec?.style?.has_depth_hero ||
+        selectedTemplateId === "eclipse_depth" ||
+        selectedTemplateId === "monument_kumar_depth"
+    );
   const activeThumbTextUrl = mediaUrl(
     selectedClip?.preview_thumb_text_url ||
       selectedClip?.thumb_text_url ||
@@ -1448,6 +1466,163 @@ export default function JobStudioPage() {
           >
             <Trash2 className="h-3 w-3" />
             Remove Emoji
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  // Sync Words & Scenes approval rows when switching clips
+  const syncedApprovalClipRef = useRef<string>("");
+  useEffect(() => {
+    const cid = selectedClip?.clip_id || "";
+    if (!cid || syncedApprovalClipRef.current === cid) return;
+    syncedApprovalClipRef.current = cid;
+    setApprovalRows(selectedClip?.approval_table || []);
+    setApprovalNeedsMatte(false);
+  }, [selectedClip]);
+
+  // Shared Editorial Brain: Critic Pill, Disable Teaser, & Pre-Bake Words & Scenes Approval Table
+  const editorialSection = selectedClip && (
+    <div className="space-y-3">
+      {hasQueuedMograph && renderState === "preview_ready" && (
+        <div className="rounded-xl border border-[#168457]/25 bg-[#168457]/8 px-3.5 py-2 text-[11px] font-medium text-[#181715]">
+          Full motion graphics &amp; virtual studio render on <strong>Bake HD</strong> ({selectedClip.look_preset}).
+        </div>
+      )}
+
+      <div className="flex flex-wrap items-center gap-2">
+        {selectedClip.look_preset && selectedClip.look_preset !== "classic" && (
+          <span className="rounded-full bg-[#181715] px-2.5 py-1 font-mono text-[10px] font-bold uppercase text-[#FCFBF8]">
+            Look: {selectedClip.look_preset}
+          </span>
+        )}
+        {selectedClip.critic_scorecard?.pass_a && (
+          <button
+            type="button"
+            onClick={() => setCriticDrawerOpen((o) => !o)}
+            className="min-h-[36px] rounded-full border border-[#181715]/15 bg-[#FCFBF8] px-3 py-1 font-mono text-[10px] font-bold text-[#181715] hover:bg-[#EAE5DC]"
+          >
+            Critic {(selectedClip.critic_scorecard.pass_b?.overall_score ?? selectedClip.critic_scorecard.pass_a.overall_score).toFixed(1)}/10{" "}
+            {criticDrawerOpen ? "▲" : "▼"}
+          </button>
+        )}
+        {selectedClip.has_teaser_intro && !isExpired && (
+          <button
+            type="button"
+            disabled={disablingTeaser}
+            onClick={() => {
+              setDisablingTeaser(true);
+              void disableTeaserIntro(jid, selectedClip.clip_id)
+                .then(() => {
+                  setToast("Teaser intro removed — re-rendered from immutable source_clip.mp4.");
+                  return loadJob();
+                })
+                .catch((err) => setToast(err instanceof Error ? err.message : "Failed to disable teaser intro"))
+                .finally(() => setDisablingTeaser(false));
+            }}
+            className="min-h-[36px] rounded-full border border-[#E54826]/35 bg-[#E54826]/8 px-3 py-1 font-mono text-[10px] font-bold text-[#E54826] hover:bg-[#E54826]/15"
+          >
+            {disablingTeaser ? "Removing Teaser…" : "Disable Teaser Intro"}
+          </button>
+        )}
+      </div>
+
+      {criticDrawerOpen && selectedClip.critic_scorecard && (
+        <div className="clay-well p-3.5 space-y-2 text-xs">
+          {(["pass_a", "pass_b"] as const).map((stage) => {
+            const sc = selectedClip.critic_scorecard?.[stage];
+            if (!sc) return null;
+            return (
+              <div key={stage} className="space-y-1">
+                <p className="font-mono text-[10px] font-bold uppercase text-[#5E5A53]">
+                  {stage === "pass_a" ? "Pass A · Pre-Render EDL" : "Pass B · Visual VLM"} ({sc.overall_score.toFixed(1)}/10)
+                </p>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  <span>Hook {sc.axes.hook}</span>
+                  <span>Clarity {sc.axes.clarity}</span>
+                  <span>Pacing {sc.axes.pacing}</span>
+                  <span>Visual {sc.axes.visual}</span>
+                  <span>Brief {sc.axes.brief_fit}</span>
+                </div>
+                {sc.notes.length > 0 && (
+                  <p className="text-[11px] text-[#5E5A53]">{sc.notes.join(" · ")}</p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {approvalRows.length > 0 && (
+        <div className="clay-well p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-[#181715]">
+              Pre-Bake Words &amp; Scenes ({approvalRows.length})
+            </span>
+            {approvalNeedsMatte && (
+              <span className="font-mono text-[10px] font-semibold text-[#D97706]">
+                Incremental matte needed on Bake
+              </span>
+            )}
+          </div>
+          <div className="space-y-1.5 max-h-[240px] overflow-y-auto pr-1">
+            {approvalRows.map((row, rIdx) => (
+              <div key={row.id} className="flex flex-wrap items-center gap-2 rounded-xl bg-[#FCFBF8] border border-[#181715]/10 px-2.5 py-1.5">
+                <input
+                  type="checkbox"
+                  checked={row.enabled}
+                  onChange={(e) =>
+                    setApprovalRows((prev) =>
+                      prev.map((r, idx) => (idx === rIdx ? { ...r, enabled: e.target.checked } : r))
+                    )
+                  }
+                  className="h-4 w-4 accent-[#E54826]"
+                />
+                <span className="font-mono text-[10px] text-[#5E5A53] shrink-0">{row.time_range}</span>
+                <span className="rounded bg-[#EAE5DC] px-1.5 py-0.5 font-mono text-[9px] text-[#181715] shrink-0">
+                  {row.kind}
+                </span>
+                <input
+                  type="text"
+                  value={row.text}
+                  onChange={(e) =>
+                    setApprovalRows((prev) =>
+                      prev.map((r, idx) => (idx === rIdx ? { ...r, text: e.target.value } : r))
+                    )
+                  }
+                  className="flex-1 min-w-[120px] min-h-[36px] rounded-lg border border-[#181715]/12 bg-white px-2 py-1 text-base sm:text-xs text-[#181715]"
+                />
+              </div>
+            ))}
+          </div>
+          <button
+            type="button"
+            disabled={savingApproval || isExpired}
+            onClick={() => {
+              setSavingApproval(true);
+              void patchApprovalTable(jid, selectedClip.clip_id, {
+                rows: approvalRows.map((r) => ({
+                  id: r.id,
+                  text: r.text,
+                  start: r.start,
+                  end: r.end,
+                  enabled: r.enabled,
+                })),
+              })
+                .then((res) => {
+                  setApprovalRows(res.approval_table || []);
+                  setApprovalNeedsMatte(res.needs_incremental_matte);
+                  setToast("Words & Scenes saved — dragged positions preserved cleanly.");
+                  return loadJob();
+                })
+                .catch((err) => setToast(err instanceof Error ? err.message : "Failed saving approval edits"))
+                .finally(() => setSavingApproval(false));
+            }}
+            className="clay-button clay-button-paper min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs"
+          >
+            {savingApproval ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5 text-[#168457]" />}
+            <span>Save Words &amp; Scenes (Preserves Canvas Positions)</span>
           </button>
         </div>
       )}
@@ -2084,6 +2259,7 @@ export default function JobStudioPage() {
 
             {mobileTab === "director" && (
               <div className="space-y-3">
+                {editorialSection}
                 {interactiveCueControls}
                 {directorSection}
               </div>
@@ -2512,6 +2688,7 @@ export default function JobStudioPage() {
                   )}
                 </div>
 
+                {editorialSection}
                 {directorSection}
                 {polishSection}
 

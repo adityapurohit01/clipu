@@ -12,6 +12,7 @@ from worker.captions import (
     group_words_into_lines,
     normalize_nfc,
 )
+from worker.font_registry import canvas_safe_rect
 from worker.manifest import (
     CaptionWord,
     ClipManifest,
@@ -238,9 +239,17 @@ def _choose_smart_fg_coords(
     default_y: int = 1145,
     split_y: int = 960,
     blocked_bands: Sequence[tuple[int, int]] = (),
+    canvas_w: int = 1080,
+    canvas_h: int = 1920,
 ) -> tuple[int, int]:
-    """Choose non-overlapping (x_px, y_px) inside 2026 safe box [x:120..888, y:288..1248], avoiding text layers & faces."""
-    center_x = 504  # centered horizontally inside TikTok/Reels safe box (120..888)
+    """Choose non-overlapping (x_px, y_px) inside dynamic canvas_safe_rect, avoiding text layers & faces."""
+    safe = canvas_safe_rect(canvas_w, canvas_h)
+    center_x = int(safe["center_x"])
+    safe_top = int(safe["top"])
+    safe_bot = int(safe["bottom"])
+    seam_y = int(safe["seam_y"])
+    def_y = max(safe_top, min(safe_bot, int(round(default_y * (canvas_h / 1920.0))) if canvas_h != 1920 else default_y))
+    spl_y = seam_y if canvas_h != 1920 else split_y
 
     def _hits_blocked(y_val: int) -> bool:
         return any(lo <= y_val <= hi for lo, hi in blocked_bands)
@@ -249,20 +258,20 @@ def _choose_smart_fg_coords(
         if seg.layout == "SPLIT":
             if seg.clear_seam_band and len(seg.clear_seam_band) == 2:
                 seam_mid = int(round((seg.clear_seam_band[0] + seg.clear_seam_band[1]) / 2.0))
-                return center_x, max(860, min(1060, seam_mid))
-            return center_x, split_y
+                return center_x, max(seam_y - 100, min(seam_y + 100, seam_mid))
+            return center_x, spl_y
 
         if seg.layout in ("SCREENCAST", "GAMING"):
-            y_cand = max(288, min(1248, default_y))
+            y_cand = max(safe_top, min(safe_bot, def_y))
             for z in seg.zones:
                 fy1, fy2 = z.face_box[1], z.face_box[3]
                 if fy1 - 65 <= y_cand <= fy2 + 65:
-                    return center_x, 960
+                    return center_x, seam_y
             return center_x, y_cand
 
         # Single or multiple speakers
         faces = [z.face_box for z in seg.zones]
-        y_cand = max(288, min(1248, default_y))
+        y_cand = max(safe_top, min(safe_bot, def_y))
         if not faces:
             if not _hits_blocked(y_cand):
                 return center_x, y_cand
@@ -277,14 +286,14 @@ def _choose_smart_fg_coords(
         if not _hits_faces(y_cand) and not _hits_blocked(y_cand):
             return center_x, y_cand
 
-        # Prefer lower safe-zone slots before ever jumping upward near HookBar/DepthBeats
+        # Prefer clean lower safe-zone slots before placing directly below chin/beard
         lowest_face_y2 = max(fb[3] for fb in faces)
         lower_candidates = [
-            lowest_face_y2 + 85,
             1215,
-            1165,
+            1185,
+            1235,
+            lowest_face_y2 + 85,
             1085,
-            1240,
         ]
         for cand in lower_candidates:
             c_clamped = max(288, min(1248, int(cand)))
@@ -333,14 +342,14 @@ def _choose_smart_depth_coords(
     if seg and seg.zones:
         z = seg.zones[0]
         fy1 = z.face_box[1]
-        # Target 22% of glyph height behind head crown (clamped within 15%-30%):
-        # bottom = cy + glyph_h/2, overlap = bottom - fy1 = 0.22 * glyph_h => cy = fy1 - 0.28 * glyph_h
+        # Target 20%-30% of glyph height behind head crown:
+        # keep center at fy1 - 0.20*gh so crown hairs cleanly cross lower glyph stem without drifting above scalp (<5% overlap)
         gh = max(120, int(glyph_height_px))
-        target_y = int(round(fy1 - gh * 0.28))
-        min_cy = max(205, int(round(fy1 - gh * 0.35)))  # >= 15% overlap, clear of y=108 progress bar
-        max_cy = min(780, int(round(fy1 - gh * 0.20)))  # <= 30% overlap
+        target_y = int(round(fy1 - gh * 0.20))
+        min_cy = max(255, int(round(fy1 - gh * 0.25)))  # >= 5% overlap, clear of y=108 progress bar
+        max_cy = min(780, int(round(fy1 - gh * 0.12)))  # <= 35% overlap
         if min_cy > max_cy:
-            min_cy, max_cy = 205, 780
+            min_cy, max_cy = 255, 780
         return cx, max(min_cy, min(max_cy, target_y))
     return cx, max(200, min(780, fallback_y))
 
@@ -464,16 +473,14 @@ def _choose_smart_hook_bar(
             for z in seg.zones
         ]
         if early_faces:
-            # Reserve ~30% above eyebrow box for hair/crown; NEVER drop HookBar over chin/mic (600..850px)
+            # Reserve ~30% above eyebrow box for hair/crown; NEVER drop HookBar over chin/mic when top headroom exists
             min_crown_y = min(fb[1] - 0.30 * max(40, fb[3] - fb[1]) for fb in early_faces)
             top_candidate = max(195, int(round(min_crown_y - 55)))
-            top_clear = (min_crown_y - 55) >= 195 and (
-                opening_depth_y is None or abs(top_candidate - opening_depth_y) >= 120
-            )
+            top_clear = (min_crown_y - 55) >= 195
             if top_clear:
                 y_px = min(310, top_candidate)
             else:
-                # Tight close-up or top depth beat: anchor cleanly in pre-caption lower safe band (above y=1150 captions)
+                # Tight close-up with no top headroom: anchor cleanly in pre-caption lower safe band (above y=1215 captions)
                 y_px = 965
         elif opening_depth_y is not None and abs(y_px - opening_depth_y) < 120:
             y_px = 965
@@ -552,7 +559,7 @@ def compute_smart_text_layout(
         fallback_y = int(beat.y_pos) if beat.y_pos is not None else 510
         ai_x, ai_y = _choose_smart_depth_coords(seg=scene_seg, fallback_y=fallback_y)
         if beat.y_pos is not None:
-            ai_y = max(205, min(900, int(beat.y_pos)))
+            ai_y = max(255, min(900, int(beat.y_pos)))
         hero_line = normalize_nfc((beat.text or "").strip())
         if not hero_line:
             continue
@@ -651,18 +658,23 @@ def compute_smart_text_layout(
                 blocked_bands: list[tuple[int, int]] = []
                 if hook_bar is not None and hook_bar.enabled and c_end >= float(hook_bar.effective_start_sec or 0.0):
                     hy = int(hook_bar.y_px)
-                    blocked_bands.append((hy - 95, hy + 95))
+                    # Reserve half HookBar height + half 2-line caption pill + clearance gap so pills never touch HookBar
+                    blocked_bands.append((hy - 135, hy + 195))
                 for db in depth_cues:
                     if not (c_end <= db.start_sec or c_start >= db.end_sec):
                         dy = int(db.y_px)
                         blocked_bands.append((dy - 145, dy + 145))
 
+                out_w_curr = int(getattr(manifest.output_video, "width", 1080) or 1080)
+                out_h_curr = int(getattr(manifest.output_video, "height", 1920) or 1920)
                 ai_x, ai_y = _choose_smart_fg_coords(
                     seg=scene_seg,
                     shot=shot_match,
                     default_y=tpl.style.default_y,
                     split_y=tpl.style.split_y,
                     blocked_bands=blocked_bands,
+                    canvas_w=out_w_curr,
+                    canvas_h=out_h_curr,
                 )
 
                 line_strings: list[str] = []
@@ -733,15 +745,17 @@ def compute_smart_text_layout(
     from worker.manifest import PolishFxConfig
 
     existing_fx = existing_tl.fx if existing_tl is not None else PolishFxConfig()
+    out_w = int(getattr(manifest.output_video, "width", 1080) or 1080)
+    out_h = int(getattr(manifest.output_video, "height", 1920) or 1920)
     wm_rect = compute_watermark_rect(
         hook_bar,
-        width=int(manifest.output_video.width or 1080),
-        height=int(manifest.output_video.height or 1920),
+        width=out_w,
+        height=out_h,
     )
 
     return TextLayoutConfig(
         schema_version="1.0",
-        canvas={"width": 1080, "height": 1920},
+        canvas={"width": out_w, "height": out_h},
         foreground_cues=cues,
         depth_beats=depth_cues,
         hook_bar=hook_bar,

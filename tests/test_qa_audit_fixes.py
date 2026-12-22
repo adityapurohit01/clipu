@@ -132,8 +132,8 @@ def test_p0_2_split_suppresses_240px_depth_and_places_progressbar_at_top(tmp_pat
     assert "HUGE 240" not in fg_txt
     if depth_ass.exists():
         assert "HUGE 240" not in depth_ass.read_text(encoding="utf-8")
-    # SPLIT ProgressBar sits in top clear strip \pos(120,108), not \pos(120,1270), and long lines clamp font size
-    assert r"\pos(120,108)" in fg_txt
+    # SPLIT ProgressBar sits in seam strip \pos(120,957), not \pos(120,1270), and long lines clamp font size
+    assert r"\pos(120,957)" in fg_txt
     assert r"\pos(120,1270)" not in fg_txt
     assert r"\fs37" in fg_txt or r"\fs" in fg_txt
 

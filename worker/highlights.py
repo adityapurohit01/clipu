@@ -23,7 +23,9 @@ from backend.config import (
     Settings,
     get_settings,
 )
+from worker.edl_schema import BriefConstraints, TimeRange
 from worker.ingest import clean_hashtag_token, clean_source_tags
+from worker.look_presets import resolve_look_preset
 from worker.manifest import ArcType, BestPlatform, BoundaryAdjustments, DepthHeroBeat, EDLSegment, ViralityAxes
 from worker.shots import refine_boundaries_to_scenes
 from worker.transcribe import TranscriptResult, TranscriptWord, format_transcript_with_peaks
@@ -79,6 +81,58 @@ class HighlightCandidate:
     boundary_adjustments: BoundaryAdjustments | None = None
     depth_hero_beats: list[DepthHeroBeat] = field(default_factory=list)
     clip_words: list[TranscriptWord] = field(default_factory=list)
+    genre: str = "podcast"
+    climax_ts: float | None = None
+    ending_type: str = "takeaway"
+    protected_pauses: list[TimeRange] = field(default_factory=list)
+
+    @property
+    def duration_sec(self) -> float:
+        return max(0.1, round(float(self.source_end) - float(self.source_start), 3))
+
+
+def _infer_genre_from_arc(arc_type: str, source_category: str = "") -> str:
+    cat = (source_category or "").lower()
+    if "comed" in cat or arc_type == "joke":
+        return "comedy"
+    if "gam" in cat:
+        return "gaming"
+    if "edu" in cat or "tech" in cat or "science" in cat:
+        return "educational"
+    if arc_type == "debate":
+        return "debate"
+    if "vlog" in cat:
+        return "vlog"
+    return "podcast"
+
+
+def _detect_protected_pauses_in_span(
+    words: Sequence[TranscriptWord],
+    start_sec: float,
+    end_sec: float,
+    climax_ts: float | None = None,
+) -> list[TimeRange]:
+    """Identify 0.35s-1.20s comedic/dramatic tension pauses before payoffs or emphasized beats."""
+    span_words = [w for w in words if w.end >= start_sec and w.start <= end_sec]
+    pauses: list[TimeRange] = []
+    for i in range(1, len(span_words)):
+        prev_w = span_words[i - 1]
+        curr_w = span_words[i]
+        gap = curr_w.start - prev_w.end
+        if 0.35 <= gap <= 1.20:
+            near_climax = climax_ts is not None and abs(curr_w.start - climax_ts) <= 3.5
+            prev_end_punct = (prev_w.word or "").strip().endswith((".", "?", "!", "।", "..."))
+            if near_climax or prev_end_punct:
+                pauses.append(
+                    TimeRange(
+                        start=round(prev_w.end, 3),
+                        end=round(curr_w.start, 3),
+                        reason="dramatic_pause" if near_climax else "comedic_beat",
+                    )
+                )
+        if len(pauses) >= 4:
+            break
+    return pauses
 
 
 def rebase_hero_beats_to_clip(
@@ -1020,11 +1074,24 @@ async def curate_highlights(
     scraped_video_tags: Sequence[str] | None = None,
     source_slice_offset_sec: float = 0.0,
     custom_prompt: str | None = None,
+    brief_constraints: BriefConstraints | None = None,
+    look_preset: str | None = None,
+    full_clip: bool = False,
+    compute_mode: str = "local_amd",
 ) -> list[HighlightCandidate]:
     """Stage 3: Dynamic story/scene-complete highlight curation + platform scoring + reaction tail."""
     settings = settings or get_settings()
     dur = max(1.0, total_duration or transcript.duration)
-    effective_max = min(SAFE_RENDER_CEILING_SEC, max(10.0, float(max_duration_sec)))
+    effective_max = min(SAFE_RENDER_CEILING_SEC, max(9.0, float(max_duration_sec)))
+    if brief_constraints is not None:
+        if brief_constraints.copyright_music_risk:
+            effective_max = min(effective_max, 59.0)
+        if brief_constraints.max_duration_sec is not None:
+            effective_max = min(effective_max, float(brief_constraints.max_duration_sec))
+    if look_preset and compute_mode == "local_amd" and not full_clip:
+        look_cfg = resolve_look_preset(look_preset)
+        if look_cfg.default_local_clip_cap_sec is not None:
+            effective_max = min(effective_max, float(look_cfg.default_local_clip_cap_sec))
     cleaned_desc_tags = clean_source_tags(scraped_description_hashtags or [])
     cleaned_vid_tags = clean_source_tags(scraped_video_tags or [])
     prompt_query = (custom_prompt or "").strip()[:300]
@@ -1111,6 +1178,15 @@ async def curate_highlights(
         if prompt_query
         else ""
     )
+    brief_notes: list[str] = []
+    if brief_constraints is not None:
+        if brief_constraints.target_angles:
+            brief_notes.append(f"TARGET ANGLES (prioritize): {', '.join(brief_constraints.target_angles)}")
+        if brief_constraints.forbidden_topics:
+            brief_notes.append(f"FORBIDDEN TOPICS (never select): {', '.join(brief_constraints.forbidden_topics)}")
+        if brief_constraints.copyright_music_risk:
+            brief_notes.append("COPYRIGHT MUSIC RISK: strictly keep clips <= 59s.")
+    brief_instruction = ("\n" + "\n".join(brief_notes) + "\n") if brief_notes else ""
     system_prompt = (
         "You are an elite viral YouTube Shorts & Instagram Reels editor. Given a timestamped transcript with "
         "[STARTs-ENDs | MM:SS] timestamps, [MM:SS - AUDIO_PEAK], and [MM:SS - YT_MOST_REPLAYED_PEAK] markers, "
@@ -1135,9 +1211,13 @@ async def curate_highlights(
         + hook_instruction
         + source_ctx
         + prompt_instruction
+        + brief_instruction
         + "Respond strictly as JSON:\n"
         '{"candidates": [{"source_start": float, "source_end": float, "is_complete_arc": bool, '
-        '"arc_type": "joke|story|insight|debate|scene", "setup_summary": str, "payoff_summary": str, '
+        '"arc_type": "joke|story|insight|debate|scene", "genre": "comedy|podcast|educational|debate|gaming|vlog|explainer", '
+        '"climax_ts": float, "ending_type": "punchline|takeaway|cliffhanger|reaction", '
+        '"protected_pauses": [{"start": float, "end": float, "reason": str}], '
+        '"setup_summary": str, "payoff_summary": str, '
         '"segments": [{"source_start": float, "source_end": float, "role": "reordered_hook|body"}], '
         '"hook_title": str, "on_screen_hook": str, "thumbnail_text": str, '
         '"one_line_caption": str, "yt_shorts_title": str, "ig_hashtags": [str], "yt_hashtags": [str], '
@@ -1225,7 +1305,7 @@ async def curate_highlights(
                 initial_segs,
                 words=transcript.words,
                 max_duration_sec=effective_max,
-                min_duration_sec=max(8.0, min_sec),
+                min_duration_sec=min(8.0, min_sec),
             )
             if clamped_segs is None:
                 continue
@@ -1319,12 +1399,45 @@ async def curate_highlights(
                 source_slice_offset_sec=source_slice_offset_sec,
             )
 
+            raw_genre = str(item.get("genre") or "").strip().lower()
+            valid_genres = {"comedy", "podcast", "educational", "debate", "gaming", "vlog", "explainer"}
+            genre_val = raw_genre if raw_genre in valid_genres else _infer_genre_from_arc(arc_type, source_category)
+            raw_end_type = str(item.get("ending_type") or "").strip().lower()
+            ending_type_val = raw_end_type if raw_end_type in {"punchline", "takeaway", "cliffhanger", "reaction"} else (
+                "punchline" if arc_type == "joke" else "takeaway"
+            )
+            raw_climax = item.get("climax_ts")
+            try:
+                climax_val = float(raw_climax) if raw_climax is not None else round(s_tail + (e_tail - s_tail) * 0.78, 3)
+            except (TypeError, ValueError):
+                climax_val = round(s_tail + (e_tail - s_tail) * 0.78, 3)
+            if not (s_tail <= climax_val <= e_tail):
+                climax_val = round(s_tail + (e_tail - s_tail) * 0.78, 3)
+
+            prot_pauses: list[TimeRange] = []
+            for rp in (item.get("protected_pauses") or []):
+                if not isinstance(rp, dict):
+                    continue
+                try:
+                    ps = float(rp.get("start", 0.0))
+                    pe = float(rp.get("end", 0.0))
+                    if s_tail <= ps < pe <= e_tail and 0.35 <= (pe - ps) <= 1.25:
+                        prot_pauses.append(TimeRange(start=round(ps, 3), end=round(pe, 3), reason=str(rp.get("reason") or "comedic_beat")))
+                except (TypeError, ValueError):
+                    continue
+            if not prot_pauses:
+                prot_pauses = _detect_protected_pauses_in_span(transcript.words, s_tail, e_tail, climax_ts=climax_val)
+
             cand_virality_reason = str(item.get("virality_reason", ""))
             if prompt_query and item.get("prompt_matched") is False:
                 cand_virality_reason = (
                     f"[Notice: No exact match for '{prompt_query}'; strongest related moment shown] "
                     + cand_virality_reason
                 ).strip()
+            if brief_constraints is not None and brief_constraints.forbidden_topics:
+                span_txt = " ".join(w.word for w in transcript.words if s_tail <= w.start <= e_tail).lower()
+                if any(ft.lower() in span_txt for ft in brief_constraints.forbidden_topics if ft.strip()):
+                    continue
 
             raw_candidates.append(
                 HighlightCandidate(
@@ -1352,6 +1465,10 @@ async def curate_highlights(
                     source_start=edl_segments[0].source_start,
                     source_end=edl_segments[-1].source_end,
                     depth_hero_beats=hero_beats,
+                    genre=genre_val,
+                    climax_ts=climax_val,
+                    ending_type=ending_type_val,
+                    protected_pauses=prot_pauses,
                     boundary_adjustments=BoundaryAdjustments(
                         original_start=s_word,
                         original_end=e_word,
@@ -1909,6 +2026,19 @@ def slice_winning_clips(
                 fallback_hook=cand.on_screen_hook or cand.hook_title,
                 clip_words=cand.clip_words,
             )
+            if cand.climax_ts is not None:
+                cand.climax_ts = round(max(0.0, min(final_dur, cand.climax_ts - final_start)), 3)
+            else:
+                cand.climax_ts = round(final_dur * 0.78, 3)
+            rebased_pauses: list[TimeRange] = []
+            for pp in cand.protected_pauses:
+                ps = round(pp.start - final_start, 3)
+                pe = round(pp.end - final_start, 3)
+                if 0.0 <= ps < pe <= final_dur:
+                    rebased_pauses.append(TimeRange(start=ps, end=pe, reason=pp.reason))
+            if not rebased_pauses:
+                rebased_pauses = _detect_protected_pauses_in_span(cand.clip_words, 0.0, final_dur, climax_ts=cand.climax_ts)
+            cand.protected_pauses = rebased_pauses
             sliced.append((cand, out_clip))
             continue
 

@@ -1,5 +1,6 @@
 import {
   AiThumbnailResponse,
+  ApprovalRow,
   AutopilotConfig,
   AutopilotScanResult,
   BillingBalanceResponse,
@@ -15,11 +16,13 @@ import {
   CreditPack,
   CreditTransaction,
   CustomFontItem,
+  CustomLookItem,
   DepthMode,
   DepthPreviewFrameResponse,
   DiscoveredVideo,
   EstimateResponse,
   JobRecord,
+  LookPresetSummary,
   MockCompleteResponse,
   MusicBedType,
   NleKitResponse,
@@ -167,6 +170,14 @@ export interface CreateJobOptions {
   generate_episode_pack?: boolean;
   r2_object_key?: string;
   original_filename?: string;
+  look_preset?: string;
+  look_accent_color?: string;
+  look_subformat?: string;
+  output_aspect?: "9:16" | "1:1" | "16:9";
+  full_clip?: boolean;
+  enable_hook_swap?: boolean;
+  script_topic?: string;
+  script_text?: string;
 }
 
 // --- Auth & Billing ---
@@ -452,6 +463,14 @@ export async function uploadVideoJob(
   if (opts.generate_episode_pack !== undefined) {
     form.append("generate_episode_pack", String(opts.generate_episode_pack));
   }
+  if (opts.look_preset) form.append("look_preset", opts.look_preset);
+  if (opts.look_accent_color) form.append("look_accent_color", opts.look_accent_color);
+  if (opts.look_subformat) form.append("look_subformat", opts.look_subformat);
+  if (opts.output_aspect) form.append("output_aspect", opts.output_aspect);
+  if (opts.full_clip !== undefined) form.append("full_clip", String(opts.full_clip));
+  if (opts.enable_hook_swap !== undefined) form.append("enable_hook_swap", String(opts.enable_hook_swap));
+  if (opts.script_topic) form.append("script_topic", opts.script_topic);
+  if (opts.script_text) form.append("script_text", opts.script_text);
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -997,4 +1016,65 @@ export async function listNotoEmojis(): Promise<{ shortcode: string; url: string
 
 export function emojiPngUrl(shortcode: string): string {
   return `${API_BASE}/api/emojis/${encodeURIComponent(shortcode)}.png`;
+}
+
+// --- Art-Directed Look Presets, Cloner, Approval Table & Teaser Controls ---
+
+export async function listLooks(): Promise<LookPresetSummary[]> {
+  const res = await apiFetch<{ looks: LookPresetSummary[] }>("/api/looks", {
+    cache: "no-store",
+  });
+  return res.looks || [];
+}
+
+export async function cloneCreatorStyle(
+  styleName: string,
+  referenceUrls: string[]
+): Promise<CustomLookItem> {
+  return apiFetch<CustomLookItem>("/api/styles/clone", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ style_name: styleName, reference_urls: referenceUrls }),
+  });
+}
+
+export async function createScriptJob(opts: CreateJobOptions): Promise<JobRecord> {
+  return apiFetch<JobRecord>("/api/jobs/url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts),
+  });
+}
+
+export async function patchApprovalTable(
+  jobId: string,
+  clipId: string,
+  payload: {
+    rows?: { id: string; text?: string; start?: number; end?: number; enabled?: boolean }[];
+    pull_quote?: string;
+    accent_color?: string;
+    music_enabled?: boolean;
+  }
+): Promise<{
+  job_id: string;
+  clip_id: string;
+  render_state: string;
+  needs_incremental_matte: boolean;
+  approval_table: ApprovalRow[];
+  text_layout: TextLayoutConfig | null;
+}> {
+  return apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/approval-table`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function disableTeaserIntro(
+  jobId: string,
+  clipId: string
+): Promise<{ render_version: number; render_state: string; manifest?: ClipManifest | null }> {
+  return apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/clips/${encodeURIComponent(clipId)}/disable-teaser`, {
+    method: "POST",
+  });
 }

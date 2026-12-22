@@ -17,6 +17,7 @@ from backend.config import get_settings, validate_runtime_security
 from backend.database import init_db
 from backend.discovery.routes import autopilot_router, discovery_router
 from backend.discovery.scheduler import get_autopilot_service
+from backend.editorial_store import register_editorial_db_hooks
 from backend.job_runner import get_job_runner
 from backend.routes import router
 from backend.scheduler import get_cleanup_scheduler
@@ -28,6 +29,7 @@ async def lifespan(_app: FastAPI):
     validate_runtime_security(settings)
     settings.ensure_dirs()
     await init_db()
+    register_editorial_db_hooks()
     await recover_orphaned_jobs()
     runner = get_job_runner()
     await runner.start()

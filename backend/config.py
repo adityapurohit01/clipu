@@ -54,6 +54,10 @@ class Settings(BaseSettings):
         default="deepseek/deepseek-v4.1-flash",
         alias="OPENROUTER_HIGHLIGHT_MODEL",
     )
+    openrouter_llm_model: str = Field(
+        default="deepseek/deepseek-v4.1-flash",
+        alias="OPENROUTER_LLM_MODEL",
+    )
     openrouter_highlight_fallback_model: str = Field(
         default="qwen/qwen3.8-flash",
         alias="OPENROUTER_HIGHLIGHT_FALLBACK_MODEL",
@@ -61,6 +65,10 @@ class Settings(BaseSettings):
     openrouter_layout_vlm_model: str = Field(
         default="qwen/qwen3.8-flash",
         alias="OPENROUTER_LAYOUT_VLM_MODEL",
+    )
+    openrouter_vlm_model: str = Field(
+        default="qwen/qwen3.8-flash",
+        alias="OPENROUTER_VLM_MODEL",
     )
     openrouter_layout_vlm_fallback_model: str = Field(
         default="qwen/qwen3.5-flash-02-23",
@@ -75,6 +83,8 @@ class Settings(BaseSettings):
         alias="OPENROUTER_THUMB_FALLBACK_MODEL",
     )
     max_ai_thumbs_per_clip: int = Field(default=3, ge=1, le=20, alias="MAX_AI_THUMBS_PER_CLIP")
+    max_vox_generated_assets: int = Field(default=5, ge=1, le=20, alias="MAX_VOX_GENERATED_ASSETS")
+    enable_editorial_agents: bool = Field(default=True, alias="ENABLE_EDITORIAL_AGENTS")
 
     # Compute mode
     compute_mode: Literal["local_amd", "modal_cuda"] = Field(

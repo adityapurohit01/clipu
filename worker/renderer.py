@@ -23,9 +23,14 @@ from backend.config import (
 from worker.captions import generate_ass_subtitles, generate_depth_hero_ass
 from worker.audio_polish import build_single_pass_loudness_filter, measure_gain_db_bs1770
 from worker.compute_adapter import get_compute_profile
+from worker.edl_schema import MographCue
+from worker.font_registry import canvas_safe_rect, escape_ffmpeg_filter_path
 from worker.hardware import HardwareProfile, detect_hardware_profile
 from worker.ingest import probe_media
+from worker.look_presets import LookPresetConfig, RoomGradeConfig, resolve_look_preset
 from worker.manifest import CaptionWord, ClipManifest, DepthHeroBeat, PaneSpec, ShotSpec
+from worker.mograph_engine import MographSceneRenderer, build_ffmpeg_burst_overlay_expr
+from worker.studio_backdrop import compose_4layer_studio_frame
 from worker.matte_stabilizer import (
     _apply_choke_feather_fullrange,
     _warp_alpha_by_flow,
@@ -66,9 +71,55 @@ def _broadcast_output_args(codec_args: Sequence[str]) -> list[str]:
 
 def _escape_ffmpeg_filter_path(path: Path) -> str:
     """Escape Windows/POSIX paths for FFmpeg filtergraph script arguments."""
-    resolved = path.resolve().as_posix()
-    escaped = resolved.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
-    return f"'{escaped}'"
+    return f"'{escape_ffmpeg_filter_path(path)}'"
+
+
+def _extract_look_and_mograph(manifest: ClipManifest) -> tuple[LookPresetConfig, list[MographCue], bool]:
+    """Read LookPresetConfig + MographCues from manifest.captions.template_overrides cleanly."""
+    ov = dict(manifest.captions.template_overrides or {})
+    pid = str(ov.get("look_preset") or "classic")
+    raw_look = ov.get("look_config") if isinstance(ov.get("look_config"), dict) else None
+    acc = str(ov.get("look_accent_color") or "").strip() or None
+    look = resolve_look_preset(pid, custom_look_dict=raw_look, accent_color_override=acc)
+    if ov.get("disable_virtual_room"):
+        look = look.model_copy(update={"room_grade": look.room_grade.model_copy(update={"mode": "original"})})
+
+    cues: list[MographCue] = []
+    for raw_c in ov.get("mograph_cues") or []:
+        try:
+            cues.append(MographCue.model_validate(raw_c))
+        except Exception:
+            continue
+    needs_streaming = bool(look.room_grade.mode != "original" or cues)
+    return look, cues, needs_streaming
+
+
+def _apply_brand_logo_overlay(
+    lines: list[str],
+    in_label: str,
+    out_label: str,
+    *,
+    manifest: ClipManifest,
+    first_input_idx: int,
+    out_w: int = 1080,
+    out_h: int = 1920,
+) -> list[str]:
+    ov = dict(manifest.captions.template_overrides or {})
+    logo_raw = str(ov.get("brand_logo_path") or "").strip()
+    if not logo_raw:
+        lines.append(f"[{in_label}]null[{out_label}]")
+        return []
+    logo_p = Path(logo_raw)
+    if not logo_p.is_file() or logo_p.stat().st_size == 0:
+        lines.append(f"[{in_label}]null[{out_label}]")
+        return []
+    safe = canvas_safe_rect(out_w, out_h)
+    rect = safe["brand_logo_default"]
+    sz = int(rect["w"])
+    lx, ly = int(rect["x"]), int(rect["y"])
+    lines.append(f"[{first_input_idx}:v]scale={sz}:{sz}:force_original_aspect_ratio=decrease,format=rgba[brand_logo]")
+    lines.append(f"[{in_label}][brand_logo]overlay=x={lx}:y={ly}:eof_action=repeat:format=auto[{out_label}]")
+    return ["-i", str(logo_p)]
 
 
 def _prepare_effective_fonts_dir(manifest: ClipManifest, clip_dir: Path, settings: Settings) -> Path:
@@ -318,7 +369,9 @@ def _append_wave3_fx_filters(
         lines.append(f"[{v_in_label}]null[{v_out_label}]")
 
     has_audio_fx = False
-    if has_audio and a_in_label and (enable_sfx or music_bed != "none"):
+    ov_fx = dict(manifest.captions.template_overrides or {})
+    audio_vacuums = list(ov_fx.get("audio_vacuums") or [])
+    if has_audio and a_in_label and (enable_sfx or music_bed != "none" or audio_vacuums):
         sfx_cues = collect_sfx_cues(
             clip_duration_sec=clip_dur,
             enable_sfx=enable_sfx,
@@ -340,6 +393,7 @@ def _append_wave3_fx_filters(
                 first_input_idx=cur_idx,
                 sfx_cues=sfx_cues,
                 music_bed_path=bed_path,
+                audio_vacuums=audio_vacuums,
             )
             lines.extend(afx.filter_lines)
             extra_inputs.extend(afx.input_args)
@@ -1421,6 +1475,399 @@ def _encoder_candidates_for_hw(hw: HardwareProfile, profile: Any) -> list[tuple[
     return candidates
 
 
+def _is_beat_promoted_front(cue: MographCue, beats: Sequence[DepthHeroBeat]) -> bool:
+    """Return True only if an occlusion-adjusted DepthHeroBeat matching this behind_head_word promoted to front."""
+    if cue.primitive != "behind_head_word":
+        return False
+    cue_txt = " ".join(str(cue.params.get("text") or "").split()).strip().lower()
+    for b in beats:
+        overlap = min(float(cue.end), float(b.end_sec)) - max(float(cue.start), float(b.start_sec))
+        same_txt = cue_txt and cue_txt == " ".join((b.text or "").split()).strip().lower()
+        if (overlap >= 0.25 or (abs(float(cue.start) - float(b.start_sec)) <= 0.35 and same_txt)) and bool(
+            getattr(b, "promote_to_front", False)
+        ):
+            return True
+    return False
+
+
+def _filter_streaming_behind_cues(
+    mograph_cues: Sequence[MographCue],
+    all_depth_beats: Sequence[DepthHeroBeat],
+    look: LookPresetConfig,
+) -> list[MographCue]:
+    """Keep behind-head MographCues mutually exclusive with promoted foreground DepthHero ASS beats."""
+    behind_cues = [
+        c
+        for c in mograph_cues
+        if c.layer == "behind_head" and not _is_beat_promoted_front(c, all_depth_beats)
+    ]
+    if not behind_cues:
+        active_beats = [b for b in all_depth_beats if not b.promote_to_front]
+        for idx_b, db in enumerate(active_beats, start=1):
+            behind_cues.append(
+                MographCue(
+                    id=f"db_{idx_b:03d}",
+                    primitive="behind_head_word",
+                    layer="behind_head",
+                    start=db.start_sec,
+                    end=db.end_sec,
+                    params={
+                        "text": db.text,
+                        "style": look.mograph.behind_head_style,
+                        "accent_hex": look.captions.accent_hex,
+                    },
+                )
+            )
+    return behind_cues
+
+
+def _append_foreground_burst_overlays(
+    lines: list[str],
+    in_label: str,
+    out_label: str,
+    *,
+    manifest: ClipManifest,
+    burst_dir: Path,
+    first_input_idx: int,
+    out_w: int,
+    out_h: int,
+    out_fps: float,
+) -> tuple[list[str], int]:
+    """Render and attach foreground/interstitial MographCues via sparse RGBA burst overlays cleanly."""
+    _, mograph_cues, _ = _extract_look_and_mograph(manifest)
+    burst_cues = [c for c in mograph_cues if c.layer in ("foreground", "interstitial")]
+    if not burst_cues:
+        lines.append(f"[{in_label}]null[{out_label}]")
+        return [], first_input_idx
+
+    burst_dir.mkdir(parents=True, exist_ok=True)
+    ov = dict(manifest.captions.template_overrides or {})
+    renderer = MographSceneRenderer()
+    ctx = {
+        "text_layout": getattr(manifest, "text_layout", None),
+        "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
+    }
+    extra_inputs: list[str] = []
+    cur = in_label
+    inp_idx = first_input_idx
+    for idx, bc in enumerate(burst_cues):
+        mov_p = burst_dir / f"fg_burst_{idx:02d}.mov"
+        renderer.render_burst_clip(bc, mov_p, width=out_w, height=out_h, fps=out_fps, context=ctx)
+        extra_inputs.extend(["-i", str(mov_p)])
+        is_last = idx == len(burst_cues) - 1
+        nxt = out_label if is_last else f"v_fgb_{inp_idx}"
+        b_lines, b_out = build_ffmpeg_burst_overlay_expr(
+            inp_idx,
+            bc.start,
+            bc.end,
+            in_label=cur,
+            out_label=nxt,
+        )
+        lines.extend(b_lines)
+        cur = b_out
+        inp_idx += 1
+    return extra_inputs, inp_idx
+
+
+def _render_streaming_4layer_master(
+    *,
+    manifest: ClipManifest,
+    clean_reframed_path: Path,
+    matte_path: Path | None,
+    output_mp4_path: Path,
+    fg_ass_path: Path,
+    eff_fonts_dir: Path,
+    settings: Settings,
+    hw: HardwareProfile,
+    profile: Any,
+    resolved_threads: int,
+    out_w: int,
+    out_h: int,
+    out_fps: float,
+    total_dur: float,
+    is_wm: bool,
+    active_depth_beats: Sequence[DepthHeroBeat],
+    emoji_items: Sequence[tuple[Any, Path]],
+    generate_thumbnails: bool = False,
+    thumbs_raw_dir: Path | None = None,
+) -> str:
+    """Stream clean_reframed + depth_matte 1 frame at a time through 4-Layer Studio Compositor -> FFmpeg."""
+    import tempfile
+    import av
+
+    from worker.camera_smoother import build_damped_impact_shake_filter
+
+    clip_dir = output_mp4_path.parent
+    look, mograph_cues, _ = _extract_look_and_mograph(manifest)
+    ov = dict(manifest.captions.template_overrides or {})
+    renderer = MographSceneRenderer()
+    ctx = {
+        "text_layout": manifest.text_layout,
+        "opening_photo_paths": list(ov.get("opening_photo_paths") or []),
+    }
+
+    all_beats_for_dedup = list(getattr(manifest, "depth_hero_beats", None) or active_depth_beats or ())
+    behind_cues = _filter_streaming_behind_cues(mograph_cues, all_beats_for_dedup, look)
+    burst_cues = [c for c in mograph_cues if c.layer in ("foreground", "interstitial")]
+
+    clean_probe_fx = probe_media(clean_reframed_path)
+    tl_cfg = getattr(manifest, "text_layout", None)
+    hb = getattr(tl_cfg, "hook_bar", None) if tl_cfg is not None else None
+
+    non_portrait_shots = [
+        (float(s.start), float(s.end))
+        for s in (manifest.shots or [])
+        if s.layout in ("SPLIT", "SCREENCAST", "GAMING")
+    ]
+    orig_room_grade = look.room_grade.model_copy(update={"mode": "original"})
+
+    with tempfile.TemporaryDirectory(prefix="clipu_4layer_") as td:
+        td_path = Path(td)
+        burst_inputs: list[str] = []
+        burst_files: list[tuple[MographCue, Path]] = []
+        for b_idx, bc in enumerate(burst_cues):
+            mov_p = td_path / f"burst_{b_idx:02d}.mov"
+            renderer.render_burst_clip(bc, mov_p, width=out_w, height=out_h, fps=out_fps, context=ctx)
+            burst_files.append((bc, mov_p))
+
+        comp_lines: list[str] = []
+        cur_v = "0:v"
+        if generate_thumbnails and thumbs_raw_dir is not None:
+            if thumbs_raw_dir.exists():
+                for stale in thumbs_raw_dir.glob("*.jpg"):
+                    stale.unlink(missing_ok=True)
+            thumbs_raw_dir.mkdir(parents=True, exist_ok=True)
+            comp_lines.append("[0:v]split=2[v_stream][v_thumb]")
+            comp_lines.append("[v_thumb]fps=1,format=yuvj420p[v_thumb_out]")
+            cur_v = "v_stream"
+
+        if look.camera_physics.enable_impact_shakes and behind_cues:
+            shake_ts = [c.start for c in behind_cues[:4]]
+            s_lines = build_damped_impact_shake_filter(
+                cur_v,
+                "v_shaken",
+                shake_ts,
+                out_w=out_w,
+                out_h=out_h,
+                fps=out_fps,
+            )
+            comp_lines.extend(s_lines)
+            cur_v = "v_shaken"
+
+        # Input 1 is clean_reframed_path (for audio); sparse burst clips start at input 2
+        next_idx = 2
+        for bc, mov_p in burst_files:
+            burst_inputs.extend(["-i", str(mov_p)])
+            b_lines, b_out = build_ffmpeg_burst_overlay_expr(
+                next_idx,
+                bc.start,
+                bc.end,
+                in_label=cur_v,
+                out_label=f"v_b_{next_idx}",
+            )
+            comp_lines.extend(b_lines)
+            cur_v = b_out
+            next_idx += 1
+
+        fx_inputs, next_idx, has_audio_fx = _append_wave3_fx_filters(
+            lines=comp_lines,
+            v_in_label=cur_v,
+            v_out_label="v_fx",
+            a_in_label="1:a" if clean_probe_fx.has_audio else None,
+            a_out_label="afinal_fx",
+            manifest=manifest,
+            clip_dir=clip_dir,
+            settings=settings,
+            first_input_idx=next_idx,
+            clip_dur=total_dur,
+            out_fps=out_fps,
+            out_w=out_w,
+            out_h=out_h,
+            has_audio=clean_probe_fx.has_audio,
+            active_depth_beats=active_depth_beats,
+        )
+        esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
+        esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
+        comp_lines.append(f"[v_fx]ass={esc_fg_ass}:fontsdir={esc_fonts}:shaping=complex[v_ass]")
+
+        emoji_inputs = _apply_emoji_overlays_fg(
+            comp_lines,
+            "v_ass",
+            "v_pre_logo",
+            emoji_items,
+            first_input_idx=next_idx,
+            out_w=out_w,
+            out_h=out_h,
+        )
+        next_idx += len(emoji_items)
+        logo_inputs = _apply_brand_logo_overlay(
+            comp_lines,
+            "v_pre_logo",
+            "v_pre_wm",
+            manifest=manifest,
+            first_input_idx=next_idx,
+            out_w=out_w,
+            out_h=out_h,
+        )
+        next_idx += 1 if logo_inputs else 0
+        wm_inputs = _apply_png_watermark_overlay(
+            comp_lines,
+            "v_pre_wm",
+            "vfinal",
+            is_wm=is_wm,
+            first_input_idx=next_idx,
+            settings=settings,
+            hook_bar=hb,
+            out_w=out_w,
+            out_h=out_h,
+        )
+
+        fscript = td_path / "filter_4layer.txt"
+        fscript.write_text(";\n".join(comp_lines), encoding="utf-8")
+        audio_map_args = (
+            ["-map", "[afinal_fx]", "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
+            if has_audio_fx
+            else (["-map", "1:a?", "-c:a", "copy"] if clean_probe_fx.has_audio else ["-an"])
+        )
+
+        last_err = ""
+        for codec_name, codec_args in _encoder_candidates_for_hw(hw, profile):
+            out_color_args = _broadcast_output_args(codec_args)
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "bgr24",
+                "-s",
+                f"{out_w}x{out_h}",
+                "-r",
+                f"{out_fps:.3f}",
+                "-i",
+                "-",
+                "-i",
+                str(clean_reframed_path),
+                *burst_inputs,
+                *fx_inputs,
+                *emoji_inputs,
+                *logo_inputs,
+                *wm_inputs,
+                "-filter_complex_script",
+                str(fscript),
+                "-map",
+                "[vfinal]",
+                *audio_map_args,
+                "-t",
+                f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                "-r",
+                f"{out_fps:.3f}",
+                "-threads",
+                str(resolved_threads),
+                *codec_args,
+                *out_color_args,
+                "-movflags",
+                "+faststart+write_colr",
+                str(output_mp4_path),
+            ]
+            if generate_thumbnails and thumbs_raw_dir is not None:
+                cmd.extend(
+                    [
+                        "-map",
+                        "[v_thumb_out]",
+                        "-an",
+                        "-t",
+                        f"{SAFE_RENDER_CEILING_SEC:.1f}",
+                        "-q:v",
+                        "4",
+                        "-f",
+                        "image2",
+                        str(thumbs_raw_dir / "frame_%04d.jpg"),
+                    ]
+                )
+
+            stderr_log = td_path / "ffmpeg_4layer.log"
+            in_container = av.open(str(clean_reframed_path))
+            matte_container = av.open(str(matte_path)) if (matte_path is not None and matte_path.exists()) else None
+            proc = None
+            try:
+                with open(stderr_log, "wb") as err_f:
+                    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=err_f)
+                    v_iter = in_container.decode(video=0)
+                    m_iter = matte_container.decode(video=0) if matte_container is not None else None
+                    white_alpha = np.full((out_h, out_w), 1.0, dtype=np.float32)
+
+                    for f_idx, v_frame in enumerate(v_iter):
+                        bgr = v_frame.to_ndarray(format="bgr24")
+                        if bgr.shape[1] != out_w or bgr.shape[0] != out_h:
+                            bgr = cv2.resize(bgr, (out_w, out_h), interpolation=cv2.INTER_LINEAR)
+
+                        if m_iter is not None:
+                            try:
+                                m_frame = next(m_iter)
+                                alpha_u8 = m_frame.to_ndarray(format="gray")
+                                alpha = alpha_u8.astype(np.float32) / 255.0
+                            except StopIteration:
+                                alpha = white_alpha
+                        else:
+                            alpha = white_alpha
+
+                        t_sec = f_idx / max(1.0, float(out_fps or 30.0))
+                        in_split_shot = any(s0 <= t_sec <= s1 for s0, s1 in non_portrait_shots)
+                        mg_rgba: np.ndarray | None = None
+                        if not in_split_shot:
+                            for bc in behind_cues:
+                                if bc.start <= t_sec <= bc.end:
+                                    c_dur = max(0.1, bc.end - bc.start)
+                                    c_total = max(1, int(round(c_dur * out_fps)))
+                                    c_idx = max(0, min(c_total - 1, int(round((t_sec - bc.start) * out_fps))))
+                                    mg_rgba = renderer.render_cue_frame(bc, c_idx, c_total, out_w, out_h, out_fps, context=ctx)
+                                    break
+
+                        comp_bgr = compose_4layer_studio_frame(
+                            bgr,
+                            alpha,
+                            orig_room_grade if in_split_shot else look.room_grade,
+                            midground_rgba=mg_rgba,
+                            frame_idx=f_idx,
+                        )
+                        assert proc.stdin is not None
+                        try:
+                            proc.stdin.write(np.ascontiguousarray(comp_bgr, dtype=np.uint8).tobytes())
+                        except BrokenPipeError:
+                            break
+
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                    ret = proc.wait(timeout=600)
+            finally:
+                in_container.close()
+                if matte_container is not None:
+                    matte_container.close()
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+            if ret == 0 and output_mp4_path.exists() and output_mp4_path.stat().st_size > 0:
+                out_probe = probe_media(output_mp4_path)
+                if out_probe.duration > HARD_MAX_CLIP_DURATION_SEC:
+                    raise RuntimeError(
+                        f"Rendered MP4 duration {out_probe.duration:.2f}s exceeded {HARD_MAX_CLIP_DURATION_SEC:.1f}s limit"
+                    )
+                manifest.metadata.encoder = codec_name
+                manifest.depth_applied = bool(matte_path is not None and matte_path.exists())
+                manifest.depth_fallback_reason = ""
+                return codec_name
+
+            last_err = stderr_log.read_text(encoding="utf-8", errors="replace").strip() if stderr_log.exists() else "unknown error"
+            logger.warning("4-layer streaming render failed with %s (%s); trying fallback", codec_name, last_err)
+
+        raise RuntimeError(f"Streaming 4-layer compositor failed: {last_err}")
+
+
 def _try_depth_composited_render(
     *,
     manifest: ClipManifest,
@@ -1448,18 +1895,36 @@ def _try_depth_composited_render(
     Returns (True, codec_name) on success, or (False, None) to gracefully fall back to standard render.
     """
     clip_dir = output_mp4_path.parent
+    look_cfg, mograph_cues, needs_streaming = _extract_look_and_mograph(manifest)
     beats = _resolve_effective_depth_beats(manifest, total_dur)
-    if not beats:
+    if not beats and not needs_streaming:
         return False, None
+    if not beats and needs_streaming:
+        beats = [
+            DepthHeroBeat(
+                text=str(c.params.get("text") or manifest.on_screen_hook or "HERO"),
+                start_sec=c.start,
+                end_sec=c.end,
+                emphasis="hook",
+            )
+            for c in mograph_cues
+            if c.layer == "behind_head"
+        ] or [
+            DepthHeroBeat(
+                text=(manifest.on_screen_hook or manifest.hook_title or "FOCUS"),
+                start_sec=0.0,
+                end_sec=round(total_dur, 3),
+                emphasis="hook",
+            )
+        ]
 
     effective_depth_mode = (
-        "selective_burst"
-        if not bake_upfront
-        else (
-            "full_clip"
-            if getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
-            else manifest.depth_mode
+        "full_clip"
+        if (
+            look_cfg.matting_requirement == "full_behind"
+            or getattr(manifest, "depth_render_mode", "hero_only") == "full_behind"
         )
+        else ("selective_burst" if not bake_upfront else manifest.depth_mode)
     )
     backend = matting_backend or get_matting_backend(
         hw=hw,
@@ -1566,13 +2031,30 @@ def _try_depth_composited_render(
         eff_choke = settings.matte_choke_px if manifest.matte_choke_px is None else int(manifest.matte_choke_px)
         eff_feather = settings.matte_feather_px if manifest.matte_feather_px is None else float(manifest.matte_feather_px)
         matte_path = clip_dir / "depth_matte.mp4"
+        matte_target_beats = list(beats)
+        if needs_streaming:
+            for mc in mograph_cues:
+                if mc.layer == "behind_head":
+                    overlaps_existing = any(
+                        min(float(mc.end), float(b.end_sec)) - max(float(mc.start), float(b.start_sec)) >= 0.2
+                        for b in matte_target_beats
+                    )
+                    if not overlaps_existing:
+                        matte_target_beats.append(
+                            DepthHeroBeat(
+                                text=str(mc.params.get("text") or mc.primitive),
+                                start_sec=float(mc.start),
+                                end_sec=float(mc.end),
+                                emphasis="punchline",
+                            )
+                        )
         ok_stream, adjusted_beats, stream_err = _stream_depth_matte_to_mp4(
             clean_video_path=clean_reframed_path,
             matte_out_path=matte_path,
             fps=out_fps,
             out_w=out_w,
             out_h=out_h,
-            beats=beats,
+            beats=matte_target_beats,
             shots=shots,
             backend=backend,
             depth_mode=effective_depth_mode,
@@ -1584,10 +2066,16 @@ def _try_depth_composited_render(
         if not ok_stream:
             raise RuntimeError(stream_err or "Matting inference did not succeed")
 
-        manifest.depth_hero_beats = adjusted_beats
-        _sync_depth_beats_to_text_layout(manifest, adjusted_beats)
-        active_depth_beats = [b for b in adjusted_beats if not b.promote_to_front]
-        if not active_depth_beats:
+        # Keep DepthHeroBeat occlusion state synced onto original hero word beats (exclude ambient gfx pseudobeats)
+        orig_len = len(beats)
+        adjusted_hero_beats = adjusted_beats[:orig_len]
+        manifest.depth_hero_beats = adjusted_hero_beats
+        _sync_depth_beats_to_text_layout(manifest, adjusted_hero_beats)
+        active_depth_beats = [b for b in adjusted_hero_beats if not b.promote_to_front]
+        streaming_behind_remaining = (
+            _filter_streaming_behind_cues(mograph_cues, adjusted_hero_beats, look_cfg) if needs_streaming else []
+        )
+        if not active_depth_beats and not needs_streaming:
             logger.info(
                 "All depth hero beats promoted to foreground for clip %s; using foreground compositor",
                 manifest.clip_id,
@@ -1598,10 +2086,18 @@ def _try_depth_composited_render(
             manifest.depth_fallback_reason = "all_beats_promoted"
             return False, None
 
+        eff_intervals_src = (
+            [[c.start, c.end] for c in streaming_behind_remaining]
+            if (needs_streaming and streaming_behind_remaining)
+            else [[b.start_sec, b.end_sec] for b in active_depth_beats]
+        )
+        if effective_depth_mode != "full_clip" and needs_streaming:
+            for mc in streaming_behind_remaining:
+                eff_intervals_src.append([float(mc.start), float(mc.end)])
         manifest.depth_matte_intervals = (
             [[0.0, round(total_dur, 3)]]
             if effective_depth_mode == "full_clip"
-            else _merge_intervals([[b.start_sec, b.end_sec] for b in active_depth_beats])
+            else _merge_intervals(eff_intervals_src)
         )
 
         eff_fonts_dir = _prepare_effective_fonts_dir(manifest, clip_dir, settings)
@@ -1632,6 +2128,39 @@ def _try_depth_composited_render(
                 threads=resolved_threads,
             )
             return True, "preview_ready"
+
+        if needs_streaming:
+            codec_used = _render_streaming_4layer_master(
+                manifest=manifest,
+                clean_reframed_path=clean_reframed_path,
+                matte_path=matte_path,
+                output_mp4_path=output_mp4_path,
+                fg_ass_path=fg_ass_path,
+                eff_fonts_dir=eff_fonts_dir,
+                settings=settings,
+                hw=hw,
+                profile=profile,
+                resolved_threads=resolved_threads,
+                out_w=out_w,
+                out_h=out_h,
+                out_fps=out_fps,
+                total_dur=total_dur,
+                is_wm=is_wm,
+                active_depth_beats=active_depth_beats,
+                emoji_items=emoji_items,
+                generate_thumbnails=generate_thumbnails,
+                thumbs_raw_dir=thumbs_raw_dir,
+            )
+            manifest.metadata.matting_backend = backend.backend_name
+            proxy_path = clip_dir / "stacked_depth_proxy.mp4"
+            _encode_stacked_depth_proxy(
+                reframed_path=clean_reframed_path,
+                matte_path=matte_path,
+                proxy_path=proxy_path,
+                out_fps=out_fps,
+                threads=resolved_threads,
+            )
+            return True, codec_used
 
         esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
         esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
@@ -1969,9 +2498,13 @@ def render_clip_from_manifest(
             or any(get_template(s.template_id).style.has_depth_hero for s in plan.foreground_segments)
         )
     )
-    has_split_layout = any(s.layout == "SPLIT" for s in (shots or []))
+    shots_all_rm = list(shots or [])
+    tot_dur_rm = sum(max(0.0, float(s.end) - float(s.start)) for s in shots_all_rm)
+    split_dur_rm = sum(max(0.0, float(s.end) - float(s.start)) for s in shots_all_rm if s.layout == "SPLIT")
+    has_split_layout = bool(tot_dur_rm > 0.0 and (split_dur_rm / tot_dur_rm) > 0.5)
+    look_cfg_rm, mograph_cues_rm, needs_streaming_rm = _extract_look_and_mograph(render_manifest)
     wants_depth_composite = bool(
-        (template_spec.style.has_depth_hero or plan_has_depth)
+        (template_spec.style.has_depth_hero or plan_has_depth or look_cfg_rm.matting_requirement in ("hero_only", "full_behind") and needs_streaming_rm)
         and manifest.has_headroom_portrait
         and not has_split_layout
         and getattr(manifest, "depth_render_mode", "hero_only") != "front_only"
@@ -2210,18 +2743,30 @@ def render_clip_from_manifest(
     if not has_audio_fx:
         fg_lines.append("[a_loud_fx]anull[afinal]")
 
+    burst_inputs, next_inp_idx = _append_foreground_burst_overlays(
+        fg_lines,
+        "v_burn_fx",
+        "v_burn_mograph",
+        manifest=render_manifest,
+        burst_dir=output_mp4_path.parent / "_fg_bursts",
+        first_input_idx=next_inp_idx,
+        out_w=out_w,
+        out_h=out_h,
+        out_fps=float(manifest.output_video.fps or 30.0),
+    )
+
     if need_ass:
         esc_ass = _escape_ffmpeg_filter_path(ass_path)
         esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
         fg_lines.append(
-            f"[v_burn_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
+            f"[v_burn_mograph]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]"
         )
         emoji_inputs = _apply_emoji_overlays_fg(
             fg_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
     else:
         emoji_inputs = _apply_emoji_overlays_fg(
-            fg_lines, "v_burn_fx", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
+            fg_lines, "v_burn_mograph", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
     wm_inputs = _apply_png_watermark_overlay(
         fg_lines,
@@ -2253,6 +2798,7 @@ def render_clip_from_manifest(
             "-i",
             str(source_clip_path),
             *fx_inputs,
+            *burst_inputs,
             *emoji_inputs,
             *wm_inputs,
             "-filter_complex_script",
@@ -2427,9 +2973,13 @@ def bake_clip_from_clean_plate(
         for b in (manifest.depth_hero_beats or [])
         if not b.promote_to_front and (b.end_sec - b.start_sec) >= 0.15
     ]
+    _, mograph_cues_bake, needs_streaming_bake = _extract_look_and_mograph(manifest)
     wants_depth = bool(
-        active_behind
-        and (tpl_spec.style.has_depth_hero or plan_has_depth or bool(manifest.text_layout and manifest.text_layout.depth_beats))
+        (
+            active_behind
+            or needs_streaming_bake
+        )
+        and (tpl_spec.style.has_depth_hero or plan_has_depth or bool(manifest.text_layout and manifest.text_layout.depth_beats) or needs_streaming_bake)
         and manifest.has_headroom_portrait
         and getattr(manifest, "depth_render_mode", "hero_only") != "front_only"
     )
@@ -2460,6 +3010,29 @@ def bake_clip_from_clean_plate(
                 include_depth_hero=False,
                 promoted_beats=manifest.depth_hero_beats,
             )
+            if needs_streaming_bake:
+                _render_streaming_4layer_master(
+                    manifest=manifest,
+                    clean_reframed_path=clean_path,
+                    matte_path=matte_path,
+                    output_mp4_path=output_mp4_path,
+                    fg_ass_path=fg_ass_path,
+                    eff_fonts_dir=eff_fonts_dir,
+                    settings=settings,
+                    hw=hw,
+                    profile=profile,
+                    resolved_threads=resolved_threads,
+                    out_w=out_w,
+                    out_h=out_h,
+                    out_fps=out_fps,
+                    total_dur=clip_dur,
+                    is_wm=is_wm,
+                    active_depth_beats=active_behind,
+                    emoji_items=emoji_items,
+                )
+                manifest.depth_applied = True
+                manifest.depth_fallback_reason = ""
+                return output_mp4_path, True, []
             esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
             esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
             esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
@@ -2611,6 +3184,30 @@ def bake_clip_from_clean_plate(
                     include_depth_hero=False,
                     promoted_beats=manifest.depth_hero_beats,
                 )
+                if needs_streaming_bake:
+                    _render_streaming_4layer_master(
+                        manifest=manifest,
+                        clean_reframed_path=clean_path,
+                        matte_path=matte_path,
+                        output_mp4_path=output_mp4_path,
+                        fg_ass_path=fg_ass_path,
+                        eff_fonts_dir=eff_fonts_dir,
+                        settings=settings,
+                        hw=hw,
+                        profile=profile,
+                        resolved_threads=resolved_threads,
+                        out_w=out_w,
+                        out_h=out_h,
+                        out_fps=out_fps,
+                        total_dur=clip_dur,
+                        is_wm=is_wm,
+                        active_depth_beats=active_behind,
+                        emoji_items=emoji_items,
+                    )
+                    manifest.metadata.matting_backend = backend.backend_name
+                    manifest.depth_applied = True
+                    manifest.depth_fallback_reason = ""
+                    return output_mp4_path, True, rematted_intervals
                 esc_depth_ass = _escape_ffmpeg_filter_path(depth_ass_path)
                 esc_fg_ass = _escape_ffmpeg_filter_path(fg_ass_path)
                 esc_fonts = _escape_ffmpeg_filter_path(eff_fonts_dir)
@@ -2738,9 +3335,20 @@ def bake_clip_from_clean_plate(
         has_audio=clean_probe.has_audio,
         active_depth_beats=manifest.depth_hero_beats,
     )
-    use_complex_fg_bake = bool(emoji_items or fx_inputs or has_audio_fx or is_wm)
+    burst_bake_inputs, next_inp_idx = _append_foreground_burst_overlays(
+        fg_bake_lines,
+        "v_bake_fx",
+        "v_bake_mograph",
+        manifest=manifest,
+        burst_dir=clip_dir / "_fg_bursts_bake",
+        first_input_idx=next_inp_idx,
+        out_w=out_w,
+        out_h=out_h,
+        out_fps=out_fps,
+    )
+    use_complex_fg_bake = bool(emoji_items or fx_inputs or burst_bake_inputs or has_audio_fx or is_wm)
     if use_complex_fg_bake:
-        fg_bake_lines.append(f"[v_bake_fx]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]")
+        fg_bake_lines.append(f"[v_bake_mograph]ass={esc_ass}:fontsdir={esc_fonts}:shaping=complex[v_pre_emoji]")
         emoji_inputs = _apply_emoji_overlays_fg(
             fg_bake_lines, "v_pre_emoji", "v_pre_wm", emoji_items, first_input_idx=next_inp_idx, out_w=out_w, out_h=out_h
         )
@@ -2773,6 +3381,7 @@ def bake_clip_from_clean_plate(
                 "-i",
                 str(clean_path),
                 *fx_inputs,
+                *burst_bake_inputs,
                 *emoji_inputs,
                 *wm_inputs,
                 "-filter_complex_script",

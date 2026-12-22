@@ -455,6 +455,37 @@ def collect_sfx_cues(
     return deduped
 
 
+def build_audio_vacuum_volume_expr(
+    audio_vacuums: Sequence[Any],
+    fade_sec: float = 0.12,
+) -> str:
+    """Build FFmpeg volume expression muting background music bed to 0.0 with 120ms fade ramps."""
+    ivs: list[tuple[float, float]] = []
+    for v in audio_vacuums or ():
+        s = float(v.get("start", 0.0) if isinstance(v, dict) else getattr(v, "start", 0.0))
+        e = float(v.get("end", 0.0) if isinstance(v, dict) else getattr(v, "end", 0.0))
+        if e > s + 0.15:
+            ivs.append((round(max(0.0, s), 3), round(e, 3)))
+    if not ivs:
+        return "1.0"
+
+    f = max(0.02, float(fade_sec))
+    factors: list[str] = []
+    for s, e in ivs:
+        # 1.0 outside [s-f, e+f]; linear ramp down over [s-f, s]; 0.0 inside [s, e]; linear ramp up over [e, e+f]
+        in_lo = max(0.0, s - f)
+        out_hi = e + f
+        ramp_down = f"(({s:.3f}-t)/{f:.3f})"
+        ramp_up = f"((t-{e:.3f})/{f:.3f})"
+        term = (
+            f"if(between(t,{s:.3f},{e:.3f}),0,"
+            f"if(between(t,{in_lo:.3f},{s:.3f}),{ramp_down},"
+            f"if(between(t,{e:.3f},{out_hi:.3f}),{ramp_up},1)))"
+        )
+        factors.append(term)
+    return "*".join(factors)
+
+
 def build_audio_fx_filtergraph(
     *,
     voice_in_label: str,
@@ -465,6 +496,7 @@ def build_audio_fx_filtergraph(
     music_bed_path: Path | None = None,
     sfx_volume: float = 0.35,
     music_volume: float = 0.14,
+    audio_vacuums: Sequence[Any] = (),
 ) -> AudioFxPlan:
     """Build single-pass FFmpeg audio filtergraph for cue SFX (adelay+amix) and auto-ducked music (sidechaincompress)."""
     if not sfx_cues and music_bed_path is None:
@@ -484,14 +516,16 @@ def build_audio_fx_filtergraph(
     voice_bus = "afx_voice_bus"
     lines.append(f"[{voice_in_label}]aformat=sample_rates=48000:channel_layouts=stereo[{voice_bus}]")
 
-    # 1. Optional Auto-Ducked Background Music Bed via sidechaincompress
+    # 1. Optional Auto-Ducked Background Music Bed via sidechaincompress + Audio Vacuum mutes
     voice_plus_music = voice_bus
     if music_bed_path is not None and music_bed_path.exists():
         input_args.extend(["-stream_loop", "-1", "-t", f"{dur:.3f}", "-i", str(music_bed_path)])
         bed_idx = cur_idx
         cur_idx += 1
+        vac_expr = build_audio_vacuum_volume_expr(audio_vacuums, fade_sec=0.12)
+        vac_filter = f",volume='{vac_expr}':eval=frame" if vac_expr != "1.0" else ""
         lines.append(
-            f"[{bed_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}[afx_bed_raw]"
+            f"[{bed_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume={music_volume:.2f}{vac_filter}[afx_bed_raw]"
         )
         lines.append(f"[{voice_bus}]asplit=2[afx_v_mix][afx_v_sc]")
         lines.append(

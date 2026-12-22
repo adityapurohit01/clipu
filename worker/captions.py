@@ -14,6 +14,7 @@ import httpx
 import pysubs2
 
 from backend.config import Settings, get_settings
+from worker.font_registry import canvas_safe_rect
 from worker.manifest import CaptionPreset, CaptionWord, ClipManifest, DepthHeroBeat
 from worker.templates.registry import (
     CaptionTemplateSpec,
@@ -752,6 +753,76 @@ def _register_foreground_template_styles(
     return karaoke_font, karaoke_size, font_layer
 
 
+_SIGNATURE_LOOK_CAPS: dict[str, dict[str, Any]] = {
+    "aurora_gold_pill": {
+        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 86},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
+        "colors": {"primary_hex": "#FFF8E7", "active_hex": "#F5C451", "accent_hex": "#D97706", "outline_hex": "#14110B", "pill_bg_hex": "#18120B", "pill_bg_opacity": 0.84},
+        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_radius_px": 18},
+    },
+    "layercut_serif_accent": {
+        "latin": {"font_name": "Inter", "font_size": 76, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 92},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 84},
+        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#E5E7EB", "accent_hex": "#93C5FD", "outline_hex": "#0B0F17"},
+        "style": {"outline": 3, "shadow": 2, "has_pill_layer": False, "animation": "serif_rise"},
+    },
+    "billboard_thin_outlined": {
+        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Anton", "emphasis_font_size": 88},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
+        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#E8FF47", "accent_hex": "#E8FF47", "outline_hex": "#000000"},
+        "style": {"outline": 6, "shadow": 2, "has_pill_layer": False, "animation": "pop_in", "animation_ms": 90},
+    },
+    "wine_peach_gold_karaoke": {
+        "latin": {"font_name": "Inter", "font_size": 76, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 92},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 84},
+        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#FDBA74", "accent_hex": "#F5C451", "outline_hex": "#1F080D", "pill_bg_hex": "#4A0E1B", "pill_bg_opacity": 0.72},
+        "style": {"outline": 3, "shadow": 2, "has_pill_layer": True, "animation": "serif_rise", "pill_radius_px": 16},
+    },
+    "eclipse_dark_plate_wipe": {
+        "latin": {"font_name": "Inter", "font_size": 74, "emphasis_font_name": "Playfair Display", "emphasis_font_size": 88},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 82},
+        "colors": {"primary_hex": "#FFFFFF", "active_hex": "#60A5FA", "accent_hex": "#2563EB", "outline_hex": "#050814", "pill_bg_hex": "#0B1020", "pill_bg_opacity": 0.88},
+        "style": {"outline": 2, "shadow": 1, "has_pill_layer": True, "animation": "capsule_slide", "pill_radius_px": 16},
+    },
+    "retro_cream_outline": {
+        "latin": {"font_name": "Oswald", "font_size": 82, "emphasis_font_name": "Gloock", "emphasis_font_size": 94},
+        "devanagari": {"font_name": "Noto Sans Devanagari", "font_size": 88},
+        "colors": {"primary_hex": "#FFF8E7", "active_hex": "#FDE047", "accent_hex": "#B91C1C", "outline_hex": "#1A1512"},
+        "style": {"outline": 7, "shadow": 3, "has_pill_layer": False, "animation": "pop_in", "animation_ms": 80},
+        "case_transform": "upper",
+    },
+}
+
+
+def _apply_signature_look_to_template(
+    tpl: CaptionTemplateSpec,
+    overrides: dict[str, Any],
+) -> CaptionTemplateSpec:
+    fam = str(overrides.get("look_caption_family") or "").strip().lower()
+    spec_ov = _SIGNATURE_LOOK_CAPS.get(fam)
+    if not spec_ov:
+        return tpl
+    data = tpl.model_dump()
+    for sec in ("latin", "devanagari", "colors", "style"):
+        if isinstance(spec_ov.get(sec), dict):
+            data[sec].update(spec_ov[sec])
+    if spec_ov.get("case_transform"):
+        data["case_transform"] = spec_ov["case_transform"]
+    # Explicit accent / Brand Kit overrides always win
+    if overrides.get("look_accent_color"):
+        acc = str(overrides["look_accent_color"]).strip()
+        if acc.startswith("#"):
+            data["colors"]["active_hex"] = acc
+            data["colors"]["accent_hex"] = acc
+    if overrides.get("font_name"):
+        data["latin"]["font_name"] = str(overrides["font_name"]).strip()
+    if overrides.get("primary_hex"):
+        data["colors"]["primary_hex"] = str(overrides["primary_hex"]).strip()
+    if overrides.get("active_hex"):
+        data["colors"]["active_hex"] = str(overrides["active_hex"]).strip()
+    return CaptionTemplateSpec.model_validate(data)
+
+
 def generate_ass_subtitles(
     manifest: ClipManifest,
     output_path: Path,
@@ -761,7 +832,7 @@ def generate_ass_subtitles(
     include_depth_hero: bool = True,
     promoted_beats: list[DepthHeroBeat] | None = None,
 ) -> Path:
-    """Compile a Devanagari-safe pysubs2 .ass file supporting all 10 templates, \\p1 pill boxes, depth hero & watermark."""
+    """Compile a Devanagari-safe pysubs2 .ass file supporting all 10 templates, 6 signature looks, \\p1 pill boxes, depth hero & #Ad."""
     raw_words = remapped_words if remapped_words is not None else manifest.captions.words
     words = [
         CaptionWord(
@@ -788,6 +859,10 @@ def generate_ass_subtitles(
     if not explicit_tid and manifest.captions.preset == "hormozi_yellow" and "colors" not in overrides:
         overrides.setdefault("colors", {})["active_hex"] = "#FFD700"
     template = resolve_template_for_clip(explicit_tid, manifest.captions.preset, overrides)
+    template = _apply_signature_look_to_template(template, overrides)
+    out_w = int(manifest.output_video.width or 1080)
+    out_h = int(manifest.output_video.height or 1920)
+    safe = canvas_safe_rect(out_w, out_h)
 
     banner_text = ""
     if manifest.show_hook_banner and (manifest.on_screen_hook or "").strip():
@@ -1024,7 +1099,7 @@ def generate_ass_subtitles(
 
             subs.styles["HookBar"] = pysubs2.SSAStyle(
                 fontname=str(hb_font),
-                fontsize=40.0 * (1.1 if hb_has_dev else 1.0),
+                fontsize=36.0 * (1.08 if hb_has_dev else 1.0),
                 primarycolor=_hex_to_pysubs2_color(fg_hex, 1.0),
                 secondarycolor=_hex_to_pysubs2_color(fg_hex, 1.0),
                 outlinecolor=_hex_to_pysubs2_color(bg_hex, bg_alpha),
@@ -1032,12 +1107,12 @@ def generate_ass_subtitles(
                 bold=True,
                 spacing=0.0,
                 borderstyle=3,
-                outline=14.0,
+                outline=10.0,
                 shadow=0.0,
                 alignment=pysubs2.Alignment.MIDDLE_CENTER,
-                marginl=80,
-                marginr=80,
-                marginv=40,
+                marginl=56,
+                marginr=56,
+                marginv=28,
             )
             hb_scale = int(round(max(0.5, min(2.0, float(hook_bar.scale or 1.0))) * 100))
             hb_rot = f"\\frz{-float(hook_bar.rotation_deg):.1f}" if abs(float(hook_bar.rotation_deg or 0.0)) > 0.05 else ""
@@ -1046,16 +1121,16 @@ def generate_ass_subtitles(
             fg_abgr = hex_to_ass_abgr(fg_hex, 1.0)
             parts: list[str] = []
             if hb_kicker:
-                parts.append(f"{{\\fs26\\1c{kick_abgr}}}{_escape_ass_text(hb_kicker.upper())}")
+                parts.append(f"{{\\fs22\\1c{kick_abgr}}}{_escape_ass_text(hb_kicker.upper())}")
             if hb_title:
-                title_sz = 42 if hb_has_dev else 38
+                title_sz = 38 if hb_has_dev else 34
                 title_sz, _, _ = _fit_font_size_to_safe_width(
                     [hb_title],
                     title_sz,
                     font_path=None,
                     is_upper=False,
                     max_width_px=740,
-                    min_font_size=24,
+                    min_font_size=22,
                 )
                 parts.append(f"{{\\fs{title_sz}\\1c{fg_abgr}}}{_escape_ass_text(hb_title)}")
             hb_text = r"\N".join(parts)
@@ -1094,7 +1169,7 @@ def generate_ass_subtitles(
                 f"{{\\an8{fsp}\\pos(504,{banner_y})\\fad(0,250)}}{banner_esc}",
             )
 
-    # 6px Progress Bar: top safe hairline strip (y=108) across all layouts so it never cuts across chests/mics
+    # 6px Progress Bar: seam placement on SPLIT, else dynamic top safe hairline strip
     if tl_cfg is not None and getattr(tl_cfg, "progress_bar_enabled", True) and clip_end > 0.2:
         subs.styles["ProgressBar"] = pysubs2.SSAStyle(
             fontname="Arial",
@@ -1113,26 +1188,72 @@ def generate_ass_subtitles(
             marginr=0,
             marginv=0,
         )
-        bar_w = 768  # x=120..888
+        bar_x = int(safe["left"])
+        bar_w = int(safe["max_text_width"])
         bar_h = 5
-        bar_y = 108
+        shots_all = list(manifest.shots or [])
+        tot_shot_dur = sum(max(0.0, float(s.end) - float(s.start)) for s in shots_all)
+        split_shot_dur = sum(
+            max(0.0, float(s.end) - float(s.start))
+            for s in shots_all
+            if s.layout == "SPLIT"
+        )
+        has_split_shot = bool(tot_shot_dur > 0.0 and (split_shot_dur / tot_shot_dur) > 0.5)
+        bar_y = int(safe["seam_y"] - 3) if has_split_shot else int(safe["progress_y_default"])
         dur_ms = max(200, int(round(clip_end * 1000)))
         track_abgr = hex_to_ass_abgr("#FFFFFF", 0.25)
-        fill_abgr = hex_to_ass_abgr("#E54826", 0.95)
+        fill_abgr = hex_to_ass_abgr(str(overrides.get("look_accent_color") or "#E54826"), 0.95)
         rect_draw = f"m 0 0 l {bar_w} 0 l {bar_w} {bar_h} l 0 {bar_h}"
         _add_event(
             2,
             0.0,
             clip_end,
             "ProgressBar",
-            f"{{\\an7\\pos(120,{bar_y})\\bord0\\shad0\\1c{track_abgr}\\p1}}{rect_draw}{{\\p0}}",
+            f"{{\\an7\\pos({bar_x},{bar_y})\\bord0\\shad0\\1c{track_abgr}\\p1}}{rect_draw}{{\\p0}}",
         )
         _add_event(
             3,
             0.0,
             clip_end,
             "ProgressBar",
-            f"{{\\an7\\pos(120,{bar_y})\\bord0\\shad0\\1c{fill_abgr}\\fscx1\\fscy100\\t(0,{dur_ms},\\fscx100)\\p1}}{rect_draw}{{\\p0}}",
+            f"{{\\an7\\pos({bar_x},{bar_y})\\bord0\\shad0\\1c{fill_abgr}\\fscx1\\fscy100\\t(0,{dur_ms},\\fscx100)\\p1}}{rect_draw}{{\\p0}}",
+        )
+
+    # ASCI / FTC #Ad Disclosure Badge (libass + HarfBuzz, inside canvas_safe_rect clear of watermark & HookBar)
+    ad_cfg = overrides.get("ad_disclosure")
+    if isinstance(ad_cfg, dict) and ad_cfg.get("enabled") and str(ad_cfg.get("text") or "").strip():
+        ad_txt = normalize_nfc(str(ad_cfg.get("text") or "#Ad").strip())
+        ad_s = max(0.0, float(ad_cfg.get("start_sec", 0.0)))
+        ad_e = min(clip_end, max(ad_s + 0.5, float(ad_cfg.get("end_sec", 3.0))))
+        ad_font = "Noto Sans Devanagari" if contains_devanagari(ad_txt) else "Inter"
+        subs.styles["AdDisclosure"] = pysubs2.SSAStyle(
+            fontname=ad_font,
+            fontsize=30.0,
+            primarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.96),
+            secondarycolor=_hex_to_pysubs2_color("#FFFFFF", 0.96),
+            outlinecolor=_hex_to_pysubs2_color("#171614", 0.85),
+            backcolor=_hex_to_pysubs2_color("#171614", 0.82),
+            bold=True,
+            spacing=0.0,
+            borderstyle=3,
+            outline=10.0,
+            shadow=0.0,
+            alignment=pysubs2.Alignment.TOP_RIGHT,
+            marginl=20,
+            marginr=20,
+            marginv=20,
+        )
+        ad_x = int(safe["critical_right"] - 24)
+        ad_y = int(safe["critical_top"] + 16)
+        if overrides.get("brand_logo_path"):
+            ad_y = int(safe["critical_top"] + 132)
+        fsp_ad = r"\fsp0" if contains_devanagari(ad_txt) else ""
+        _add_event(
+            4,
+            ad_s,
+            ad_e,
+            "AdDisclosure",
+            f"{{\\an9{fsp_ad}\\pos({ad_x},{ad_y})}}{_escape_ass_text(ad_txt)}",
         )
 
     # Foreground Karaoke / Pill-Box / Motion-Typography Captions
@@ -1143,7 +1264,10 @@ def generate_ass_subtitles(
             cue_ov = dict(overrides)
             if cue.variant:
                 cue_ov["variant"] = cue.variant
-            seg_tpl = resolve_template_for_clip(cue.template_id, manifest.captions.preset, cue_ov)
+            seg_tpl = _apply_signature_look_to_template(
+                resolve_template_for_clip(cue.template_id, manifest.captions.preset, cue_ov),
+                overrides,
+            )
             k_style_name = f"Karaoke_{seg_tpl.template_id}_{cue.variant or 'std'}"
             p_style_name = f"PillBox_{seg_tpl.template_id}_{cue.variant or 'std'}"
             if k_style_name not in subs.styles:
@@ -1182,8 +1306,8 @@ def generate_ass_subtitles(
                 pad_v = max(18, pad_v)
             pad_h = seg_tpl.style.pill_pad_h
 
-            center_x = max(60, min(1020, int(cue.x_px)))
-            cap_y = max(180, min(1680, int(cue.y_px)))
+            center_x = max(60, min(out_w - 60, int(cue.x_px)))
+            cap_y = max(80, min(out_h - 80, int(cue.y_px)))
             text_layer = 1 if seg_tpl.style.has_pill_layer else 0
 
             transformed_lines = [
@@ -1195,7 +1319,7 @@ def generate_ass_subtitles(
                 eff_size,
                 font_path=seg_font_path,
                 is_upper=(seg_tpl.case_transform == "upper" and not cue_is_dev),
-                max_width_px=768,
+                max_width_px=int(safe["max_text_width"]),
             )
             width_clamped = clamped_eff_size < base_scaled_sz
 

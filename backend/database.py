@@ -62,6 +62,16 @@ class JobRecord(Base):
     music_bed: Mapped[str] = mapped_column(String(32), default="none", nullable=False)
     enable_broll: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     custom_prompt: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    look_preset: Mapped[str] = mapped_column(String(48), default="classic", nullable=False)
+    look_accent_color: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    look_subformat: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    output_aspect: Mapped[str] = mapped_column(String(12), default="9:16", nullable=False)
+    full_clip: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enable_hook_swap: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    brief_constraints_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    script_topic: Mapped[str | None] = mapped_column(Text, nullable=True)
+    script_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    opening_photo_paths_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     episode_pack_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     openrouter_cost_usd: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     source_metadata_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -135,6 +145,15 @@ class ClipRecord(Base):
     preferred_template_ids_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     template_plan_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     template_overrides_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    edl_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    critic_scorecard_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    editorial_genre: Mapped[str] = mapped_column(String(32), default="podcast", nullable=False)
+    hook_mode: Mapped[str] = mapped_column(String(32), default="straight_cold_open", nullable=False)
+    look_preset: Mapped[str] = mapped_column(String(48), default="classic", nullable=False)
+    look_accent_color: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    mograph_plan_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approval_table_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rendered_16x9_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     render_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(
@@ -245,6 +264,16 @@ async def _migrate_sqlite_schema(conn) -> None:
         "music_bed": "VARCHAR(32) NOT NULL DEFAULT 'none'",
         "enable_broll": "BOOLEAN NOT NULL DEFAULT 0",
         "custom_prompt": "VARCHAR(300)",
+        "look_preset": "VARCHAR(48) NOT NULL DEFAULT 'classic'",
+        "look_accent_color": "VARCHAR(24)",
+        "look_subformat": "VARCHAR(32)",
+        "output_aspect": "VARCHAR(12) NOT NULL DEFAULT '9:16'",
+        "full_clip": "BOOLEAN NOT NULL DEFAULT 0",
+        "enable_hook_swap": "BOOLEAN NOT NULL DEFAULT 1",
+        "brief_constraints_json": "TEXT",
+        "script_topic": "TEXT",
+        "script_text": "TEXT",
+        "opening_photo_paths_json": "TEXT",
         "episode_pack_json": "TEXT",
         "openrouter_cost_usd": "FLOAT NOT NULL DEFAULT 0.0",
         "source_metadata_json": "TEXT",
@@ -308,6 +337,15 @@ async def _migrate_sqlite_schema(conn) -> None:
         "preferred_template_ids_json": "TEXT",
         "template_plan_json": "TEXT",
         "template_overrides_json": "TEXT",
+        "edl_json": "TEXT",
+        "critic_scorecard_json": "TEXT",
+        "editorial_genre": "VARCHAR(32) NOT NULL DEFAULT 'podcast'",
+        "hook_mode": "VARCHAR(32) NOT NULL DEFAULT 'straight_cold_open'",
+        "look_preset": "VARCHAR(48) NOT NULL DEFAULT 'classic'",
+        "look_accent_color": "VARCHAR(24)",
+        "mograph_plan_json": "TEXT",
+        "approval_table_json": "TEXT",
+        "rendered_16x9_path": "TEXT",
         "updated_at": "DATETIME",
     }
     for col_name, col_def in clip_migrations.items():
@@ -325,6 +363,8 @@ async def init_db() -> None:
     from backend.models.saas import (
         BrandKitRecord,
         CreditTransactionRecord,
+        CustomLookRecord,
+        EditorialFeedbackLogRecord,
         PaymentOrderRecord,
         StockMediaCacheRecord,
         UserFontRecord,
@@ -333,7 +373,9 @@ async def init_db() -> None:
 
     _ = (
         BrandKitRecord,
+        CustomLookRecord,
         DiscoveredVideoRecord,
+        EditorialFeedbackLogRecord,
         CreditTransactionRecord,
         PaymentOrderRecord,
         StockMediaCacheRecord,
@@ -350,6 +392,31 @@ async def init_db() -> None:
     if engine.dialect.name == "sqlite":
         async with engine.begin() as conn:
             await _migrate_sqlite_schema(conn)
+    else:
+        async with engine.begin() as conn:
+            pg_cols = (
+                ("jobs", "look_preset", "VARCHAR(48) NOT NULL DEFAULT 'classic'"),
+                ("jobs", "look_accent_color", "VARCHAR(24)"),
+                ("jobs", "look_subformat", "VARCHAR(32)"),
+                ("jobs", "output_aspect", "VARCHAR(12) NOT NULL DEFAULT '9:16'"),
+                ("jobs", "full_clip", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("jobs", "enable_hook_swap", "BOOLEAN NOT NULL DEFAULT TRUE"),
+                ("jobs", "brief_constraints_json", "TEXT"),
+                ("jobs", "script_topic", "TEXT"),
+                ("jobs", "script_text", "TEXT"),
+                ("jobs", "opening_photo_paths_json", "TEXT"),
+                ("clips", "edl_json", "TEXT"),
+                ("clips", "critic_scorecard_json", "TEXT"),
+                ("clips", "editorial_genre", "VARCHAR(32) NOT NULL DEFAULT 'podcast'"),
+                ("clips", "hook_mode", "VARCHAR(32) NOT NULL DEFAULT 'straight_cold_open'"),
+                ("clips", "look_preset", "VARCHAR(48) NOT NULL DEFAULT 'classic'"),
+                ("clips", "look_accent_color", "VARCHAR(24)"),
+                ("clips", "mograph_plan_json", "TEXT"),
+                ("clips", "approval_table_json", "TEXT"),
+                ("clips", "rendered_16x9_path", "TEXT"),
+            )
+            for tbl, col, col_def in pg_cols:
+                await conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}"))
 
     # Seed autopilot config & watched_channels if empty
     factory = get_session_factory()

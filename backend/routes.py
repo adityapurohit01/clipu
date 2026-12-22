@@ -33,7 +33,14 @@ from backend.billing.credits import (
 from backend.config import HARD_MAX_CLIP_DURATION_SEC, MAX_UPLOAD_BYTES, get_settings
 from backend.database import ClipRecord, JobRecord, get_db_session
 from backend.job_runner import get_job_runner, run_deferred_bake, run_selective_rerender
-from backend.models.saas import BrandKitRecord, CreditTransactionRecord, UserFontRecord, UserRecord
+from backend.models.saas import (
+    BrandKitRecord,
+    CreditTransactionRecord,
+    CustomLookRecord,
+    EditorialFeedbackLogRecord,
+    UserFontRecord,
+    UserRecord,
+)
 from backend.scheduler import run_scheduled_cleanup_sweep
 from backend.schemas import (
     AiThumbnailGenerateRequest,
@@ -42,11 +49,17 @@ from backend.schemas import (
     CleanupRequest,
     CleanupResponse,
     ClipSummary,
+    CloneStyleRequest,
     CreateUrlJobRequest,
+    CustomLookResponse,
     DepthPreviewFrameResponse,
     EstimateResponse,
     EstimateUrlRequest,
     JobResponse,
+    LookPresetSummary,
+    LooksListResponse,
+    PatchApprovalTableRequest,
+    PatchApprovalTableResponse,
     PresignUploadRequest,
     PresignUploadResponse,
     RerenderResponse,
@@ -177,6 +190,12 @@ def _job_to_response(job: JobRecord, include_manifests: bool = False) -> JobResp
         music_bed=str(getattr(job, "music_bed", "none") or "none"),
         enable_broll=bool(getattr(job, "enable_broll", False)),
         custom_prompt=getattr(job, "custom_prompt", None),
+        look_preset=getattr(job, "look_preset", "classic") or "classic",
+        look_accent_color=getattr(job, "look_accent_color", None),
+        look_subformat=getattr(job, "look_subformat", None),
+        output_aspect=getattr(job, "output_aspect", "9:16") or "9:16",
+        enable_hook_swap=bool(getattr(job, "enable_hook_swap", True)),
+        script_topic=getattr(job, "script_topic", None),
         episode_pack=(json.loads(job.episode_pack_json) if getattr(job, "episode_pack_json", None) else None),
         openrouter_cost_usd=round(job.openrouter_cost_usd, 6),
         credits_reserved=int(getattr(job, "credits_reserved", 0)),
@@ -597,6 +616,16 @@ async def _atomic_create_and_debit_job(
     depth_mode: str = "selective_burst",
     include_nle_kit: bool = False,
     bake_upfront: bool = False,
+    look_preset: str = "classic",
+    look_accent_color: str | None = None,
+    look_subformat: str | None = None,
+    output_aspect: str | None = None,
+    full_clip: bool = False,
+    enable_hook_swap: bool = True,
+    brief_constraints: dict[str, Any] | None = None,
+    opening_photo_paths: list[str] | None = None,
+    script_topic: str | None = None,
+    script_text: str | None = None,
 ) -> JobRecord:
     """Enforce tier gating, multipliers, active job caps, & atomic conditional credit deduction."""
     norm_mode, norm_tid, norm_pref = _resolve_template_selection_or_422(
@@ -666,6 +695,7 @@ async def _atomic_create_and_debit_job(
         merged_overrides["custom_font_object_key"] = font_row.object_key
         merged_overrides["font_name"] = font_row.font_name
 
+    is_script_only = source_type in ("script", "voiceover", "topic")
     quote = compute_job_pricing(
         plan_tier=current_user.plan_tier,
         duration_sec=source_duration_sec,
@@ -674,6 +704,8 @@ async def _atomic_create_and_debit_job(
         preferred_template_ids=norm_pref,
         depth_mode=norm_depth_mode,
         include_nle_kit=include_nle_kit,
+        look_preset=look_preset,
+        script_only=is_script_only,
     )
     if not quote.tier_eligible:
         raise HTTPException(
@@ -747,6 +779,16 @@ async def _atomic_create_and_debit_job(
         music_bed=eff_music,
         enable_broll=eff_broll,
         custom_prompt=((custom_prompt or "").strip()[:300] or None),
+        look_preset=(look_preset or "classic").strip().lower(),
+        look_accent_color=(look_accent_color.strip() if look_accent_color else None),
+        look_subformat=(look_subformat.strip() if look_subformat else None),
+        output_aspect=(output_aspect or "9:16"),
+        full_clip=bool(full_clip),
+        enable_hook_swap=bool(enable_hook_swap),
+        brief_constraints_json=(json.dumps(brief_constraints) if brief_constraints else None),
+        opening_photo_paths_json=(json.dumps(opening_photo_paths) if opening_photo_paths else None),
+        script_topic=(script_topic.strip()[:400] if script_topic and script_topic.strip() else None),
+        script_text=(script_text.strip()[:8000] if script_text and script_text.strip() else None),
         credits_reserved=cost,
         credits_refunded=False,
         is_watermarked=limits.watermark,
@@ -807,6 +849,16 @@ async def create_unified_job(
     enable_broll: Optional[bool] = Form(default=None),
     custom_prompt: Optional[str] = Form(default=None),
     generate_episode_pack: bool = Form(default=False),
+    look_preset: str = Form(default="classic"),
+    look_accent_color: Optional[str] = Form(default=None),
+    look_subformat: Optional[str] = Form(default=None),
+    output_aspect: Optional[str] = Form(default=None),
+    full_clip: bool = Form(default=False),
+    enable_hook_swap: bool = Form(default=True),
+    brief_constraints_json: Optional[str] = Form(default=None),
+    opening_photo_paths_json: Optional[str] = Form(default=None),
+    script_topic: Optional[str] = Form(default=None),
+    script_text: Optional[str] = Form(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> JobResponse:
@@ -828,6 +880,10 @@ async def create_unified_job(
 
     parsed_overrides = json.loads(template_overrides_json) if template_overrides_json else None
     parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
+    parsed_brief = json.loads(brief_constraints_json) if brief_constraints_json else None
+    parsed_photos = json.loads(opening_photo_paths_json) if opening_photo_paths_json else None
+    eff_look = (look_preset or "classic").strip().lower()
+    is_faceless = eff_look in ("explainer", "retro", "vox_collage")
     # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
     _resolve_template_selection_or_422(
         template_mode=template_mode,
@@ -841,19 +897,23 @@ async def create_unified_job(
         safe_name = Path(file.filename or "upload.mp4").name
         upload_path = settings.uploads_dir / f"{job_id}_{safe_name}"
         await _stream_upload_to_disk(file, upload_path, max_bytes=settings.max_upload_bytes)
+        src_ext = upload_path.suffix.lower()
+        is_vo_upload = is_faceless and src_ext in (".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac")
         try:
             meta = await asyncio.to_thread(probe_media, upload_path)
-            src_dur = float(meta.duration)
+            src_dur = float(meta.duration or 30.0)
         except Exception as exc:
-            upload_path.unlink(missing_ok=True)
-            raise HTTPException(status_code=400, detail=f"Invalid video upload: {exc}") from exc
+            if not is_vo_upload:
+                upload_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail=f"Invalid video upload: {exc}") from exc
+            src_dur = 30.0
 
         try:
             job = await _atomic_create_and_debit_job(
                 session=session,
                 current_user=current_user,
                 job_id=job_id,
-                source_type="upload",
+                source_type=("voiceover" if is_vo_upload else "upload"),
                 source_value=str(upload_path),
                 original_filename=safe_name,
                 target_clips=target_clips,
@@ -883,6 +943,16 @@ async def create_unified_job(
                 custom_prompt=custom_prompt,
                 generate_episode_pack=generate_episode_pack,
                 source_duration_sec=src_dur,
+                look_preset=eff_look,
+                look_accent_color=look_accent_color,
+                look_subformat=look_subformat,
+                output_aspect=output_aspect,
+                full_clip=full_clip,
+                enable_hook_swap=enable_hook_swap,
+                brief_constraints=parsed_brief,
+                opening_photo_paths=parsed_photos,
+                script_topic=script_topic,
+                script_text=script_text,
             )
         except Exception:
             upload_path.unlink(missing_ok=True)
@@ -924,9 +994,65 @@ async def create_unified_job(
             custom_prompt=custom_prompt,
             generate_episode_pack=generate_episode_pack,
             source_duration_sec=float(info["duration_sec"]),
+            look_preset=eff_look,
+            look_accent_color=look_accent_color,
+            look_subformat=look_subformat,
+            output_aspect=output_aspect,
+            full_clip=full_clip,
+            enable_hook_swap=enable_hook_swap,
+            brief_constraints=parsed_brief,
+            opening_photo_paths=parsed_photos,
+            script_topic=script_topic,
+            script_text=script_text,
+        )
+    elif is_faceless and ((script_topic and script_topic.strip()) or (script_text and script_text.strip())):
+        job = await _atomic_create_and_debit_job(
+            session=session,
+            current_user=current_user,
+            job_id=job_id,
+            source_type="script",
+            source_value="",
+            original_filename=(script_topic or "script")[:120],
+            target_clips=1,
+            max_duration_sec=max_duration_sec,
+            pacing_mode=pacing_mode,
+            stt_mode=stt_mode,
+            caption_preset=caption_preset,
+            template_id=template_id,
+            template_mode=template_mode,
+            preferred_template_ids=parsed_preferred,
+            template_overrides=parsed_overrides,
+            brand_kit_id=brand_kit_id,
+            depth_mode=depth_mode,
+            include_nle_kit=include_nle_kit,
+            bake_upfront=True,
+            caption_script=caption_script,
+            show_hook_banner=show_hook_banner,
+            enable_hook_reordering=enable_hook_reordering,
+            enable_silence_trimming=enable_silence_trimming,
+            enable_audio_polish=enable_audio_polish,
+            enable_dereverb=enable_dereverb,
+            enable_jumpcuts=enable_jumpcuts,
+            enable_dynamic_zooms=enable_dynamic_zooms,
+            enable_sfx=enable_sfx,
+            music_bed=music_bed,
+            enable_broll=enable_broll,
+            custom_prompt=custom_prompt,
+            generate_episode_pack=generate_episode_pack,
+            source_duration_sec=30.0,
+            look_preset=eff_look,
+            look_accent_color=look_accent_color,
+            look_subformat=look_subformat,
+            output_aspect=output_aspect,
+            full_clip=full_clip,
+            enable_hook_swap=False,
+            brief_constraints=parsed_brief,
+            opening_photo_paths=parsed_photos,
+            script_topic=script_topic,
+            script_text=script_text,
         )
     else:
-        raise HTTPException(status_code=422, detail="Provide either a video file or a url")
+        raise HTTPException(status_code=422, detail="Provide a video file, a url, or script_topic/script_text for faceless looks")
 
     await get_job_runner().enqueue(job_id)
     return _job_to_response(job)
@@ -962,6 +1088,16 @@ async def create_upload_job(
     enable_broll: Optional[bool] = Form(default=None),
     custom_prompt: Optional[str] = Form(default=None),
     generate_episode_pack: bool = Form(default=False),
+    look_preset: str = Form(default="classic"),
+    look_accent_color: Optional[str] = Form(default=None),
+    look_subformat: Optional[str] = Form(default=None),
+    output_aspect: Optional[str] = Form(default=None),
+    full_clip: bool = Form(default=False),
+    enable_hook_swap: bool = Form(default=True),
+    brief_constraints_json: Optional[str] = Form(default=None),
+    opening_photo_paths_json: Optional[str] = Form(default=None),
+    script_topic: Optional[str] = Form(default=None),
+    script_text: Optional[str] = Form(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> JobResponse:
@@ -974,6 +1110,10 @@ async def create_upload_job(
     _check_content_length_413(request, settings.max_upload_bytes)
     parsed_overrides = json.loads(template_overrides_json) if template_overrides_json else None
     parsed_preferred = _parse_preferred_template_ids_form(preferred_template_ids)
+    parsed_brief = json.loads(brief_constraints_json) if brief_constraints_json else None
+    parsed_photos = json.loads(opening_photo_paths_json) if opening_photo_paths_json else None
+    eff_look = (look_preset or "classic").strip().lower()
+    is_faceless = eff_look in ("explainer", "retro", "vox_collage")
     # Validate template_mode / preferred_template_ids upfront before writing large upload to disk
     _resolve_template_selection_or_422(
         template_mode=template_mode,
@@ -1050,6 +1190,9 @@ async def create_url_job(
     settings = get_settings()
     job_id = f"job_{uuid.uuid4().hex[:10]}"
     raw_url = (payload.youtube_url or payload.url or "").strip()
+    eff_look = (payload.look_preset or "classic").strip().lower()
+    is_faceless = eff_look in ("explainer", "retro", "vox_collage")
+    has_script = bool((payload.script_topic and payload.script_topic.strip()) or (payload.script_text and payload.script_text.strip()))
     if payload.r2_object_key and payload.r2_object_key.strip():
         r2_key = payload.r2_object_key.strip()
         src_dur = await _probe_r2_upload_duration(r2_key, current_user=current_user, settings=settings)
@@ -1063,8 +1206,13 @@ async def create_url_job(
         source_type = "url"
         source_value = clean_url
         orig_name = str(info.get("title") or clean_url)[:250]
+    elif is_faceless and has_script:
+        source_type = "script"
+        source_value = ""
+        src_dur = 30.0
+        orig_name = (payload.script_topic or "script")[:120]
     else:
-        raise HTTPException(status_code=422, detail="Provide either url or r2_object_key")
+        raise HTTPException(status_code=422, detail="Provide either url, r2_object_key, or script_topic/script_text for faceless looks")
 
     job = await _atomic_create_and_debit_job(
         session=session,
@@ -1073,7 +1221,7 @@ async def create_url_job(
         source_type=source_type,
         source_value=source_value,
         original_filename=orig_name,
-        target_clips=payload.target_clips,
+        target_clips=(1 if source_type == "script" else payload.target_clips),
         max_duration_sec=float(payload.max_duration_sec),
         pacing_mode=payload.pacing_mode,
         stt_mode=payload.stt_mode,
@@ -1085,7 +1233,7 @@ async def create_url_job(
         brand_kit_id=payload.brand_kit_id,
         depth_mode=payload.depth_mode,
         include_nle_kit=payload.include_nle_kit,
-        bake_upfront=payload.bake_upfront,
+        bake_upfront=(True if source_type == "script" else payload.bake_upfront),
         caption_script=payload.caption_script,
         show_hook_banner=payload.show_hook_banner,
         enable_hook_reordering=payload.enable_hook_reordering,
@@ -1100,6 +1248,16 @@ async def create_url_job(
         custom_prompt=payload.custom_prompt,
         generate_episode_pack=payload.generate_episode_pack,
         source_duration_sec=src_dur,
+        look_preset=eff_look,
+        look_accent_color=payload.look_accent_color,
+        look_subformat=payload.look_subformat,
+        output_aspect=payload.output_aspect,
+        full_clip=payload.full_clip,
+        enable_hook_swap=(False if source_type == "script" else payload.enable_hook_swap),
+        brief_constraints=payload.brief_constraints,
+        opening_photo_paths=payload.opening_photo_paths,
+        script_topic=payload.script_topic,
+        script_text=payload.script_text,
     )
 
     await get_job_runner().enqueue(job_id)
@@ -1619,12 +1777,18 @@ async def bake_clip_shortcut(
 async def stream_rendered_video(
     job_id: str,
     clip_id: str,
+    aspect: Optional[str] = Query(default=None),
     current_user: UserRecord = Depends(get_current_user),
     session: AsyncSession = Depends(get_db_session),
 ) -> FileResponse:
     clip, job = await _get_tenant_clip_and_job_or_404(session, current_user.id, job_id, clip_id)
     if job.assets_expired:
         raise HTTPException(status_code=410, detail="Clip assets have expired")
+    if aspect == "16:9":
+        p169 = getattr(clip, "rendered_16x9_path", None)
+        if p169 and Path(p169).exists():
+            return FileResponse(Path(p169), media_type="video/mp4")
+        raise HTTPException(status_code=404, detail="16:9 rendered video not found")
     path = Path(clip.rendered_path)
     if not path.exists():
         raise HTTPException(status_code=404, detail="Rendered video not found")
@@ -1877,3 +2041,321 @@ async def generate_ai_clip_thumbnail_shortcut(
     resolved_job_id = job_id or (payload.job_id if payload else None) or None
     clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, resolved_job_id)
     return await generate_ai_clip_thumbnail(clip.job_id, clip.clip_id, payload, current_user, session)
+
+
+@router.get("/looks", response_model=LooksListResponse)
+async def list_looks_endpoint(
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> LooksListResponse:
+    """Return all 9 built-in art-directed Look Presets + user's cloned CustomLooks."""
+    from worker.look_presets import LOOK_PRESETS, LookPresetConfig
+
+    items: list[LookPresetSummary] = []
+    for pid, cfg in LOOK_PRESETS.items():
+        if pid == "classic":
+            continue
+        items.append(
+            LookPresetSummary(
+                preset_id=cfg.preset_id,
+                display_name=cfg.display_name,
+                tagline=cfg.tagline,
+                default_aspect=cfg.default_aspect,
+                supported_aspects=list(cfg.supported_aspects),
+                matting_requirement=cfg.matting_requirement,
+                accent_hex=cfg.captions.accent_hex,
+                is_faceless=pid in ("explainer", "retro", "vox_collage"),
+                is_custom=False,
+            )
+        )
+    custom_rows = (
+        await session.execute(
+            select(CustomLookRecord)
+            .where(CustomLookRecord.user_id == current_user.id)
+            .order_by(CustomLookRecord.created_at.desc())
+        )
+    ).scalars().all()
+    for cr in custom_rows:
+        try:
+            parsed = LookPresetConfig.model_validate_json(cr.preset_config_json)
+            items.append(
+                LookPresetSummary(
+                    preset_id=parsed.preset_id,
+                    display_name=cr.name,
+                    tagline=parsed.tagline,
+                    default_aspect=parsed.default_aspect,
+                    supported_aspects=list(parsed.supported_aspects),
+                    matting_requirement=parsed.matting_requirement,
+                    accent_hex=parsed.captions.accent_hex,
+                    is_faceless=False,
+                    is_custom=True,
+                    custom_id=cr.id,
+                )
+            )
+        except Exception:
+            continue
+    return LooksListResponse(looks=items)
+
+
+@router.post("/styles/clone", response_model=CustomLookResponse)
+async def clone_creator_style_endpoint(
+    payload: CloneStyleRequest,
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> CustomLookResponse:
+    """SSRF-safe async creator style cloning from 1-5 reference videos/URLs into custom_looks."""
+    from worker.style_cloner import SsrfBlockedError, extract_creator_style_dna
+
+    settings = get_settings()
+    try:
+        preset, summary = await extract_creator_style_dna(
+            video_paths_or_urls=payload.reference_urls,
+            style_name=payload.style_name,
+            settings=settings,
+        )
+    except SsrfBlockedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    row_id = f"look_{uuid.uuid4().hex[:10]}"
+    row = CustomLookRecord(
+        id=row_id,
+        user_id=current_user.id,
+        name=payload.style_name.strip()[:100],
+        source_summary=json.dumps(summary),
+        preset_config_json=preset.model_dump_json(),
+    )
+    session.add(row)
+    await session.commit()
+    await session.refresh(row)
+    return CustomLookResponse(
+        id=row.id,
+        user_id=row.user_id,
+        name=row.name,
+        preset_id=preset.preset_id,
+        source_summary=summary,
+        preset_config=preset.model_dump(),
+        created_at=row.created_at,
+    )
+
+
+def _interval_fully_covered(start: float, end: float, intervals: list[list[float]]) -> bool:
+    for iv in intervals:
+        if len(iv) >= 2 and float(iv[0]) <= start + 0.05 and float(iv[1]) >= end - 0.05:
+            return True
+    return False
+
+
+@router.patch("/jobs/{job_id}/clips/{clip_id}/approval-table", response_model=PatchApprovalTableResponse)
+async def patch_clip_approval_table(
+    job_id: str,
+    clip_id: str,
+    payload: PatchApprovalTableRequest,
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> PatchApprovalTableResponse:
+    """Update Words & Scenes approval table while preserving dragged text_layout coordinates & logging feedback."""
+    clip, job = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="Clip assets have expired")
+
+    manifest = ClipManifest.load(clip.manifest_path)
+    tl = manifest.text_layout
+    if tl is None and getattr(clip, "text_layout_json", None):
+        from worker.manifest import TextLayoutConfig
+
+        tl = TextLayoutConfig.model_validate_json(clip.text_layout_json)
+
+    cur_rows: list[dict[str, Any]] = []
+    if getattr(clip, "approval_table_json", None):
+        try:
+            cur_rows = list(json.loads(clip.approval_table_json))
+        except Exception:
+            cur_rows = []
+
+    patch_by_id = {r.id: r for r in payload.rows}
+    user_delta: dict[str, Any] = {"row_edits": [], "accent_color": payload.accent_color, "pull_quote": payload.pull_quote}
+
+    # Update approval table rows cleanly & mirror enabled/text/time edits into depth_beats/mograph_cues WITHOUT resetting x_px/y_px/scale!
+    for row in cur_rows:
+        rid = str(row.get("id") or "")
+        if rid not in patch_by_id:
+            continue
+        p = patch_by_id[rid]
+        diff_rec: dict[str, Any] = {"id": rid}
+        if p.text is not None and p.text != row.get("text"):
+            diff_rec["old_text"] = row.get("text")
+            diff_rec["new_text"] = p.text
+            row["text"] = p.text
+        if p.start is not None:
+            row["start"] = round(float(p.start), 3)
+            diff_rec["start"] = row["start"]
+        if p.end is not None:
+            row["end"] = round(float(p.end), 3)
+            diff_rec["end"] = row["end"]
+        if p.enabled is not None:
+            row["enabled"] = bool(p.enabled)
+            diff_rec["enabled"] = row["enabled"]
+        if row.get("start") is not None and row.get("end") is not None:
+            row["time_range"] = f"{float(row['start']):.1f}s - {float(row['end']):.1f}s"
+        user_delta["row_edits"].append(diff_rec)
+
+    # Sync mograph_cues in manifest.captions.template_overrides + tl.depth_beats while PRESERVING (x_px, y_px, scale)
+    ov = dict(manifest.captions.template_overrides or {})
+    m_cues = list(ov.get("mograph_cues") or [])
+    for mc in m_cues:
+        mid = str(mc.get("id") or "")
+        if mid in patch_by_id:
+            p = patch_by_id[mid]
+            if p.text is not None:
+                params = dict(mc.get("params") or {})
+                params["text"] = p.text
+                mc["params"] = params
+            if p.start is not None:
+                mc["start"] = round(float(p.start), 3)
+            if p.end is not None:
+                mc["end"] = round(float(p.end), 3)
+            if p.enabled is False:
+                mc["enabled"] = False
+        if payload.pull_quote is not None and mc.get("primitive") == "blurred_pull_quote":
+            params = dict(mc.get("params") or {})
+            params["quote"] = payload.pull_quote
+            mc["params"] = params
+
+    if payload.accent_color is not None:
+        ov["look_accent_color"] = payload.accent_color
+        clip.look_accent_color = payload.accent_color
+    if payload.music_enabled is not None and tl is not None:
+        tl.fx.music_bed = "auto" if payload.music_enabled else "none"
+    ov["mograph_cues"] = m_cues
+    manifest.captions.template_overrides = ov
+
+    # Update matching DepthBeats in tl.depth_beats while explicitly keeping user's x_px, y_px, scale, rotation_deg intact!
+    needs_inc_matte = False
+    matted_ivs: list[list[float]] = []
+    if getattr(clip, "depth_matte_intervals_json", None):
+        try:
+            matted_ivs = list(json.loads(clip.depth_matte_intervals_json))
+        except Exception:
+            matted_ivs = []
+    if not matted_ivs and manifest.depth_matte_intervals:
+        matted_ivs = list(manifest.depth_matte_intervals)
+
+    if tl is not None:
+        for db in tl.depth_beats:
+            if db.id in patch_by_id:
+                p = patch_by_id[db.id]
+                if p.text is not None:
+                    db.lines = [ln.strip() for ln in p.text.upper().splitlines() if ln.strip()] or [p.text.upper()]
+                if p.start is not None:
+                    db.start_sec = round(float(p.start), 3)
+                if p.end is not None:
+                    db.end_sec = round(float(p.end), 3)
+                if p.enabled is False:
+                    db.promote_to_front = True
+                # Dragged coordinates (db.x_px, db.y_px, db.scale, db.rotation_deg) remain UNTOUCHED!
+                if not db.promote_to_front and db.layer == "behind":
+                    if not _interval_fully_covered(db.start_sec, db.end_sec, matted_ivs):
+                        needs_inc_matte = True
+        manifest.text_layout = tl
+        clip.text_layout_json = tl.model_dump_json()
+
+    # Check behind-head rows for uncovered matte spans too
+    for row in cur_rows:
+        if row.get("kind") == "behind_head_word" and row.get("enabled", True):
+            rs = float(row.get("start") or 0.0)
+            re_v = float(row.get("end") or 0.0)
+            if re_v > rs and not _interval_fully_covered(rs, re_v, matted_ivs):
+                needs_inc_matte = True
+
+    clip.approval_table_json = json.dumps(cur_rows)
+    clip.mograph_plan_json = json.dumps(m_cues)
+    clip.render_state = "dirty_layout"
+    clip.layout_revision = int(getattr(clip, "layout_revision", 1) or 1) + 1
+    manifest.save(clip.manifest_path)
+
+    if getattr(clip, "edl_json", None):
+        session.add(
+            EditorialFeedbackLogRecord(
+                clip_id=clip.clip_id,
+                user_id=current_user.id,
+                genre=getattr(clip, "editorial_genre", "podcast") or "podcast",
+                hook_mode=getattr(clip, "hook_mode", "straight_cold_open") or "straight_cold_open",
+                look_preset=getattr(clip, "look_preset", "classic") or "classic",
+                initial_edl_json=clip.edl_json,
+                user_delta_json=json.dumps(user_delta),
+            )
+        )
+
+    await session.commit()
+    return PatchApprovalTableResponse(
+        job_id=clip.job_id,
+        clip_id=clip.clip_id,
+        render_state=clip.render_state,
+        needs_incremental_matte=needs_inc_matte,
+        approval_table=cur_rows,
+        text_layout=tl,
+    )
+
+
+@router.patch("/clips/{clip_id}/approval-table", response_model=PatchApprovalTableResponse)
+async def patch_clip_approval_table_shortcut(
+    clip_id: str,
+    payload: PatchApprovalTableRequest,
+    job_id: Optional[str] = Query(default=None),
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> PatchApprovalTableResponse:
+    clip, _ = await resolve_tenant_clip_and_job(session, current_user.id, clip_id, job_id)
+    return await patch_clip_approval_table(clip.job_id, clip.clip_id, payload, current_user, session)
+
+
+@router.post("/jobs/{job_id}/clips/{clip_id}/disable-teaser", response_model=RerenderResponse)
+async def disable_teaser_intro_endpoint(
+    job_id: str,
+    clip_id: str,
+    current_user: UserRecord = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db_session),
+) -> RerenderResponse:
+    """1-click Disable Teaser Intro: re-render cleanly from immutable source_clip.mp4 without teaser swap."""
+    clip, job = await _get_tenant_clip_and_job_or_404(session, current_user.id, job_id, clip_id)
+    if job.assets_expired:
+        raise HTTPException(status_code=410, detail="Clip assets have expired")
+    if not Path(clip.source_clip_path).exists():
+        raise HTTPException(status_code=404, detail="Immutable source_clip.mp4 not found")
+
+    manifest = ClipManifest.load(clip.manifest_path)
+    ov = dict(manifest.captions.template_overrides or {})
+    ov["teaser_seam_sec"] = None
+    manifest.captions.template_overrides = ov
+    if manifest.text_layout and manifest.text_layout.hook_bar:
+        manifest.text_layout.hook_bar.effective_start_sec = 0.0
+    manifest.save(clip.manifest_path)
+
+    clip.hook_mode = "straight_cold_open"
+    if getattr(clip, "edl_json", None):
+        try:
+            edl_d = json.loads(clip.edl_json)
+            edl_d["teaser_seam_sec"] = None
+            if isinstance(edl_d.get("hook_plan"), dict):
+                edl_d["hook_plan"]["hook_mode"] = "straight_cold_open"
+                edl_d["hook_plan"]["teaser_source_range"] = None
+            clip.edl_json = json.dumps(edl_d)
+        except Exception:
+            pass
+    clip.render_state = "baking"
+    await session.commit()
+
+    version = await run_selective_rerender(job_id, clip_id, manifest)
+    await session.refresh(clip)
+    return RerenderResponse(
+        job_id=job_id,
+        clip_id=clip_id,
+        render_version=version,
+        video_url=f"/api/jobs/{job_id}/clips/{clip_id}/video?v={version}",
+        render_state=getattr(clip, "render_state", "baked_current") or "baked_current",
+        layout_revision=int(getattr(clip, "layout_revision", 1) or 1),
+        baked_revision=int(getattr(clip, "baked_revision", 0) or 0),
+        manifest=ClipManifest.load(clip.manifest_path),
+    )

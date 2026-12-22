@@ -571,8 +571,69 @@ export interface ClipSummary {
   template_mode?: TemplateMode;
   preferred_template_ids?: string[];
   template_plan?: TemplateDirectorPlan | null;
+  editorial_genre?: string;
+  hook_mode?: string;
+  has_teaser_intro?: boolean;
+  critic_scorecard?: CriticScorecardBundle | null;
+  look_preset?: string;
+  look_accent_color?: string | null;
+  approval_table?: ApprovalRow[];
+  rendered_16x9_url?: string | null;
   thumbnail?: ThumbnailSpec | null;
   manifest: ClipManifest;
+}
+
+export interface ApprovalRow {
+  id: string;
+  time_range: string;
+  start: number;
+  end: number;
+  kind: "behind_head_word" | "pull_quote" | "cutaway" | "sfx" | "scene";
+  text: string;
+  primitive?: string | null;
+  enabled: boolean;
+}
+
+export interface CriticScorecardItem {
+  pass_stage: "pass_a" | "pass_b";
+  axes: {
+    hook: number;
+    clarity: number;
+    pacing: number;
+    visual: number;
+    brief_fit: number;
+  };
+  overall_score: number;
+  passed: boolean;
+  notes: string[];
+}
+
+export interface CriticScorecardBundle {
+  pass_a?: CriticScorecardItem | null;
+  pass_b?: CriticScorecardItem | null;
+}
+
+export interface LookPresetSummary {
+  preset_id: string;
+  display_name: string;
+  tagline: string;
+  default_aspect: string;
+  supported_aspects: string[];
+  matting_requirement: string;
+  accent_hex: string;
+  is_faceless: boolean;
+  is_custom: boolean;
+  custom_id?: string | null;
+}
+
+export interface CustomLookItem {
+  id: string;
+  user_id: string;
+  name: string;
+  preset_id: string;
+  source_summary: Record<string, unknown>;
+  preset_config: Record<string, unknown>;
+  created_at: string;
 }
 
 export interface JobRecord {
@@ -614,6 +675,12 @@ export interface JobRecord {
   music_bed?: MusicBedType;
   enable_broll?: boolean;
   custom_prompt?: string | null;
+  look_preset?: string;
+  look_accent_color?: string | null;
+  look_subformat?: string | null;
+  output_aspect?: string;
+  enable_hook_swap?: boolean;
+  script_topic?: string | null;
   episode_pack?: EpisodePack | null;
   credits_reserved?: number;
   credits_refunded?: boolean;

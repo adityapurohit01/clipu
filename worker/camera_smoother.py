@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+import math
+from typing import Any, Iterable
 
 from worker.layout_router import ShotLayoutDecision, box_2d_to_pixels
+from worker.look_presets import CameraPhysicsConfig
 from worker.manifest import LayoutType, PaneKeyframe, PaneSpec, ShotSpec
 from worker.shots import ShotBoundary
 from worker.tracker import TrackedFace
@@ -46,6 +48,74 @@ def _target_crop_size_for_aspect(
     return cw, ch
 
 
+def split_shots_at_teaser_seam(
+    shots: list[ShotBoundary],
+    teaser_seam_sec: float | None,
+    fps: float,
+) -> list[ShotBoundary]:
+    """Ensure a hard shot-cut reset at teaser_seam_sec so Rule 4 Cut Snap runs cleanly."""
+    if teaser_seam_sec is None or teaser_seam_sec <= 0.15 or not shots:
+        return shots
+    out: list[ShotBoundary] = []
+    safe_fps = max(1.0, float(fps or 30.0))
+    for s in shots:
+        if s.start + 0.15 < teaser_seam_sec < s.end - 0.15:
+            seam_frame = max(s.start_frame + 1, min(s.end_frame - 1, int(round(teaser_seam_sec * safe_fps))))
+            out.append(
+                ShotBoundary(
+                    shot_id=f"{s.shot_id}a",
+                    start=round(s.start, 3),
+                    end=round(teaser_seam_sec, 3),
+                    start_frame=s.start_frame,
+                    end_frame=seam_frame,
+                )
+            )
+            out.append(
+                ShotBoundary(
+                    shot_id=f"{s.shot_id}b",
+                    start=round(teaser_seam_sec, 3),
+                    end=round(s.end, 3),
+                    start_frame=seam_frame,
+                    end_frame=s.end_frame,
+                )
+            )
+        else:
+            out.append(s)
+    return out
+
+
+def build_damped_impact_shake_filter(
+    in_label: str,
+    out_label: str,
+    shake_times: Iterable[float],
+    *,
+    out_w: int = 1080,
+    out_h: int = 1920,
+    fps: float = 30.0,
+) -> list[str]:
+    """Build damped 6-frame micro-shake FFmpeg crop filter for impact beats (billboard/eclipse/spiral)."""
+    times = [round(float(t), 3) for t in shake_times if float(t) >= 0.05]
+    if not times:
+        return [f"[{in_label}]null[{out_label}]"]
+    dur = 6.0 / max(1.0, float(fps or 30.0))
+    amp = 10
+    pad_w = out_w + amp * 2
+    pad_h = out_h + amp * 2
+    terms_x = []
+    terms_y = []
+    for ts in times[:6]:
+        cond = f"between(t,{ts:.3f},{ts + dur:.3f})"
+        decay = f"(1-(t-{ts:.3f})/{dur:.3f})"
+        terms_x.append(f"if({cond},{amp}*{decay}*sin(95*(t-{ts:.3f})),0)")
+        terms_y.append(f"if({cond},{amp - 2}*{decay}*cos(80*(t-{ts:.3f})),0)")
+    dx_expr = "+".join(terms_x)
+    dy_expr = "+".join(terms_y)
+    return [
+        f"[{in_label}]scale={pad_w}:{pad_h}:flags=bilinear,"
+        f"crop=w={out_w}:h={out_h}:x='{amp}+({dx_expr})':y='{amp}+({dy_expr})'[{out_label}]"
+    ]
+
+
 def _solve_single_pane_trajectory(
     shot: ShotBoundary,
     tracks: list[TrackedFace],
@@ -54,10 +124,12 @@ def _solve_single_pane_trajectory(
     fps: float,
     target_aspect: float,
     peak_seconds: Iterable[int],
+    camera_physics: CameraPhysicsConfig | None = None,
 ) -> PaneSpec:
     """Apply all 5 cinematic camera rules per shot to compute a stationary or panning PaneSpec."""
     crop_w, crop_h = _target_crop_size_for_aspect(src_w, src_h, target_aspect)
     sf, ef = max(0, shot.start_frame), max(shot.start_frame + 1, shot.end_frame)
+    phys = camera_physics or CameraPhysicsConfig()
 
     if not tracks:
         box = _clamp_crop_box(src_w / 2.0, src_h / 2.0, crop_w, crop_h, src_w, src_h)
@@ -129,8 +201,14 @@ def _solve_single_pane_trajectory(
             bx1, by1, bx2, by2 = active_track.boxes_by_frame[nearest_f]
 
         cx = (bx1 + bx2) / 2.0
-        # Headroom offset: shift slightly down so head isn't clipped at top
-        cy = (by1 + by2) / 2.0 + (by2 - by1) * 0.12
+        if phys.mode == "head_lock":
+            # Lock YuNet face eye-center to (head_lock_eye_x, head_lock_eye_y) in crop
+            eye_y = by1 + (by2 - by1) * 0.38
+            eff_h_hl = crop_h / max(1.08, float(phys.overscan_zoom or 1.08))
+            cy = eye_y + (0.50 - float(phys.head_lock_eye_y)) * eff_h_hl
+        else:
+            # Headroom offset: shift slightly down so head isn't clipped at top
+            cy = (by1 + by2) / 2.0 + (by2 - by1) * 0.12
         raw_centers_x.append(cx)
         raw_centers_y.append(cy)
 
@@ -152,8 +230,30 @@ def _solve_single_pane_trajectory(
         )[max(0, len(active_track.boxes_by_frame) // 2)]
     ) if active_track.boxes_by_frame else 0.0
     base_zoom = 1.22 if (src_h >= 1080 and 0.0 < med_face_h < 0.11 * src_h) else 1.0
+    if phys.mode == "head_lock":
+        base_zoom = max(base_zoom, max(1.08, float(phys.overscan_zoom or 1.08)))
+    elif phys.overscan_zoom > 1.01:
+        base_zoom = max(base_zoom, float(phys.overscan_zoom))
 
-    if x_span <= dead_zone_px and not has_peak:
+    if phys.mode == "gentle_sway":
+        med_cx = float(sorted(raw_centers_x)[len(raw_centers_x) // 2])
+        med_cy = float(sorted(raw_centers_y)[len(raw_centers_y) // 2])
+        eff_w = int(round(crop_w / max(1.06, base_zoom)))
+        eff_h = int(round(crop_h / max(1.06, base_zoom)))
+        sway_amp = max(8.0, min(28.0, (src_w - eff_w) * 0.25))
+        dur_s = max(0.5, float(shot.end - shot.start))
+        n_kf = max(4, int(dur_s * 3))
+        kfs = []
+        for ki in range(n_kf + 1):
+            t_rel = round((ki / n_kf) * dur_s, 3)
+            sx = med_cx + sway_amp * math.sin(2.0 * math.pi * (t_rel / max(4.0, dur_s)))
+            z_push = max(1.06, base_zoom) + 0.04 * (ki / max(1, n_kf))
+            zw = int(round(crop_w / z_push))
+            zh = int(round(crop_h / z_push))
+            kfs.append(PaneKeyframe(t=t_rel, crop_box=_clamp_crop_box(sx, med_cy, zw, zh, src_w, src_h), zoom=round(z_push, 3)))
+        return PaneSpec(mode="DYNAMIC_PAN", crop_box=kfs[0].crop_box, keyframes=kfs)
+
+    if x_span <= dead_zone_px and not has_peak and phys.mode != "head_lock":
         med_cx = float(sorted(raw_centers_x)[len(raw_centers_x) // 2])
         med_cy = float(sorted(raw_centers_y)[len(raw_centers_y) // 2])
         eff_w = int(round(crop_w / base_zoom))
@@ -268,12 +368,16 @@ def solve_camera_shots(
     src_h: int,
     fps: float,
     peak_seconds: Iterable[int] = (),
+    target_aspect: float = 9.0 / 16.0,
+    teaser_seam_sec: float | None = None,
+    camera_physics: CameraPhysicsConfig | None = None,
 ) -> list[ShotSpec]:
     """Combine Stage 4 shots, Stage 5 VLM layouts, and Stage 6 tracks into ShotSpecs."""
     peak_list = list(peak_seconds)
+    effective_shots = split_shots_at_teaser_seam(shots, teaser_seam_sec, fps)
     out_specs: list[ShotSpec] = []
 
-    for shot in shots:
+    for shot in effective_shots:
         decision = layout_decisions.get(shot.shot_id)
         layout: LayoutType = decision.layout if decision else "TRACK"
         tracks = tracks_by_shot.get(shot.shot_id, [])
@@ -372,9 +476,16 @@ def solve_camera_shots(
             )
             continue
 
-        # Default: TRACK (full-height 9:16 active speaker crop)
+        # Default: TRACK (full-height active speaker crop matching target_aspect)
         main_pane = _solve_single_pane_trajectory(
-            shot, tracks, src_w, src_h, fps, target_aspect=9.0 / 16.0, peak_seconds=peak_list
+            shot,
+            tracks,
+            src_w,
+            src_h,
+            fps,
+            target_aspect=target_aspect,
+            peak_seconds=peak_list,
+            camera_physics=camera_physics,
         )
         out_specs.append(
             ShotSpec(

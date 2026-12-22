@@ -14,6 +14,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from worker.audio_polish import decode_audio_pcm
+from worker.edl_schema import TimeRange
 from worker.ingest import probe_media
 from worker.transcribe import TranscriptWord
 
@@ -214,6 +215,112 @@ def _ffmpeg_concat_keep_intervals(
             shutil.move(str(target_out), str(output_video_path))
 
 
+def remap_protected_pauses(
+    protected_pauses: Sequence[TimeRange],
+    keep_intervals: Sequence[tuple[float, float]],
+) -> list[TimeRange]:
+    """Remap protected pause intervals through jump-cut keep_intervals."""
+    out: list[TimeRange] = []
+    for pp in protected_pauses or ():
+        ns = remap_time_through_keep_intervals(float(pp.start), keep_intervals)
+        ne = remap_time_through_keep_intervals(float(pp.end), keep_intervals)
+        if ne - ns >= 0.15:
+            out.append(TimeRange(start=ns, end=ne, reason=pp.reason))
+    return out
+
+
+def apply_whole_phrase_speedup(
+    input_video_path: Path,
+    output_video_path: Path,
+    clip_words: Sequence[TranscriptWord],
+    speed_factor: float = 1.06,
+    target_fps: int = 30,
+    protected_pauses: Sequence[TimeRange] = (),
+    climax_ts: float | None = None,
+) -> tuple[Path, list[TranscriptWord], list[TimeRange], float | None]:
+    """Apply whole-phrase CFR-locked pitch-preserved speedup (atempo + setpts=PTS/speed).
+
+    Ensures strict CFR (-r {target_fps} -fps_mode cfr) and aresample=async=1:first_pts=0
+    so abs(v_dur - a_dur) < 0.05s, and scales all word/pause/climax timestamps by 1 / speed_factor.
+    """
+    speed = max(1.0, min(1.25, float(speed_factor or 1.0)))
+    output_video_path.parent.mkdir(parents=True, exist_ok=True)
+    if speed <= 1.005:
+        if input_video_path.resolve() != output_video_path.resolve():
+            shutil.copy2(input_video_path, output_video_path)
+        return output_video_path, list(clip_words), list(protected_pauses), climax_ts
+
+    meta = probe_media(input_video_path)
+    fps_val = max(24, int(round(target_fps or meta.fps or 30)))
+
+    # Chain atempo filters if ever > 2.0 (here 1.05..1.08 fits in single atempo)
+    vf_expr = f"setpts=PTS/{speed:.6f},fps={fps_val}"
+    af_expr = f"atempo={speed:.6f},aresample=async=1:first_pts=0"
+
+    with tempfile.TemporaryDirectory(prefix="clipu_atempo_") as td:
+        tmp_out = Path(td) / "speedup.mp4"
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            str(input_video_path),
+            "-vf",
+            vf_expr,
+            "-r",
+            str(fps_val),
+            "-fps_mode",
+            "cfr",
+        ]
+        if meta.has_audio:
+            cmd.extend(["-af", af_expr, "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
+        else:
+            cmd.append("-an")
+        cmd.extend(
+            [
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                str(tmp_out),
+            ]
+        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+        if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"Whole-phrase speedup FFmpeg failed: {proc.stderr.strip()}")
+        shutil.move(str(tmp_out), str(output_video_path))
+
+    inv = 1.0 / speed
+    scaled_words = [
+        TranscriptWord(
+            word=w.word,
+            start=round(float(w.start) * inv, 3),
+            end=round(max(float(w.start) * inv + 0.04, float(w.end) * inv), 3),
+            confidence=round(max(0.0, min(1.0, float(getattr(w, "confidence", 1.0)))), 2),
+        )
+        for w in clip_words
+    ]
+    scaled_pauses = [
+        TimeRange(
+            start=round(float(pp.start) * inv, 3),
+            end=round(float(pp.end) * inv, 3),
+            reason=pp.reason,
+        )
+        for pp in (protected_pauses or ())
+        if float(pp.end) > float(pp.start)
+    ]
+    scaled_climax = round(float(climax_ts) * inv, 3) if climax_ts is not None else None
+    return output_video_path, scaled_words, scaled_pauses, scaled_climax
+
+
 def apply_jump_cuts(
     input_video_path: Path,
     output_video_path: Path,
@@ -222,6 +329,7 @@ def apply_jump_cuts(
     min_silence_cut_sec: float = 0.45,
     pad_sec: float = 0.12,
     min_clip_keep_sec: float = 2.0,
+    protected_pauses: Sequence[TimeRange] = (),
 ) -> tuple[Path, list[TranscriptWord], list[tuple[float, float]]]:
     """Remove dead silence gaps and isolated fillers via Silero VAD ONNX, remapping word timestamps."""
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -289,10 +397,27 @@ def apply_jump_cuts(
             shutil.copy2(input_video_path, output_video_path)
         return output_video_path, list(clip_words), [(0.0, round(dur, 3))]
 
-    combined_keep = _merge_intervals(vad_intervals + word_intervals, gap_tol=min_silence_cut_sec)
+    # Preserve any silence overlapping protected_pauses (padded ±0.08s)
+    protected_intervals: list[tuple[float, float]] = []
+    for pp in protected_pauses or ():
+        ps = max(0.0, float(pp.start) - 0.08)
+        pe = min(dur, float(pp.end) + 0.08)
+        if pe > ps + 0.05:
+            protected_intervals.append((ps, pe))
+
+    combined_keep = _merge_intervals(
+        vad_intervals + word_intervals + protected_intervals,
+        gap_tol=min_silence_cut_sec,
+    )
     if filler_cuts:
-        combined_keep = _subtract_intervals(combined_keep, filler_cuts, min_piece_sec=0.14)
-        combined_keep = _merge_intervals(combined_keep, gap_tol=0.06)
+        filtered_filler_cuts = [
+            fc
+            for fc in filler_cuts
+            if not any(not (fc[1] <= ps or fc[0] >= pe) for ps, pe in protected_intervals)
+        ]
+        if filtered_filler_cuts:
+            combined_keep = _subtract_intervals(combined_keep, filtered_filler_cuts, min_piece_sec=0.14)
+            combined_keep = _merge_intervals(combined_keep, gap_tol=0.06)
 
     kept_total = sum(e - s for s, e in combined_keep)
     saved_total = dur - kept_total
