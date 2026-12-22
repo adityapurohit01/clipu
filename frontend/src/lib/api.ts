@@ -40,6 +40,16 @@ import {
 
 export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
 
+export function getApiBase(): string {
+  if (process.env.NEXT_PUBLIC_API_BASE) {
+    return process.env.NEXT_PUBLIC_API_BASE;
+  }
+  if (typeof window !== "undefined" && window.location?.hostname) {
+    return `${window.location.protocol}//${window.location.hostname}:8000`;
+  }
+  return API_BASE;
+}
+
 const DEV_BYPASS = process.env.NEXT_PUBLIC_DEV_AUTH_BYPASS === "true";
 
 let _tokenProvider: (() => Promise<string | null>) | null = null;
@@ -117,7 +127,7 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
       ? Object.fromEntries(init.headers.entries())
       : (init.headers as Record<string, string> | undefined)
   );
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${getApiBase()}${path}`, {
     ...init,
     headers,
   });
@@ -139,7 +149,7 @@ export function mediaUrl(path?: string | null): string {
   if (path.startsWith("http://") || path.startsWith("https://") || path.startsWith("blob:")) {
     return path;
   }
-  return `${API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
+  return `${getApiBase()}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
 export interface CreateJobOptions {
@@ -474,7 +484,7 @@ export async function uploadVideoJob(
 
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${API_BASE}/api/jobs/upload`);
+    xhr.open("POST", `${getApiBase()}/api/jobs/upload`);
     if (token) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     }
@@ -572,7 +582,7 @@ export async function downloadExportKitZip(
   const ref = encodeURIComponent(`${jobId}:${clipId}`);
   const headers = await authHeaders();
   const qs = includeNle ? "?include_nle=true" : "";
-  const res = await fetch(`${API_BASE}/api/clips/${ref}/bundle${qs}`, { headers });
+  const res = await fetch(`${getApiBase()}/api/clips/${ref}/bundle${qs}`, { headers });
   if (!res.ok) {
     const parsed = await parseErrorPayload(res);
     if (res.status === 401 && !DEV_BYPASS && _onUnauthorized) {
@@ -1015,7 +1025,7 @@ export async function listNotoEmojis(): Promise<{ shortcode: string; url: string
 }
 
 export function emojiPngUrl(shortcode: string): string {
-  return `${API_BASE}/api/emojis/${encodeURIComponent(shortcode)}.png`;
+  return `${getApiBase()}/api/emojis/${encodeURIComponent(shortcode)}.png`;
 }
 
 // --- Art-Directed Look Presets, Cloner, Approval Table & Teaser Controls ---
