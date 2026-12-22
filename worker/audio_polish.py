@@ -211,8 +211,46 @@ def _estimate_vad_speech_ratio(samples_16k: np.ndarray) -> float | None:
         return None
 
 
-def detect_music_dominant(samples_16k: np.ndarray, sample_rate: int = 16000) -> tuple[bool, dict[str, float]]:
-    """Detect if clip audio is predominantly music / non-speech so denoising is safely bypassed."""
+_MUSIC_TITLE_RE = re.compile(
+    r"\b(?:official\s+(?:music\s+)?video|official\s+audio|music\s+video|lyric(?:al)?\s+video|"
+    r"full\s+(?:video\s+)?song|audio\s+song|jukebox|remix|unplugged|coke\s+studio|"
+    r"acoustic\s+session|live\s+concert)\b",
+    re.IGNORECASE,
+)
+
+
+def is_music_metadata(
+    source_category: str = "",
+    source_title: str = "",
+    source_tags: Sequence[str] = (),
+) -> bool:
+    """Return True when video metadata explicitly identifies a song / music video."""
+    cat = (source_category or "").strip().lower()
+    if cat in {"music", "music & audio"}:
+        return True
+    if _MUSIC_TITLE_RE.search(source_title or ""):
+        return True
+    tag_blob = " ".join(str(t).lower() for t in (source_tags or ()))
+    music_tag_hits = sum(
+        1
+        for tok in ("song", "songs", "album", "punjabipop", "hindisong", "musicvideo", "lyrical", "jukebox")
+        if tok in tag_blob
+    )
+    return music_tag_hits >= 2
+
+
+def detect_music_dominant(
+    samples_16k: np.ndarray,
+    sample_rate: int = 16000,
+    *,
+    source_category: str = "",
+    source_title: str = "",
+    source_tags: Sequence[str] = (),
+) -> tuple[bool, dict[str, float]]:
+    """Detect if clip audio is music-centric (metadata OR acoustic bed) so vocal-isolation/denoising is bypassed."""
+    if is_music_metadata(source_category=source_category, source_title=source_title, source_tags=source_tags):
+        return True, {"speech_ratio": 0.5, "spectral_flatness": 0.0, "active_ratio": 1.0, "metadata_music": 1.0}
+
     if samples_16k.size < int(sample_rate * 0.4):
         return False, {"speech_ratio": 1.0, "spectral_flatness": 0.0, "active_ratio": 0.0}
 
@@ -225,9 +263,16 @@ def detect_music_dominant(samples_16k: np.ndarray, sample_rate: int = 16000) -> 
     rms = np.sqrt(np.mean(framed * framed, axis=1) + 1e-12)
     active_mask = rms > max(0.008, float(np.max(rms)) * 0.15)
     active_ratio = float(np.mean(active_mask))
+    p10_rms = float(np.percentile(rms, 10))
+    p90_rms = float(np.percentile(rms, 90))
+    floor_ratio = p10_rms / max(1e-5, p90_rms)
 
     win = np.hanning(frame_len).astype(np.float32)
+    freqs = np.fft.rfftfreq(frame_len, d=1.0 / max(1, sample_rate))
+    sub_mask = (freqs >= 20.0) & (freqs <= 180.0)
+    full_mask = (freqs >= 20.0) & (freqs <= 4000.0)
     flatness_vals: list[float] = []
+    sub_ratios: list[float] = []
     for idx in range(n_frames):
         if not active_mask[idx]:
             continue
@@ -235,7 +280,11 @@ def detect_music_dominant(samples_16k: np.ndarray, sample_rate: int = 16000) -> 
         geom = float(np.exp(np.mean(np.log(spec))))
         arith = float(np.mean(spec))
         flatness_vals.append(geom / max(1e-12, arith))
+        sub_e = float(np.sum(spec[sub_mask]))
+        full_e = float(np.sum(spec[full_mask]))
+        sub_ratios.append(sub_e / max(1e-12, full_e))
     median_flatness = float(np.median(flatness_vals)) if flatness_vals else 0.0
+    median_sub_ratio = float(np.median(sub_ratios)) if sub_ratios else 0.0
 
     speech_ratio = _estimate_vad_speech_ratio(samples_16k)
     if speech_ratio is None:
@@ -243,14 +292,18 @@ def detect_music_dominant(samples_16k: np.ndarray, sample_rate: int = 16000) -> 
         env_mod = float(np.std(rms) / max(1e-5, float(np.mean(rms))))
         speech_ratio = 0.65 if env_mod >= 0.35 else 0.10
 
+    vocal_music_bed = bool(active_ratio > 0.88 and floor_ratio > 0.16 and median_sub_ratio > 0.10)
     is_music = bool(
         (speech_ratio < 0.15 and active_ratio > 0.45)
         or (median_flatness > 0.42 and speech_ratio < 0.25)
+        or vocal_music_bed
     )
     metrics = {
         "speech_ratio": round(float(speech_ratio), 3),
         "spectral_flatness": round(float(median_flatness), 3),
         "active_ratio": round(float(active_ratio), 3),
+        "floor_ratio": round(float(floor_ratio), 3),
+        "sub_bass_ratio": round(float(median_sub_ratio), 3),
     }
     return is_music, metrics
 
@@ -349,6 +402,10 @@ def polish_clip_audio(
     enable_audio_polish: bool = True,
     enable_dereverb: bool = False,
     hw: HardwareProfile | None = None,
+    *,
+    source_category: str = "",
+    source_title: str = "",
+    source_tags: Sequence[str] = (),
 ) -> Path:
     """Polish clip speech via music bypass, neural denoising (ClearVoice CUDA / DeepFilterNet3 CPU / afftdn), and 2-pass loudnorm."""
     output_video_path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,7 +420,13 @@ def polish_clip_audio(
     with tempfile.TemporaryDirectory(prefix="clipu_polish_") as tmp_dir:
         tmp_root = Path(tmp_dir)
         samples_16k = decode_audio_pcm(input_video_path, sample_rate=16000)
-        is_music, metrics = detect_music_dominant(samples_16k, sample_rate=16000)
+        is_music, metrics = detect_music_dominant(
+            samples_16k,
+            sample_rate=16000,
+            source_category=source_category,
+            source_title=source_title,
+            source_tags=source_tags,
+        )
 
         audio_source = input_video_path
         filter_prefix = ""

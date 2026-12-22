@@ -245,6 +245,21 @@ def test_4_studio_audio_polish_music_bypass_and_afftdn_fallback(tmp_path, monkey
     polish_clip_audio(music_mp4, out_fallback, enable_audio_polish=True)
     assert out_fallback.exists() and out_fallback.stat().st_size > 0
 
+    # Vocal music MV (even with 55% VAD singing ratio) must auto-bypass denoising via metadata OR sub-bass sustained floor
+    vocal_mv_speech, metrics_meta = detect_music_dominant(
+        speech_sig,
+        sample_rate=sr,
+        source_category="Music",
+        source_title="Artist - Track ( Official Video )",
+    )
+    assert vocal_mv_speech is True and metrics_meta.get("metadata_music") == 1.0
+
+    # Pure acoustic vocal song without metadata (sustained 80Hz bass + 240Hz vocals, continuous energy floor)
+    mv_song = 0.25 * np.sin(2 * np.pi * 80.0 * t) + 0.15 * env * np.sin(2 * np.pi * 320.0 * t)
+    monkeypatch.setattr(polish_mod, "_estimate_vad_speech_ratio", lambda _s: 0.58)
+    vocal_mv_acoustic, metrics_ac = detect_music_dominant(mv_song.astype(np.float32), sample_rate=sr)
+    assert vocal_mv_acoustic is True, f"Expected acoustic vocal music detection, got {metrics_ac}"
+
 
 def test_5_silero_vad_jumpcuts_cuts_silence_and_isolated_filler(tmp_path, monkeypatch):
     src = _synth_speech_paused_video(tmp_path / "paused.mp4")

@@ -26,7 +26,7 @@ from backend.config import (
     get_settings,
 )
 from worker.aligner import align_clip_words
-from worker.audio_polish import measure_gain_db_bs1770, polish_clip_audio
+from worker.audio_polish import decode_audio_pcm, detect_music_dominant, is_music_metadata, measure_gain_db_bs1770, polish_clip_audio
 from worker.camera_smoother import solve_camera_shots
 from worker.captions import transliterate_words_to_hinglish
 from worker.compute_adapter import get_compute_profile
@@ -134,6 +134,8 @@ def _process_single_clip_sync(
     preferred_template_ids: list[str],
     plan_tier: str,
     source_category: str,
+    source_title: str = "",
+    source_tags: Sequence[str] = (),
     template_overrides: dict[str, Any] | None,
     brand_kit_id: str | None,
     depth_mode: DepthMode,
@@ -213,14 +215,49 @@ def _process_single_clip_sync(
         if cand.source_start <= p <= cand.source_end
     ]
 
-    if enable_audio_polish:
+    is_music_meta = is_music_metadata(
+        source_category=source_category,
+        source_title=source_title,
+        source_tags=source_tags,
+    )
+    is_music_video = is_music_meta
+    if not is_music_video:
+        try:
+            s16 = decode_audio_pcm(working_clip_path, sample_rate=16000)
+            is_music_video, _m_metrics = detect_music_dominant(
+                s16,
+                sample_rate=16000,
+                source_category=source_category,
+                source_title=source_title,
+                source_tags=source_tags,
+            )
+        except Exception:
+            is_music_video = False
+
+    if is_music_video:
+        logger.info(
+            "Music-centric source detected for %s (%s); preserving background music (bypassing vocal isolation & synthetic music bed)",
+            cand.clip_id,
+            source_title or source_category or "acoustic",
+        )
+
+    eff_audio_polish = bool(enable_audio_polish)
+    eff_dereverb = bool(enable_dereverb and not is_music_meta)
+    eff_music_bed = "none" if is_music_video else music_bed
+    eff_jumpcuts = bool(enable_jumpcuts and not is_music_meta)
+    eff_silence_ms = 0 if is_music_meta else silence_ms
+
+    if eff_audio_polish:
         try:
             polish_clip_audio(
                 working_clip_path,
                 pre_polish_path,
-                enable_audio_polish=enable_audio_polish,
-                enable_dereverb=enable_dereverb,
+                enable_audio_polish=eff_audio_polish,
+                enable_dereverb=eff_dereverb,
                 hw=hw,
+                source_category=source_category,
+                source_title=source_title,
+                source_tags=source_tags,
             )
             if pre_polish_path.exists() and pre_polish_path.stat().st_size > 0:
                 working_clip_path = pre_polish_path
@@ -229,7 +266,7 @@ def _process_single_clip_sync(
 
     did_jumpcut = False
     pace_mode = resolved_look.audio_pace.mode
-    if pace_mode == "whole_phrase_speedup" and abs(float(resolved_look.audio_pace.speed_factor) - 1.0) > 0.01:
+    if pace_mode == "whole_phrase_speedup" and not is_music_video and abs(float(resolved_look.audio_pace.speed_factor) - 1.0) > 0.01:
         try:
             spd = float(resolved_look.audio_pace.speed_factor)
             probe_pre = probe_media(working_clip_path)
@@ -252,14 +289,14 @@ def _process_single_clip_sync(
                 ]
         except Exception as exc:
             logger.warning("Whole-phrase speedup skipped for %s (%s)", cand.clip_id, exc)
-    elif enable_jumpcuts or silence_ms > 0:
+    elif eff_jumpcuts or eff_silence_ms > 0:
         try:
             _, working_words, keep_ivs = apply_jump_cuts(
                 working_clip_path,
                 pre_pace_path,
                 working_words,
                 enable_jumpcuts=True,
-                min_silence_cut_sec=max(0.25, silence_ms / 1000.0) if silence_ms > 0 else 0.45,
+                min_silence_cut_sec=max(0.25, eff_silence_ms / 1000.0) if eff_silence_ms > 0 else 0.45,
                 protected_pauses=working_pauses,
             )
             if pre_pace_path.exists() and pre_pace_path.stat().st_size > 0:
@@ -407,7 +444,7 @@ def _process_single_clip_sync(
                 genre=str(getattr(cand, "genre", None) or cand.arc_type or "podcast"),
                 climax_ts=working_climax,
                 teaser_seam_sec=teaser_seam_sec,
-                music_bed_requested=music_bed,
+                music_bed_requested=eff_music_bed,
                 brief_constraints=brief_constraints,
                 settings=settings,
                 llm_transport=llm_transport,
@@ -779,7 +816,7 @@ def _process_single_clip_sync(
                             climax_ts=edl.climax_ts,
                             mograph_cues=edl.mograph_cues,
                             teaser_seam_sec=edl.teaser_seam_sec,
-                            music_bed_requested=music_bed,
+                            music_bed_requested=eff_music_bed,
                             settings=settings,
                             llm_transport=llm_transport,
                         ),
@@ -828,6 +865,10 @@ def _process_single_clip_sync(
                 settings=settings,
             )
         )
+        if is_music_video:
+            clip_edl.audio_plan.music_mood = "none"
+            clip_edl.audio_plan.audio_vacuums = []
+            manifest.captions.template_overrides["audio_vacuums"] = []
         manifest.text_layout = tl_compiled
     else:
         if template_mode in ("auto", "auto_preferred"):
@@ -917,9 +958,13 @@ def _process_single_clip_sync(
             enable_dynamic_zooms=bool(enable_dynamic_zooms),
             enable_sfx=bool(enable_sfx),
             music_bed=(
-                music_bed
-                if music_bed in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension")
-                else (manifest.text_layout.fx.music_bed if manifest.text_layout.fx else "none")
+                "none"
+                if is_music_video
+                else (
+                    eff_music_bed
+                    if eff_music_bed in ("none", "auto", "lofi_podcast", "tech_minimal", "cinematic_tension")
+                    else (manifest.text_layout.fx.music_bed if manifest.text_layout.fx else "none")
+                )
             ),  # type: ignore[arg-type]
             enable_broll=bool(enable_broll and resolved_look.allows_cutaways),
         )
@@ -1554,6 +1599,8 @@ async def run_full_pipeline(
                     preferred_template_ids=eff_preferred,
                     plan_tier=plan_tier,
                     source_category=meta.source_category or "",
+                    source_title=meta.source_title or "",
+                    source_tags=tuple(meta.scraped_video_tags or ()),
                     template_overrides=template_overrides,
                     brand_kit_id=brand_kit_id,
                     depth_mode=effective_depth_mode,
