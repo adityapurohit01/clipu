@@ -218,17 +218,16 @@ export function DepthPreviewPlayer({
   }, [depthProxyUrl, fallbackVideoUrl, durationSecHint]);
 
   useEffect(() => {
-    const hasFallbackAudio = Boolean(useWebglComposite && fallbackVideoUrl);
     if (proxyVideoRef.current) {
-      proxyVideoRef.current.muted = hasFallbackAudio ? true : isMuted;
+      proxyVideoRef.current.muted = isMuted;
     }
     if (audioSyncRef.current) {
-      audioSyncRef.current.muted = isMuted;
+      audioSyncRef.current.muted = true;
     }
     if (videoElRef.current) {
       videoElRef.current.muted = isMuted;
     }
-  }, [isMuted, useWebglComposite, fallbackVideoUrl, videoElRef]);
+  }, [isMuted, useWebglComposite, videoElRef]);
 
   useEffect(() => {
     if (!useWebglComposite) return;
@@ -475,19 +474,14 @@ export function DepthPreviewPlayer({
 
   function togglePlay() {
     const v = useWebglComposite ? proxyVideoRef.current : videoElRef.current;
-    const a = useWebglComposite ? audioSyncRef.current : null;
     if (!v) return;
     if (v.paused) {
-      if (a) {
-        a.currentTime = v.currentTime || 0;
-        a.muted = isMuted;
-        void a.play().catch(() => undefined);
-      }
+      v.muted = isMuted;
       void v.play();
       setIsPlaying(true);
     } else {
       v.pause();
-      if (a) a.pause();
+      audioSyncRef.current?.pause();
       setIsPlaying(false);
     }
   }
@@ -531,7 +525,7 @@ export function DepthPreviewPlayer({
               preload="auto"
               playsInline
               loop
-              muted={Boolean(fallbackVideoUrl) || isMuted}
+              muted={isMuted}
               onLoadedMetadata={(e) => {
                 if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
                   setMediaDuration(e.currentTarget.duration);
@@ -545,31 +539,18 @@ export function DepthPreviewPlayer({
               onWaiting={() => {
                 audioSyncRef.current?.pause();
               }}
-              onPlaying={() => {
-                const a = audioSyncRef.current;
-                const p = proxyVideoRef.current;
-                if (a && p) {
-                  a.currentTime = p.currentTime;
-                  a.muted = isMuted;
-                  void a.play().catch(() => undefined);
-                }
-              }}
               className="pointer-events-none absolute h-px w-px opacity-0"
             />
-            {fallbackVideoUrl && (
+            {!hasWebglFrame && (cleanVideoUrl || fallbackVideoUrl) && (
               <video
                 ref={audioSyncRef}
-                key={fallbackVideoUrl}
-                src={fallbackVideoUrl}
+                key={cleanVideoUrl || fallbackVideoUrl || "poster-fallback"}
+                src={(renderState === "baked_current" ? fallbackVideoUrl : cleanVideoUrl) || fallbackVideoUrl || undefined}
                 playsInline
                 loop
-                muted={isMuted}
+                muted
                 preload="auto"
-                className={
-                  hasWebglFrame
-                    ? "hidden"
-                    : "absolute inset-0 h-full w-full object-cover"
-                }
+                className="absolute inset-0 h-full w-full object-cover"
               />
             )}
             <canvas

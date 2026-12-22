@@ -1147,7 +1147,13 @@ export default function JobStudioPage() {
     job.source_value ||
     jid;
 
-  const rawVideoUrl = mediaUrl(selectedClip?.preview_video_url || selectedClip?.video_url);
+  const rawVideoUrl = mediaUrl(
+    selectedClip?.preview_video_url ||
+      (selectedClip?.render_state === "baked_current"
+        ? selectedClip?.video_url
+        : selectedClip?.preview_clean_video_url) ||
+      selectedClip?.video_url
+  );
   const rv = selectedClip?.render_version || 1;
   const activeVideoUrl = rawVideoUrl
     ? `${rawVideoUrl}${rawVideoUrl.includes("?") ? "&" : "?"}rv=${rv}`
