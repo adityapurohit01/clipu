@@ -596,16 +596,19 @@ export interface ApprovalRow {
 
 export interface CriticScorecardItem {
   pass_stage: "pass_a" | "pass_b";
-  axes: {
-    hook: number;
-    clarity: number;
-    pacing: number;
-    visual: number;
-    brief_fit: number;
+  axes?: {
+    hook?: number;
+    clarity?: number;
+    pacing?: number;
+    visual?: number;
+    brief_fit?: number;
   };
   overall_score: number;
   passed: boolean;
-  notes: string[];
+  notes?: string[];
+  lint_warnings?: string[];
+  visual_notes?: string[];
+  failing_agents?: string[];
 }
 
 export interface CriticScorecardBundle {

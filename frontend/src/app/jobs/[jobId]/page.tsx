@@ -1528,7 +1528,7 @@ export default function JobStudioPage() {
             className="inline-flex items-center gap-1.5 min-h-[36px] rounded-full border border-[#181715]/15 bg-[#FCFBF8] pl-1.5 pr-3 py-1 font-mono text-[10px] font-bold text-[#181715] hover:bg-[#EAE5DC]"
           >
             <img src="/mascots/agents/camera.webp" alt="Critic Agent" className="h-5 w-5 object-contain" />
-            Critic {(selectedClip.critic_scorecard.pass_b?.overall_score ?? selectedClip.critic_scorecard.pass_a.overall_score).toFixed(1)}/10{" "}
+            Critic {Number(selectedClip.critic_scorecard.pass_b?.overall_score ?? selectedClip.critic_scorecard.pass_a.overall_score ?? 0).toFixed(1)}/10{" "}
             {criticDrawerOpen ? "▲" : "▼"}
           </button>
         )}
@@ -1558,20 +1558,31 @@ export default function JobStudioPage() {
           {(["pass_a", "pass_b"] as const).map((stage) => {
             const sc = selectedClip.critic_scorecard?.[stage];
             if (!sc) return null;
+            const mergedNotes = Array.from(
+              new Set(
+                [
+                  ...(Array.isArray(sc.notes) ? sc.notes : []),
+                  ...(Array.isArray(sc.lint_warnings) ? sc.lint_warnings : []),
+                  ...(Array.isArray(sc.visual_notes) ? sc.visual_notes : []),
+                ]
+                  .map((s) => String(s || "").trim())
+                  .filter(Boolean)
+              )
+            );
             return (
               <div key={stage} className="space-y-1">
                 <p className="font-mono text-[10px] font-bold uppercase text-[#5E5A53]">
-                  {stage === "pass_a" ? "Pass A · Pre-Render EDL" : "Pass B · Visual VLM"} ({sc.overall_score.toFixed(1)}/10)
+                  {stage === "pass_a" ? "Pass A · Pre-Render EDL" : "Pass B · Visual VLM"} ({Number(sc.overall_score ?? 0).toFixed(1)}/10)
                 </p>
                 <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
-                  <span>Hook {sc.axes.hook}</span>
-                  <span>Clarity {sc.axes.clarity}</span>
-                  <span>Pacing {sc.axes.pacing}</span>
-                  <span>Visual {sc.axes.visual}</span>
-                  <span>Brief {sc.axes.brief_fit}</span>
+                  <span>Hook {sc.axes?.hook ?? "—"}</span>
+                  <span>Clarity {sc.axes?.clarity ?? "—"}</span>
+                  <span>Pacing {sc.axes?.pacing ?? "—"}</span>
+                  <span>Visual {sc.axes?.visual ?? "—"}</span>
+                  <span>Brief {sc.axes?.brief_fit ?? "—"}</span>
                 </div>
-                {sc.notes.length > 0 && (
-                  <p className="text-[11px] text-[#5E5A53]">{sc.notes.join(" · ")}</p>
+                {mergedNotes.length > 0 && (
+                  <p className="text-[11px] text-[#5E5A53]">{mergedNotes.join(" · ")}</p>
                 )}
               </div>
             );
@@ -1715,22 +1726,22 @@ export default function JobStudioPage() {
               </p>
             )}
             <div className="flex flex-wrap gap-1.5">
-              {activePlan.foreground_segments.map((seg, i) => (
+              {(activePlan.foreground_segments || []).map((seg, i) => (
                 <span
                   key={`${seg.template_id}-${i}`}
                   title={seg.reason || ""}
                   className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#181715]"
                 >
-                  {seg.start_sec.toFixed(1)}–{seg.end_sec.toFixed(1)}s · {seg.role}:{" "}
+                  {Number(seg.start_sec ?? 0).toFixed(1)}–{Number(seg.end_sec ?? 0).toFixed(1)}s · {seg.role}:{" "}
                   {seg.template_id}
                 </span>
               ))}
-              {activePlan.depth_beats.map((b, i) => (
+              {(activePlan.depth_beats || []).map((b, i) => (
                 <span
                   key={`db-${i}`}
                   className="rounded-full bg-[#168457]/12 px-2.5 py-0.5 font-mono text-[10px] font-semibold text-[#168457]"
                 >
-                  Depth {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s: “{b.text}”
+                  Depth {Number(b.start_sec ?? 0).toFixed(1)}–{Number(b.end_sec ?? 0).toFixed(1)}s: “{b.text}”
                 </span>
               ))}
             </div>
@@ -2015,7 +2026,7 @@ export default function JobStudioPage() {
                     <span className="text-[#5E5A53]">
                       {b.start_sec.toFixed(1)}–{b.end_sec.toFixed(1)}s
                     </span>
-                    <span className="text-[#168457] font-semibold">{b.score.toFixed(0)}/10</span>
+                    <span className="text-[#168457] font-semibold">{Number(b.score ?? 0).toFixed(0)}/10</span>
                     <button
                       type="button"
                       disabled={isExpired}
