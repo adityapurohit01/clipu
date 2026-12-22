@@ -64,6 +64,42 @@ def test_ytdlp_helper_sleep_conditional_cookies_and_node_fallback(tmp_path, monk
     assert "--cookies" in cli_yes and str(cookie_file) in cli_yes
 
 
+def test_spawn_parallel_video_download_includes_js_runtime_and_ejs_args(tmp_path, monkeypatch):
+    from worker.ingest import spawn_parallel_video_download
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
+    monkeypatch.setattr("backend.utils.ytdlp_config._probe_binary_version", lambda cmd: "22.19.0")
+
+    captured: dict[str, list[str]] = {}
+
+    class DummyProc:
+        pass
+
+    def fake_popen(cmd, **_kwargs):
+        captured["cmd"] = list(cmd)
+        return DummyProc()
+
+    monkeypatch.setattr("worker.ingest.subprocess.Popen", fake_popen)
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+
+    spawn_parallel_video_download(
+        "https://youtu.be/Xb98mxez3O0",
+        tmp_path / "source",
+        concurrent_fragments=8,
+        proxy_url="http://127.0.0.1:8888",
+        cookies_path=str(cookie_file),
+    )
+
+    cmd = captured["cmd"]
+    assert "--js-runtimes" in cmd and "node" in cmd
+    assert "--remote-components" in cmd and "ejs:github" in cmd
+    assert "--sleep-requests" in cmd
+    assert "--fragment-retries" in cmd
+    assert "--proxy" in cmd and "http://127.0.0.1:8888" in cmd
+    assert "--cookies" in cmd and str(cookie_file) in cmd
+
+
 def test_bot_check_fails_fast_without_retry_loop(tmp_path, monkeypatch):
     call_count = 0
 
