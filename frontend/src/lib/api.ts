@@ -38,14 +38,40 @@ import {
   WatchedChannel,
 } from "@/types/manifest";
 
-export const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:8000";
+const ENV_API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE ||
+  process.env.NEXT_PUBLIC_API_URL ||
+  ""
+).trim().replace(/\/$/, "");
+
+export const API_BASE = ENV_API_BASE || "http://localhost:8000";
+
+function isLocalOrLanHost(hostname: string): boolean {
+  const h = (hostname || "").toLowerCase();
+  if (!h || h === "localhost" || h === "127.0.0.1") return true;
+  if (/^(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(h)) {
+    return true;
+  }
+  return false;
+}
+
+export function isWorkerConfigured(): boolean {
+  if (ENV_API_BASE) return true;
+  if (typeof window !== "undefined" && window.location?.hostname) {
+    return isLocalOrLanHost(window.location.hostname);
+  }
+  return false;
+}
 
 export function getApiBase(): string {
-  if (process.env.NEXT_PUBLIC_API_BASE) {
-    return process.env.NEXT_PUBLIC_API_BASE;
+  if (ENV_API_BASE) {
+    return ENV_API_BASE;
   }
   if (typeof window !== "undefined" && window.location?.hostname) {
-    return `${window.location.protocol}//${window.location.hostname}:8000`;
+    if (isLocalOrLanHost(window.location.hostname)) {
+      return `${window.location.protocol}//${window.location.hostname}:8000`;
+    }
+    return "";
   }
   return API_BASE;
 }
@@ -122,15 +148,33 @@ async function parseErrorPayload(res: Response): Promise<{ detail: string; code:
 }
 
 async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const base = getApiBase();
+  if (!base) {
+    throw new ApiError(
+      503,
+      "Video processing worker is not connected yet. Set NEXT_PUBLIC_API_BASE in Amplify to your Modal or FastAPI backend URL and redeploy.",
+      "WORKER_UNCONFIGURED"
+    );
+  }
   const headers = await authHeaders(
     init.headers instanceof Headers
       ? Object.fromEntries(init.headers.entries())
       : (init.headers as Record<string, string> | undefined)
   );
-  const res = await fetch(`${getApiBase()}${path}`, {
-    ...init,
-    headers,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${base}${path}`, {
+      ...init,
+      headers,
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : "Network error";
+    throw new ApiError(
+      503,
+      `Cannot reach Clipu video processing worker at ${base} (${raw}). Ensure the FastAPI/Modal backend is running and allows this origin via CORS.`,
+      "WORKER_UNREACHABLE"
+    );
+  }
   if (!res.ok) {
     const parsed = await parseErrorPayload(res);
     if (res.status === 401 && !DEV_BYPASS && _onUnauthorized) {
@@ -142,6 +186,25 @@ async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
     return undefined as unknown as T;
   }
   return res.json() as Promise<T>;
+}
+
+export interface YouTubePreviewMeta {
+  ok: boolean;
+  video_id: string;
+  title: string;
+  author_name: string;
+  thumbnail_url: string;
+}
+
+export async function probeYouTubeMetadata(url: string): Promise<YouTubePreviewMeta | null> {
+  try {
+    const res = await fetch(`/api/youtube-preview?url=${encodeURIComponent(url)}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as YouTubePreviewMeta;
+    return data?.ok ? data : null;
+  } catch {
+    return null;
+  }
 }
 
 export function mediaUrl(path?: string | null): string {
@@ -483,8 +546,19 @@ export async function uploadVideoJob(
   if (opts.script_text) form.append("script_text", opts.script_text);
 
   return new Promise((resolve, reject) => {
+    const base = getApiBase();
+    if (!base) {
+      reject(
+        new ApiError(
+          503,
+          "Video processing worker is not connected yet. Set NEXT_PUBLIC_API_BASE in Amplify to your Modal or FastAPI backend URL and redeploy.",
+          "WORKER_UNCONFIGURED"
+        )
+      );
+      return;
+    }
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${getApiBase()}/api/jobs/upload`);
+    xhr.open("POST", `${base}/api/jobs/upload`);
     if (token) {
       xhr.setRequestHeader("Authorization", `Bearer ${token}`);
     }

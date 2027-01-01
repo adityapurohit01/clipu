@@ -71,7 +71,7 @@ def _jwk_to_key(jwk_dict: dict[str, Any]):
 
 
 async def verify_supabase_jwt(token: str, settings: Settings | None = None) -> dict[str, Any]:
-    """Verify Supabase JWT via JWKS endpoint (refreshing on unknown kid) or optional HS256 secret."""
+    """Verify Supabase JWT or Amplify Gen 3 Auth JWT via JWKS endpoint (or optional HS256 secret)."""
     cfg = settings or get_settings()
     try:
         header = jwt.get_unverified_header(token)
@@ -117,6 +117,38 @@ async def verify_supabase_jwt(token: str, settings: Settings | None = None) -> d
                 detail=f"Invalid or expired token: {exc}",
             ) from exc
 
+    # 1b. Amplify Gen 3 BetterAuth JWKS verification (ES256 / EdDSA / RS256)
+    if cfg.amplify_backend_url.strip() and alg != "HS256":
+        amp_jwks_url = f"{cfg.amplify_backend_url.rstrip('/')}/auth/jwks"
+        try:
+            keys = await _fetch_jwks(amp_jwks_url, force_refresh=False)
+            jwk_dict = keys.get(kid) or (keys.get("_default") if not kid else None)
+            if jwk_dict is None:
+                keys = await _fetch_jwks(amp_jwks_url, force_refresh=True)
+                jwk_dict = keys.get(kid) or keys.get("_default")
+            if jwk_dict is None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown Amplify signing key")
+            pub_key = _jwk_to_key(jwk_dict)
+            claims = jwt.decode(
+                token,
+                key=pub_key,
+                algorithms=[alg],
+                options={
+                    "verify_signature": True,
+                    "verify_exp": True,
+                    "verify_aud": False,
+                    "verify_iss": False,
+                },
+            )
+            return dict(claims)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Invalid or expired Amplify token: {exc}",
+            ) from exc
+
     # 2. Optional HS256 secret fallback
     if cfg.supabase_jwt_secret.strip():
         try:
@@ -158,7 +190,7 @@ async def verify_supabase_jwt(token: str, settings: Settings | None = None) -> d
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Authentication is not configured (missing SUPABASE_URL or SUPABASE_JWT_SECRET).",
+        detail="Authentication is not configured (missing SUPABASE_URL, AMPLIFY_BACKEND_URL, or SUPABASE_JWT_SECRET).",
     )
 
 
@@ -222,7 +254,9 @@ async def get_current_user(
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing 'sub' claim")
         user_meta = claims.get("user_metadata") or {}
         email = str(claims.get("email") or user_meta.get("email") or f"{sub}@users.clipu.app")
-        full_name = str(user_meta.get("full_name") or user_meta.get("name") or "")
+        full_name = str(
+            claims.get("name") or user_meta.get("full_name") or user_meta.get("name") or ""
+        )
         return await ensure_user_provisioned(user_id=sub, email=email, full_name=full_name)
 
     if settings.dev_auth_bypass:

@@ -1,0 +1,22 @@
+# Clipu — AI Long-Form Video to Shorts & Reels Studio
+
+> Clipu converts long YouTube videos, podcasts, interviews, and scripts into story-complete 9:16 YouTube Shorts, Instagram Reels, and 1:1 / 16:9 exports with 9 art-directed motion-graphics looks, English + Hindi Devanagari & Hinglish karaoke captions, dual 9:16 thumbnails, and Premiere/DaVinci NLE round-trip kits.
+
+## Key Facts
+- Website: https://clipu.amplify.app
+- Pricing Model: Pay-as-you-go one-time credit packs (1 credit = 1 source minute, rounded up). No monthly subscription lock-in.
+- Free Trial: 30 free credits on signup (no card required).
+- Credit Packs: Starter ($9 / ₹749 for 100 cr), Creator ($24 / ₹1,999 for 350 cr), Pro ($59 / ₹4,999 for 1,000 cr). Credits never expire and failed jobs auto-refund.
+- Supported Languages: English, pure Devanagari Hindi (HarfBuzz Noto Sans Devanagari), Hinglish (Deepgram Nova-3 + 1-to-1 Romanized transliteration), Chinese-mixed.
+- Audio & Color Spec: Broadcast BT.709 YUV420p TV range, strict CFR, two-pass EBU R128 loudness normalization (-14 LUFS / -1.0 dBTP, 48 kHz AAC).
+- 2026 9:16 Safe Zones: Text strictly inside top >= 288px, bottom <= 1248px, left >= 120px, right <= 888px.
+
+## Core Pages & Guides
+- [Home & Pricing](https://clipu.amplify.app/): Overview of multi-agent editorial pipeline, 9 looks, and transparent pricing.
+- [Hindi & Hinglish Reels Generator](https://clipu.amplify.app/use-cases/hindi-hinglish-reels-generator): Dedicated guide to Devanagari & Romanized Hinglish karaoke subtitles.
+- [Podcast to YouTube Shorts](https://clipu.amplify.app/use-cases/podcast-to-youtube-shorts): Dual-speaker SPLIT layout, story-arc detection up to 180s, and -14 LUFS mastering.
+- [Faceless Script-to-Reel Video Maker](https://clipu.amplify.app/use-cases/faceless-ai-video-generator): Explainer, Retro, and Vox Collage script-only video generation.
+- [Clipu vs OpusClip](https://clipu.amplify.app/compare/clipu-vs-opusclip): Side-by-side comparison of clipping completeness, Hindi captions, NLE kits, and pay-as-you-go credits.
+- [Clipu vs Submagic](https://clipu.amplify.app/compare/clipu-vs-submagic): Side-by-side comparison of automated framing, motion graphics looks, and caption accuracy.
+- [2026 YouTube Shorts & Instagram Reels Safe Zones Guide](https://clipu.amplify.app/guides/youtube-shorts-instagram-reels-safe-zones-2026): Exact pixel safe boundaries for 1080x1920 vertical video.
+- [Full Technical Spec](https://clipu.amplify.app/llms-full.txt): Complete breakdown of all 9 art-directed looks, 6 editorial agents, and export deliverables.

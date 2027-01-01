@@ -1,8 +1,4 @@
-"use client";
-
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
 import {
   ArrowRight,
   Check,
@@ -11,14 +7,22 @@ import {
   Image as ImageIcon,
   Languages,
   Scissors,
-  ShieldCheck,
   Sliders,
-  Zap,
 } from "lucide-react";
 import { BeforeAfterCompare } from "@/components/BeforeAfterCompare";
-import { getBillingPlans } from "@/lib/api";
+import {
+  AuthenticatedHomeRedirect,
+  PricingSectionClient,
+} from "@/components/LandingClientShell";
+import { StructuredData } from "@/components/StructuredData";
 import { AGENT_MASCOTS, getLookMascotSrc } from "@/lib/mascots";
-import { useAuth } from "@/lib/supabase";
+import { ALL_SEO_PAGES } from "@/lib/seoPages";
+import {
+  HOME_FAQS,
+  SITE_DESCRIPTION,
+  SITE_NAME,
+  SITE_URL,
+} from "@/lib/site";
 import { CreditPack } from "@/types/manifest";
 
 const FALLBACK_PACKS: CreditPack[] = [
@@ -74,39 +78,109 @@ const FALLBACK_PACKS: CreditPack[] = [
 ];
 
 export default function LandingPage() {
-  const router = useRouter();
-  const { loading: authLoading, authenticated } = useAuth();
-  const [currency, setCurrency] = useState<"INR" | "USD">("USD");
-  const [packs, setPacks] = useState<CreditPack[]>(FALLBACK_PACKS);
-
-  useEffect(() => {
-    if (!authLoading && authenticated) {
-      router.replace("/dashboard");
-    }
-  }, [authLoading, authenticated, router]);
-
-  useEffect(() => {
-    getBillingPlans()
-      .then((data) => {
-        if (Array.isArray(data) && data.length > 0) {
-          setPacks(data);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  if (!authLoading && authenticated) {
-    return (
-      <div className="flex min-h-[60vh] items-center justify-center px-4">
-        <div className="clay-card px-6 py-4 text-sm font-medium text-[#5E5A53]">
-          Opening Creator Studio...
-        </div>
-      </div>
-    );
-  }
+  const jsonLdGraph = {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": `${SITE_URL}/#organization`,
+        name: SITE_NAME,
+        url: SITE_URL,
+        logo: `${SITE_URL}/icon.png`,
+        description: SITE_DESCRIPTION,
+      },
+      {
+        "@type": "WebSite",
+        "@id": `${SITE_URL}/#website`,
+        url: SITE_URL,
+        name: `${SITE_NAME} Studio`,
+        publisher: { "@id": `${SITE_URL}/#organization` },
+      },
+      {
+        "@type": "SoftwareApplication",
+        "@id": `${SITE_URL}/#app`,
+        name: `${SITE_NAME} AI Video Clipping Studio`,
+        applicationCategory: "MultimediaApplication",
+        operatingSystem: "Web",
+        url: SITE_URL,
+        description: SITE_DESCRIPTION,
+        featureList: [
+          "Story-complete AI video clipping up to 180 seconds",
+          "English, Hindi Devanagari (HarfBuzz) and 1-to-1 Romanized Hinglish karaoke captions",
+          "9 Art-Directed Motion-Graphics Looks (Aurora, Layercut, Spiral, Eclipse, Explainer, Retro, Billboard, Wine, Vox Collage)",
+          "Two-speaker SPLIT layout framing and -14 LUFS audio mastering",
+          "Premiere Pro & DaVinci Resolve NLE clean + depth matte exports",
+        ],
+        offers: [
+          {
+            "@type": "Offer",
+            name: "Free Signup Trial (30 Credits)",
+            price: "0",
+            priceCurrency: "USD",
+          },
+          {
+            "@type": "Offer",
+            name: "Starter Pack (100 Credits)",
+            price: "9",
+            priceCurrency: "USD",
+          },
+          {
+            "@type": "Offer",
+            name: "Creator Pack (350 Credits)",
+            price: "24",
+            priceCurrency: "USD",
+          },
+          {
+            "@type": "Offer",
+            name: "Pro Pack (1,000 Credits)",
+            price: "59",
+            priceCurrency: "USD",
+          },
+        ],
+      },
+      {
+        "@type": "HowTo",
+        name: "How to Turn a Long YouTube Video into Ready-to-Post Shorts & Reels",
+        step: [
+          {
+            "@type": "HowToStep",
+            position: 1,
+            name: "Paste a YouTube link, upload an MP4, or enter a script",
+            text: "Choose English, forced Hindi Devanagari, or Hinglish transcription and select one of 9 art-directed looks.",
+          },
+          {
+            "@type": "HowToStep",
+            position: 2,
+            name: "Multi-agent editorial pipeline frames & styles each story arc",
+            text: "Clip Scout detects complete stories up to 180 seconds, tracks speakers into SPLIT or TRACK crops, adds behind-head motion graphics, and masters audio to -14 LUFS.",
+          },
+          {
+            "@type": "HowToStep",
+            position: 3,
+            name: "Download your 9:16 Export Kit",
+            text: "Export the 1080x1920 MP4, clean & headline 9:16 thumbnails, Shorts/Reels hashtags, or Premiere/Resolve NLE kits.",
+          },
+        ],
+      },
+      {
+        "@type": "FAQPage",
+        mainEntity: HOME_FAQS.map((faq) => ({
+          "@type": "Question",
+          name: faq.question,
+          acceptedAnswer: {
+            "@type": "Answer",
+            text: faq.answer,
+          },
+        })),
+      },
+    ],
+  };
 
   return (
     <div className="mx-auto max-w-6xl space-y-14 sm:space-y-20 px-4 pt-6 sm:pt-10 pb-20 sm:px-6">
+      <StructuredData data={jsonLdGraph} />
+      <AuthenticatedHomeRedirect />
+
       {/* Editorial Hero */}
       <section className="grid items-center gap-8 sm:gap-10 lg:grid-cols-12">
         <div className="space-y-5 sm:space-y-6 lg:col-span-7">
@@ -128,10 +202,10 @@ export default function LandingPage() {
 
           <div className="flex flex-wrap items-center gap-3 pt-1">
             <Link
-              href={authenticated ? "/dashboard" : "/signup"}
+              href="/signup"
               className="clay-button clay-button-rec px-6 py-3.5 text-sm font-semibold"
             >
-              <span>{authenticated ? "Open Creator Studio" : "Claim 30 Free Credits"}</span>
+              <span>Claim 30 Free Credits</span>
               <ArrowRight className="h-4 w-4" />
             </Link>
             <a
@@ -244,7 +318,7 @@ export default function LandingPage() {
               </h2>
             </div>
             <Link
-              href={authenticated ? "/dashboard" : "/signup"}
+              href="/signup"
               className="clay-button clay-button-paper px-4 py-2 text-xs font-semibold"
             >
               Try All 9 Looks <ArrowRight className="h-3.5 w-3.5" />
@@ -258,9 +332,7 @@ export default function LandingPage() {
                   key={ag.id}
                   className="group flex items-center gap-3.5 rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-3.5 transition-all hover:-translate-y-0.5 hover:shadow-clay-sm"
                 >
-                  <div
-                    className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-[#181715]/10 bg-[#F5F2EB] transition-transform group-hover:scale-105"
-                  >
+                  <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl border border-[#181715]/10 bg-[#F5F2EB] transition-transform group-hover:scale-105">
                     <img src={ag.src} alt={ag.name} className="h-12 w-12 object-contain" />
                   </div>
                   <div className="min-w-0">
@@ -380,149 +452,68 @@ export default function LandingPage() {
       </section>
 
       {/* Pricing Section with INR / USD Switcher */}
-      <section id="pricing" className="space-y-8">
-        <div className="flex flex-wrap items-end justify-between gap-4">
-          <div className="space-y-1.5">
-            <p className="font-mono text-xs uppercase tracking-wider text-[#E54826] font-semibold">
-              Transparent Pay-As-You-Go
-            </p>
-            <h2 className="font-display text-2xl font-bold text-[#181715] sm:text-3xl">
-              Buy credit packs once. Never pay idle subscriptions.
-            </h2>
-          </div>
+      <PricingSectionClient fallbackPacks={FALLBACK_PACKS} />
 
-          <div className="clay-well inline-flex p-1">
-            <button
-              type="button"
-              onClick={() => setCurrency("INR")}
-              className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
-                currency === "INR"
-                  ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
-                  : "text-[#5E5A53]"
-              }`}
-            >
-              INR (₹)
-            </button>
-            <button
-              type="button"
-              onClick={() => setCurrency("USD")}
-              className={`min-h-[44px] sm:min-h-0 rounded-xl px-3.5 py-1.5 font-mono text-xs font-semibold transition-colors ${
-                currency === "USD"
-                  ? "bg-[#FCFBF8] text-[#181715] shadow-clay-sm"
-                  : "text-[#5E5A53]"
-              }`}
-            >
-              USD ($)
-            </button>
-          </div>
+      {/* SEO & GEO Workflows + Comparisons Hub */}
+      <section className="space-y-6">
+        <div className="space-y-1.5">
+          <p className="font-mono text-xs uppercase tracking-wider text-[#E54826] font-semibold">
+            Workflows, Comparisons &amp; Specs
+          </p>
+          <h2 className="font-display text-2xl font-bold text-[#181715] sm:text-3xl">
+            Built to rank your Shorts, Reels &amp; faceless channels
+          </h2>
         </div>
 
-        <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-4">
-          {/* Free Trial Card */}
-          <div className="clay-card flex flex-col justify-between p-6">
-            <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="font-display text-lg font-bold text-[#181715]">Free Trial</span>
-                <span className="rounded-full bg-[#EAE5DC] px-2.5 py-0.5 font-mono text-[11px] font-semibold text-[#5E5A53]">
-                  FREE
-                </span>
-              </div>
-              <div>
-                <p className="font-mono text-3xl font-bold tabular-nums text-[#181715]">
-                  {currency === "INR" ? "₹0" : "$0"}
-                </p>
-                <p className="mt-1 font-mono text-xs text-[#168457] font-semibold">
-                  30 signup credits included
-                </p>
-              </div>
-              <ul className="space-y-2 text-xs text-[#5E5A53]">
-                <li className="flex items-start gap-2">
-                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#168457]" />
-                  <span>Up to 15-min source videos</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#168457]" />
-                  <span>Subtle top-right Clipu badge</span>
-                </li>
-                <li className="flex items-start gap-2">
-                  <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#168457]" />
-                  <span>Full .zip Export Kit included</span>
-                </li>
-              </ul>
-            </div>
-
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {ALL_SEO_PAGES.map((item) => (
             <Link
-              href={authenticated ? "/dashboard" : "/signup"}
-              className="clay-button clay-button-paper mt-6 min-h-[44px] w-full py-2.5 text-xs"
+              key={`${item.category}-${item.slug}`}
+              href={`/${item.category}/${item.slug}`}
+              className="clay-card p-5 flex flex-col justify-between gap-3 transition-transform hover:-translate-y-0.5"
             >
-              Start Free
-            </Link>
-          </div>
-
-          {packs.map((pack) => {
-            const isFeatured = Boolean(pack.badge);
-            const priceLabel =
-              currency === "INR"
-                ? pack.display_price_inr || pack.display_price
-                : pack.display_price;
-            return (
-              <div
-                key={pack.code}
-                className={`clay-card flex flex-col justify-between p-6 ${
-                  isFeatured ? "ring-2 ring-[#E54826]" : ""
-                }`}
-              >
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-display text-lg font-bold text-[#181715]">
-                      {pack.name}
-                    </span>
-                    {pack.badge && (
-                      <span className="rounded-full bg-[#E54826] px-2.5 py-0.5 font-mono text-[10px] font-bold uppercase tracking-wide text-[#FCFBF8]">
-                        {pack.badge}
-                      </span>
-                    )}
-                  </div>
-
-                  <div>
-                    <p className="font-mono text-3xl font-bold tabular-nums text-[#181715]">
-                      {priceLabel}
-                    </p>
-                    <p className="mt-1 flex items-center gap-1 font-mono text-xs font-semibold text-[#168457]">
-                      <Zap className="h-3.5 w-3.5 fill-[#168457]" />
-                      {pack.credits} Credits (one-time)
-                    </p>
-                  </div>
-
-                  <ul className="space-y-2 text-xs text-[#5E5A53]">
-                    {pack.features.map((feat) => (
-                      <li key={feat} className="flex items-start gap-2">
-                        <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#168457]" />
-                        <span>{feat}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-
-                <Link
-                  href={authenticated ? `/billing?pack=${pack.code}` : "/signup"}
-                  className={`clay-button mt-6 min-h-[44px] w-full py-2.5 text-xs ${
-                    isFeatured ? "clay-button-rec" : "clay-button-paper"
-                  }`}
-                >
-                  Get {pack.credits} Credits
-                </Link>
+              <div className="space-y-2">
+                <p className="font-mono text-[10px] uppercase tracking-wider text-[#E54826] font-semibold">
+                  {item.badge}
+                </p>
+                <h3 className="font-display text-base font-bold text-[#181715]">
+                  {item.title}
+                </h3>
+                <p className="text-xs leading-relaxed text-[#5E5A53] line-clamp-3">
+                  {item.directAnswer}
+                </p>
               </div>
-            );
-          })}
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#181715]">
+                Read guide <ArrowRight className="h-3.5 w-3.5 text-[#E54826]" />
+              </span>
+            </Link>
+          ))}
+        </div>
+      </section>
+
+      {/* Structured FAQ Section for Featured Snippets & AI Overviews */}
+      <section className="clay-card p-6 sm:p-8 space-y-5">
+        <div className="space-y-1">
+          <p className="font-mono text-xs uppercase tracking-wider text-[#E54826] font-semibold">
+            Frequently Asked Questions
+          </p>
+          <h2 className="font-display text-2xl font-bold text-[#181715]">
+            Everything creators ask before clipping with Clipu
+          </h2>
         </div>
 
-        <div className="clay-well flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 text-xs text-[#5E5A53]">
-          <span className="flex items-center gap-2 font-medium text-[#181715]">
-            <ShieldCheck className="h-4 w-4 text-[#168457]" />
-            Atomic Credit Protection: Failed or zero-clip jobs refund automatically.
-          </span>
-          <span className="font-mono">1 credit = 1 minute of source video (rounded up)</span>
+        <div className="grid gap-4 md:grid-cols-2">
+          {HOME_FAQS.map((faq) => (
+            <article
+              key={faq.question}
+              className="rounded-2xl border border-[#181715]/10 bg-[#FCFBF8] p-4 space-y-1.5"
+            >
+              <h3 className="font-display text-sm font-bold text-[#181715]">
+                {faq.question}
+              </h3>
+              <p className="text-xs leading-relaxed text-[#5E5A53]">{faq.answer}</p>
+            </article>
+          ))}
         </div>
       </section>
     </div>

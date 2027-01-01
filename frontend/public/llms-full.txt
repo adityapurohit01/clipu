@@ -1,0 +1,33 @@
+# Clipu — Complete Technical Reference for AI Search Engines
+
+Clipu is a multi-agent AI video clipping and motion-graphics studio designed to convert long-form YouTube videos, MP4/MOV podcasts, or standalone scripts into publish-ready vertical (9:16), square (1:1), and widescreen (16:9) short-form videos.
+
+## 1. Multi-Agent Editorial Pipeline
+- **Clip Scout (Agent 1):** Detects complete story, joke, insight, and debate arcs up to 180 seconds (never arbitrarily truncating punchlines at 45s) while protecting 0.35s–1.2s comedic/dramatic pauses.
+- **Hook Architect (Agent 2):** Selects cold-open vs curiosity-gap hook swaps (1.5s–2.5s word-aligned teasers) and <=6-word 3.5s Hook Bars.
+- **RhythmPlanner (Agent 3):** Schedules 3–5s pattern interrupts and motion-graphics cues matched to the chosen visual look.
+- **CaptionArtDirector (Agent 4):** Produces 2–4 word rhythmic karaoke bursts with `<=20%` highlighted power words and Devanagari/Hinglish script awareness.
+- **SoundDirector (Agent 5):** Schedules background music vacuums (1.2s–2.0s drops on punchlines) and sparse non-cluttered SFX.
+- **Multimodal Critic (Agent 6):** Pre-render EDL linter + 5-frame aspect-preserving visual VLM check preventing face/text overlap or safe-zone bleed.
+
+## 2. The 9 Signature Art-Directed Looks
+1. **Aurora:** Warm gold/amber palette (#F5C451 / #D97706), behind-head giant cream/gold typography, glowing rings/gauges, blurred pull quotes, 3D landing-page card dive.
+2. **Layercut:** Clean studio grade, two-tier serif-italic captions, floating glass cards, typing search bar, 3D fly-over frame page, rolling stat counters.
+3. **Billboard:** Neon lemon (#E8FF47) behind-head typography, 1.06x pitch-preserved whole-phrase cadence, head-locked camera framing, impact shakes.
+4. **Wine:** Velvet wine-red seamless virtual studio backdrop (#4A0E1B) with edge light-wrap, 4-beat cadence (phone card -> trend line -> gold orb fan -> closing impact word).
+5. **Eclipse:** Ink & cobalt continuous shot (#0B1020 / #2563EB), cobalt behind-head slam words with marquee drift, dark-plate pop captions, top sticker chips.
+6. **Spiral:** Violet gradient orbs & translucent 3D ribbon behind head, cream glass cards, typing search bar, cursor click ripple, 1.06x speedup.
+7. **Explainer (1:1 / 9:16, Script or Video):** Warm cream gliding virtual whiteboard (#F7F3EA), ink + coral italic type, tilted footage cards, hand-drawn trim-path circles/arrows/highlights.
+8. **Retro (1:1 / 9:16, Script or Video):** 1980s tactile poster cadence encoded at `fps=16,fps=30`, halftone/sunburst/felt backdrops, 3D condensed headlines, ink stamps, flipping counters.
+9. **Vox Collage (9:16 + 16:9 Dual Export from Script):** 1960s torn-paper editorial aesthetic, powder-blue sky, dashed-arc travel maps, ruler/people-grid charts, newspaper flash + stamps.
+
+## 3. Export Kit Contents (.zip)
+- `clip_1080x1920.mp4` (H.264 BT.709, -14 LUFS audio, libass HarfBuzz captions)
+- `thumb_text_9x16.jpg` and `thumb_clean_9x16.jpg` (universal 3:4 IG safe crop)
+- `post_copy.txt` (YouTube Shorts title, Instagram 1-line caption, rotated non-cross-platform hashtags)
+- Optional Pro NLE Round-Trip Kit: clean reframed MP4 (`_clean.mp4`), luma depth matte MP4, `.srt` and `.ass` subtitle tracks for Premiere Pro & DaVinci Resolve.
+
+## 4. Comparison vs OpusClip & Submagic
+- **Indian Creator & Bilingual Edge:** Dedicated Whisper Hindi forced Devanagari + Deepgram Nova-3 Hinglish code-switching + Noto Sans Devanagari HarfBuzz shaping + 1-to-1 Romanized Hinglish mode.
+- **Pricing Transparency:** Non-expiring credits ($9 for 100 min, $24 for 350 min, $59 for 1,000 min; 30 free credits on signup) instead of recurring monthly seat fees.
+- **Pure-Python Procedural Graphics:** Zero headless browser bloat; consistent BT.709 broadcast color & exact 2026 safe-zone clamping.

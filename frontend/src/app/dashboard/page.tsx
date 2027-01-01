@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import {
   ApiError,
+  YouTubePreviewMeta,
   createR2UploadJob,
   createUrlJob,
   dismissTrendingTop5,
@@ -31,11 +32,13 @@ import {
   estimateUrlJob,
   fetchTrendingTop5,
   getTrendingTop5Status,
+  isWorkerConfigured,
   listBrandKits,
   listJobs,
   listLooks,
   createScriptJob,
   previewDepthSingleFrame,
+  probeYouTubeMetadata,
   uploadFileViaPresignedR2,
   uploadVideoJob,
 } from "@/lib/api";
@@ -157,8 +160,10 @@ export default function DashboardPage() {
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
+  const [ytPreview, setYtPreview] = useState<YouTubePreviewMeta | null>(null);
   const [estimating, setEstimating] = useState(false);
   const [estimateError, setEstimateError] = useState<string | null>(null);
+  const workerConfigured = isWorkerConfigured();
 
   const [submitting, setSubmitting] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
@@ -255,12 +260,13 @@ export default function DashboardPage() {
     return () => clearInterval(id);
   }, [jobs, fetchJobs]);
 
-  // Debounced auto-estimate for YouTube URL
+  // Debounced auto-estimate & YouTube metadata preview for YouTube URL
   useEffect(() => {
     if (mode !== "url") return;
     const trimmed = urlInput.trim();
     if (!trimmed || (!trimmed.startsWith("http://") && !trimmed.startsWith("https://"))) {
       setEstimate(null);
+      setYtPreview(null);
       setEstimateError(null);
       return;
     }
@@ -271,17 +277,24 @@ export default function DashboardPage() {
     const timer = setTimeout(async () => {
       setEstimating(true);
       setEstimateError(null);
+      const previewPromise = probeYouTubeMetadata(trimmed);
       try {
-        const res = await estimateUrlJob(trimmed, {
-          template_id: templateMode === "auto" ? "auto" : templateId,
-          template_mode: templateMode,
-          preferred_template_ids:
-            templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
-          depth_mode: depthMode,
-          include_nle_kit: includeNleKit,
-        });
+        const [previewData, res] = await Promise.all([
+          previewPromise,
+          estimateUrlJob(trimmed, {
+            template_id: templateMode === "auto" ? "auto" : templateId,
+            template_mode: templateMode,
+            preferred_template_ids:
+              templateMode === "auto_preferred" ? preferredTemplateIds : undefined,
+            depth_mode: depthMode,
+            include_nle_kit: includeNleKit,
+          }),
+        ]);
+        setYtPreview(previewData);
         setEstimate(res);
       } catch (err) {
+        const previewData = await previewPromise.catch(() => null);
+        setYtPreview(previewData);
         setEstimate(null);
         setEstimateError(err instanceof Error ? err.message : "Failed to inspect URL");
       } finally {
@@ -758,6 +771,31 @@ export default function DashboardPage() {
                 </span>
               )}
             </div>
+            {ytPreview && (
+              <div className="flex items-center gap-3 rounded-2xl border border-[#181715]/10 bg-[#F5F2EB] p-2.5 text-xs">
+                <img
+                  src={ytPreview.thumbnail_url}
+                  alt={ytPreview.title || "YouTube thumbnail preview"}
+                  className="h-12 w-20 rounded-xl object-cover shrink-0 border border-[#181715]/10"
+                />
+                <div className="min-w-0">
+                  <p className="truncate font-semibold text-[#181715]">
+                    {ytPreview.title || "YouTube Video Ready"}
+                  </p>
+                  {ytPreview.author_name && (
+                    <p className="truncate text-[11px] text-[#5E5A53]">
+                      {ytPreview.author_name}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )}
+            {!workerConfigured && (
+              <p className="rounded-xl border border-[#D97706]/30 bg-[#D97706]/10 px-3 py-2 text-[11px] text-[#92400E]">
+                Note: This web app is not yet connected to a remote FastAPI / Modal GPU worker (
+                <code className="font-mono">NEXT_PUBLIC_API_BASE</code>). YouTube metadata preview works, and once you connect your backend URL in Amplify, full video downloads &amp; renders run here too.
+              </p>
+            )}
           </div>
         )}
 

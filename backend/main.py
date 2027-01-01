@@ -62,15 +62,21 @@ def create_app() -> FastAPI:
         description="Clipu — Multi-Tenant Credit-Based AI Long-to-Short Video Clipping SaaS",
         lifespan=lifespan,
     )
-    dev_lan_origin_regex = (
-        r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?$"
+    amplify_origin_pattern = r"https://([a-z0-9-]+--)?clipu\.amplify\.app"
+    lan_origin_pattern = (
+        r"https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)(:\d+)?"
         if settings.app_env == "development"
         else None
+    )
+    cors_regex = (
+        rf"^({amplify_origin_pattern}|{lan_origin_pattern})$"
+        if lan_origin_pattern
+        else rf"^{amplify_origin_pattern}$"
     )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
-        allow_origin_regex=dev_lan_origin_regex,
+        allow_origin_regex=cors_regex,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

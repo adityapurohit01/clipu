@@ -127,6 +127,7 @@ class Settings(BaseSettings):
     supabase_url: str = Field(default="", alias="SUPABASE_URL")
     supabase_jwt_secret: str = Field(default="", alias="SUPABASE_JWT_SECRET")
     supabase_anon_key: str = Field(default="", alias="SUPABASE_ANON_KEY")
+    amplify_backend_url: str = Field(default="", alias="AMPLIFY_BACKEND_URL")
     enable_personal_autopilot: bool = Field(default=False, alias="ENABLE_PERSONAL_AUTOPILOT")
     enable_legacy_autopilot: bool = Field(default=False, alias="ENABLE_LEGACY_AUTOPILOT")
 

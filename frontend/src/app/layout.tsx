@@ -3,6 +3,13 @@ import "./globals.css";
 import { AuthProvider } from "@/lib/supabase";
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
+import {
+  CORE_KEYWORDS,
+  SITE_DESCRIPTION,
+  SITE_NAME,
+  SITE_TAGLINE,
+  SITE_URL,
+} from "@/lib/site";
 
 const GOOGLE_FONTS_HREF =
   "https://fonts.googleapis.com/css2?" +
@@ -23,12 +30,49 @@ const GOOGLE_FONTS_HREF =
   ].join("&") +
   "&display=swap";
 
-const APP_NAME = process.env.NEXT_PUBLIC_APP_NAME || "Clipu";
+const APP_NAME = SITE_NAME;
+const GSC_VERIFICATION = process.env.NEXT_PUBLIC_GSC_VERIFICATION || undefined;
 
 export const metadata: Metadata = {
-  title: `${APP_NAME} — Long Videos to Shorts & Reels Studio`,
-  description:
-    "Turn long YouTube videos and podcasts into ready-to-post 9:16 Shorts and Reels with karaoke captions, 9:16 thumbnails, and copy kits.",
+  metadataBase: new URL(SITE_URL),
+  title: {
+    default: `${APP_NAME} — ${SITE_TAGLINE}`,
+    template: `%s | ${APP_NAME}`,
+  },
+  description: SITE_DESCRIPTION,
+  applicationName: APP_NAME,
+  keywords: CORE_KEYWORDS,
+  authors: [{ name: `${APP_NAME} Team`, url: SITE_URL }],
+  creator: APP_NAME,
+  publisher: APP_NAME,
+  alternates: {
+    canonical: "/",
+  },
+  openGraph: {
+    type: "website",
+    locale: "en_US",
+    url: SITE_URL,
+    siteName: APP_NAME,
+    title: `${APP_NAME} — Long Videos to Shorts & Reels Studio`,
+    description: SITE_DESCRIPTION,
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: `${APP_NAME} — Long Videos to Shorts & Reels Studio`,
+    description: SITE_DESCRIPTION,
+  },
+  robots: {
+    index: true,
+    follow: true,
+    googleBot: {
+      index: true,
+      follow: true,
+      "max-image-preview": "large",
+      "max-snippet": -1,
+      "max-video-preview": -1,
+    },
+  },
+  ...(GSC_VERIFICATION ? { verification: { google: GSC_VERIFICATION } } : {}),
 };
 
 export const viewport: Viewport = {
