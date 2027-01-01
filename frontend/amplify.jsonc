@@ -10,6 +10,7 @@
     "output_directory": ".amplify"
   },
   "backend": {
+    "migrationsDir": "frontend/migrations",
     "auth": {
       "appName": "Clipu",
       "emailAndPassword": {
