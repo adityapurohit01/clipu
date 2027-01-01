@@ -62,17 +62,23 @@ export async function syncAmplifyProfile(user: {
     if (!row && !selectErr) {
       const { data: inserted } = await client
         .from("profiles")
-        .upsert(
-          {
-            id: user.id,
-            email: fallbackProfile.email,
-            full_name: fallbackProfile.full_name || "",
-          },
-          { onConflict: "id" }
-        )
+        .insert({
+          id: user.id,
+          email: fallbackProfile.email,
+          full_name: fallbackProfile.full_name || "",
+        })
         .select("id, email, full_name, plan_tier, credit_balance")
         .maybeSingle();
-      row = (inserted as Record<string, unknown> | null) ?? null;
+      if (inserted) {
+        row = inserted as Record<string, unknown>;
+      } else {
+        const { data: retried } = await client
+          .from("profiles")
+          .select("id, email, full_name, plan_tier, credit_balance")
+          .eq("id", user.id)
+          .maybeSingle();
+        row = (retried as Record<string, unknown> | null) ?? null;
+      }
     }
 
     const planTier = normalizeTier(row?.plan_tier);
