@@ -3,6 +3,19 @@
 @tailwind utilities;
 
 :root {
+  --font-display: "Bricolage Grotesque";
+  --font-sans: "DM Sans";
+  --font-devanagari: "Noto Sans Devanagari";
+  --font-mono: "JetBrains Mono";
+  --font-tpl-montserrat: "Montserrat";
+  --font-tpl-inter: "Inter";
+  --font-tpl-anton: "Anton";
+  --font-tpl-bebas: "Bebas Neue";
+  --font-tpl-luckiest: "Luckiest Guy";
+  --font-tpl-playfair: "Playfair Display";
+  --font-tpl-dmserif: "DM Serif Display";
+  --font-tpl-rocksalt: "Rock Salt";
+  --font-tpl-poppins: "Poppins";
   --bg-paper: #F5F2EB;
   --surface-card: #FCFBF8;
   --surface-well: #EAE5DC;
