@@ -20,7 +20,8 @@ export default function SignupPage() {
   const {
     authenticated,
     isDevBypass,
-    supabaseConfigured,
+    authConfigured,
+    googleAuthConfigured,
     signUpWithEmail,
     signInWithGoogle,
   } = useAuth();
@@ -123,7 +124,12 @@ export default function SignupPage() {
             <button
               type="button"
               onClick={handleGoogle}
-              disabled={!supabaseConfigured}
+              disabled={!googleAuthConfigured}
+              title={
+                googleAuthConfigured
+                  ? "Sign up with Google"
+                  : "Google OAuth not configured yet — create your account with email & password below"
+              }
               className="clay-button clay-button-paper w-full py-3 text-sm"
             >
               <svg className="h-4 w-4" viewBox="0 0 24 24" aria-hidden="true">
@@ -200,7 +206,7 @@ export default function SignupPage() {
 
               <button
                 type="submit"
-                disabled={submitting || !supabaseConfigured}
+                disabled={submitting || !authConfigured}
                 className="clay-button clay-button-rec w-full min-h-[44px] py-3 text-sm"
               >
                 {submitting ? (

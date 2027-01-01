@@ -1,8 +1,21 @@
 {
   "name": "clipu",
+  "env": {
+    "production": {},
+    "preview": {}
+  },
   "deploy": {
     "install": "npm ci",
     "build": "npx @aws-amplifygen3/adapter-nextjs",
     "output_directory": ".amplify"
+  },
+  "backend": {
+    "auth": {
+      "appName": "Clipu",
+      "emailAndPassword": {
+        "enabled": true,
+        "minPasswordLength": 6
+      }
+    }
   }
 }
