@@ -35,6 +35,7 @@ assets/models/*.bin
 # Node / Next.js
 frontend/node_modules/
 frontend/.next/
+frontend/.amplify/
 frontend/out/
 frontend/.env.local
 *.tsbuildinfo
