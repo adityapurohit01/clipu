@@ -14,8 +14,15 @@ let _backend: ReturnType<typeof createClient> | null = null;
 
 export function getAmplifyBackend(): ReturnType<typeof createClient> | null {
   if (!isAmplifyConfigured()) return null;
+  if (typeof window === "undefined") return null;
   if (!_backend) {
-    _backend = createClient(AMPLIFY_BACKEND_URL, AMPLIFY_BACKEND_PUBLISHABLE_KEY);
+    _backend = createClient(AMPLIFY_BACKEND_URL, AMPLIFY_BACKEND_PUBLISHABLE_KEY, {
+      auth: {
+        authMode: "token",
+        sessionStore: "localStorage",
+        crossTabSync: true,
+      },
+    });
   }
   return _backend;
 }

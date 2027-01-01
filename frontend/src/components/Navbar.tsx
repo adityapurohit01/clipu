@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   Bookmark,
@@ -67,7 +67,19 @@ export function Navbar() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
+  const menuContainerRef = useRef<HTMLDivElement | null>(null);
   const isJobStudioRoute = Boolean(pathname && /^\/jobs\/[^/]+$/.test(pathname));
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function onDocMouseDown(e: MouseEvent) {
+      if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    document.addEventListener("mousedown", onDocMouseDown);
+    return () => document.removeEventListener("mousedown", onDocMouseDown);
+  }, [menuOpen]);
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [healthLoading, setHealthLoading] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -79,8 +91,9 @@ export function Navbar() {
 
   async function handleLogout() {
     setMenuOpen(false);
+    setMobileNavOpen(false);
     await signOut();
-    router.push("/login");
+    router.replace("/login");
   }
 
   async function openDiagnostics() {
@@ -123,7 +136,10 @@ export function Navbar() {
       <header className="sticky top-2 sm:top-3 z-40 px-2 sm:px-6">
         <div className="glass-bar mx-auto flex max-w-6xl items-center justify-between gap-2 sm:gap-3 rounded-full px-2.5 py-2 sm:px-4">
           <div className="flex items-center gap-2 sm:gap-6 min-w-0">
-            <Link href="/" className="flex min-h-[44px] items-center gap-2 pl-0.5 sm:pl-1 shrink-0">
+            <Link
+              href={authenticated ? "/dashboard" : "/"}
+              className="flex min-h-[44px] items-center gap-2 pl-0.5 sm:pl-1 shrink-0"
+            >
               <img
                 src={HERO_MASCOT_SRC}
                 alt={`${APP_NAME} mascot`}
@@ -218,12 +234,13 @@ export function Navbar() {
                   <Menu className="h-4 w-4" />
                 </button>
 
-                <div className="relative hidden md:block">
+                <div className="relative hidden md:block" ref={menuContainerRef}>
                   <button
                     type="button"
                     onClick={() => setMenuOpen((v) => !v)}
                     className="clay-pill min-h-[44px] px-2.5 py-1.5 text-xs font-medium text-[#181715]"
                     aria-label="Account menu"
+                    aria-expanded={menuOpen}
                   >
                     <User className="h-3.5 w-3.5 text-[#5E5A53]" />
                     <span className="hidden max-w-[120px] truncate sm:inline">
@@ -233,10 +250,7 @@ export function Navbar() {
                   </button>
 
                   {menuOpen && (
-                    <div
-                      className="clay-card absolute right-0 mt-2.5 w-60 p-2 z-50"
-                      onMouseLeave={() => setMenuOpen(false)}
-                    >
+                    <div className="clay-card absolute right-0 mt-2.5 w-60 p-2 z-50">
                       <div className="border-b border-[#181715]/10 px-3 py-2">
                         <p className="truncate text-xs font-semibold text-[#181715]">
                           {userEmail}
@@ -283,13 +297,25 @@ export function Navbar() {
                             className="flex min-h-[44px] w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-xs font-medium text-[#E54826] hover:bg-[#E54826]/10"
                           >
                             <LogOut className="h-3.5 w-3.5" />
-                            Sign Out
+                            Log Out
                           </button>
                         )}
                       </div>
                     </div>
                   )}
                 </div>
+
+                {!isDevBypass && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    className="hidden md:inline-flex clay-pill min-h-[44px] items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#E54826] hover:bg-[#E54826]/10 shrink-0"
+                    title="Log out of Clipu"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    <span className="hidden lg:inline">Log out</span>
+                  </button>
+                )}
               </>
             ) : (
               <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">

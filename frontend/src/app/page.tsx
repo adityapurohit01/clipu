@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import {
   ArrowRight,
@@ -73,9 +74,16 @@ const FALLBACK_PACKS: CreditPack[] = [
 ];
 
 export default function LandingPage() {
-  const { authenticated } = useAuth();
+  const router = useRouter();
+  const { loading: authLoading, authenticated } = useAuth();
   const [currency, setCurrency] = useState<"INR" | "USD">("USD");
   const [packs, setPacks] = useState<CreditPack[]>(FALLBACK_PACKS);
+
+  useEffect(() => {
+    if (!authLoading && authenticated) {
+      router.replace("/dashboard");
+    }
+  }, [authLoading, authenticated, router]);
 
   useEffect(() => {
     getBillingPlans()
@@ -86,6 +94,16 @@ export default function LandingPage() {
       })
       .catch(() => {});
   }, []);
+
+  if (!authLoading && authenticated) {
+    return (
+      <div className="flex min-h-[60vh] items-center justify-center px-4">
+        <div className="clay-card px-6 py-4 text-sm font-medium text-[#5E5A53]">
+          Opening Creator Studio...
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="mx-auto max-w-6xl space-y-14 sm:space-y-20 px-4 pt-6 sm:pt-10 pb-20 sm:px-6">

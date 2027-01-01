@@ -184,6 +184,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
     void init();
 
+    if (!supabase && amplifyBackend) {
+      const onStorage = (ev: StorageEvent) => {
+        if (!mounted) return;
+        if (ev.key && !ev.key.includes("backend-auth-token")) return;
+        void amplifyBackend.auth.getSession().then(async ({ data }) => {
+          if (!mounted) return;
+          if (data?.session) {
+            setSession(toCompatSession(data.session.access_token, data.session.user));
+            await refreshBilling();
+          } else if (!DEV_AUTH_BYPASS) {
+            setSession(null);
+            setBilling(null);
+          }
+        });
+      };
+      window.addEventListener("storage", onStorage);
+      return () => {
+        mounted = false;
+        window.removeEventListener("storage", onStorage);
+        setAuthTokenProvider(null);
+        setOnUnauthorizedHandler(null);
+      };
+    }
+
     if (!supabase) {
       return () => {
         mounted = false;
@@ -284,13 +308,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [supabase]);
 
   const signOut = useCallback(async () => {
-    if (supabase) {
-      await supabase.auth.signOut();
-    } else if (amplifyBackend) {
-      await amplifyBackend.auth.signOut();
+    try {
+      if (supabase) {
+        await supabase.auth.signOut();
+      } else if (amplifyBackend) {
+        await amplifyBackend.auth.signOut();
+      }
+    } catch {
+      // Clear local session state even if network sign-out fails
+    } finally {
+      setSession(null);
+      setBilling(null);
     }
-    setSession(null);
-    setBilling(null);
   }, [supabase, amplifyBackend]);
 
   const authenticated = Boolean(session) || DEV_AUTH_BYPASS;
